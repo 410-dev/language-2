@@ -779,6 +779,12 @@ pub unsafe extern "C" fn l2_cast(v: BoxPtr, ty: *const u8, wrap: bool) -> BoxPtr
     guard_box(ops::cast(&val(v), &t, wrap, &mut NHost))
 }
 
+/// `.isType(T)`: whether the value conforms to `T` (borrows `v`).
+#[no_mangle]
+pub unsafe extern "C" fn l2_is_type(v: BoxPtr, ty: *const u8) -> bool {
+    ops::conforms(&val(v).deref(), &rt_type(ty), &NHost)
+}
+
 /// `x!`: raises NullPointerException when the value (or a tuple element) is null.
 #[no_mangle]
 pub unsafe extern "C" fn l2_nonnull(v: BoxPtr, tuple: bool) {

@@ -1,0 +1,16 @@
+true false false true
+true false true true
+true false false
+name: string
+port: integer
+ratio: number
+debug: boolean
+tags: array
+db: object
+none: null
+8081
+true false true
+true false true
+true true false
+false true
+true

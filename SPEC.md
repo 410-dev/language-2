@@ -244,6 +244,22 @@ DTVariable z = 1
 z = "text"             // 허용
 ```
 
+**타입 검사 `.isType(T)`**
+```
+DTVariable v = data.Json.parse(text)
+if (v.isType(Dictionary[String, DTVariable])) { ... }
+if (cfg["port"].isType(Int64)) { Int64 port = cfg["port"].castTo(Int64) }
+v.isType(String|Int64)   v.isType(String?)   v.isType(Null)   v.isType(Int64[])
+STVariable a = new Dog()
+a.isType(Animal)       // true: 하위 클래스도 포함
+```
+- 실제 값의 런타임 타입이 `T`인지 `Boolean`으로 돌려준다. 예외를 던지지 않는다.
+- `DTVariable` 값(딕셔너리나 배열의 `DTVariable` 원소 포함)과 `STVariable`로 선언한 지역 변수에만 쓸 수 있다. 그 밖의 타입에 쓰면 컴파일 에러.
+- 수신자는 빌린다 (이동하지 않는다). 따라서 `cfg["key"].isType(T)`는 원소를 옮기지 않는다.
+- 숫자는 변환하지 않고 정확한 타입을 비교한다: `DTVariable z = 1`은 `Int32`이므로 `z.isType(Int64)`는 `false`. JSON의 정수는 `Int64`, 그 밖의 수는 `Float64`다 (14.5).
+- 클래스와 인터페이스는 `instanceof`처럼 하위 타입도 참이다. `T?`는 null 또는 `T`, `A|B`는 어느 하나, `Null`은 null만, `DTVariable`은 항상 참이다.
+- 배열과 `Dictionary`는 모든 원소(키와 값)가 원소 타입에 맞을 때 참이다.
+
 ### 4.10 함수 타입
 ```
 Function[(Int32, Float32), void] f
@@ -258,7 +274,8 @@ Function[(Int32, Float32), void] f
   Int8 small = big.castTo(Int8)
 ```
 - 정수 축소 변환에서 범위를 넘으면 파일의 `IntegerOverflow` 정책을 따른다.
-- `DTVariable`에서 구체 타입으로의 변환은 `.castTo(T)`로 하며, 실제 값의 타입이 맞지 않으면 `ClassCastException`.
+- `DTVariable`에서 구체 타입으로의 변환은 `.castTo(T)`로 하며, 실제 값의 타입이 맞지 않으면 `ClassCastException`. 변환 전에 타입을 확인하려면 `.isType(T)`를 쓴다 (4.9).
+- `castTo`와 `isType`의 인자에는 유니온 타입도 쓸 수 있다: `v.castTo(String|Int64)`.
 
 ### 4.12 제네릭
 ```

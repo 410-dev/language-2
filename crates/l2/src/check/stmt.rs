@@ -533,6 +533,9 @@ impl<'a> Checker<'a> {
         if borrowing {
             self.cur().borrowing_lambdas.insert(id);
         }
+        if is_st {
+            self.cur().st_vars.insert(id);
+        }
         vec![st(StmtKind::Let(id, val), span)]
     }
 

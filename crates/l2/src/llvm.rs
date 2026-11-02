@@ -310,6 +310,7 @@ declare void @l2_throw_div_zero(i1 zeroext)
 declare void @l2_throw_stack_overflow()
 declare ptr @l2_convert(ptr, ptr)
 declare ptr @l2_cast(ptr, ptr, i1 zeroext)
+declare zeroext i1 @l2_is_type(ptr, ptr)
 declare void @l2_nonnull(ptr, i1 zeroext)
 declare void @l2_throw(ptr)
 declare ptr @l2_take_pending()
@@ -1634,6 +1635,14 @@ impl<'m, 'p, 'h> FnGen<'m, 'p, 'h> {
                 self.check();
                 let ty = e.ty.clone();
                 self.from_box(V::new(Repr::Ptr, rb, true), &ty)
+            }
+            ExprKind::IsType(a, ty) => {
+                let av = self.expr(a);
+                let b = self.to_box(av, &a.ty);
+                let ts = self.type_str(ty);
+                let r = self.call_val(Repr::I1, "l2_is_type", &[b.typed(), format!("ptr {}", ts)]);
+                self.release(&b);
+                V::new(Repr::I1, r, false)
             }
             ExprKind::Call(f, args) => {
                 let (ps, ret) = self.m.sig(*f);

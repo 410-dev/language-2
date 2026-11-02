@@ -253,6 +253,8 @@ pub enum ExprKind {
     Convert(Box<Expr>),
     /// `.castTo(T)` to `expr.ty`; bool = wrap on overflow.
     Cast(Box<Expr>, bool),
+    /// `.isType(T)` on a `DTVariable` or `STVariable`: whether the runtime value is a `T`.
+    IsType(Box<Expr>, Type),
     Call(FuncId, Vec<Expr>),
     /// Dynamic dispatch; `args[0]` is the receiver.
     CallVirtual(SelectorId, Vec<Expr>),

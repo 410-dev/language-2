@@ -138,6 +138,9 @@ impl<'a> Checker<'a> {
         ctx.immutable.push(imm);
         ctx.copied.push(false);
         ctx.captures.push((outer, inner, by_ref));
+        if self.fstack[depth - 1].st_vars.contains(&outer) {
+            self.fstack[depth].st_vars.insert(inner);
+        }
         if by_ref {
             self.fstack[depth - 1].locals[outer as usize].cell = true;
         }

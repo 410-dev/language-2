@@ -488,6 +488,10 @@ impl<'p> Vm<'p> {
                     let r = tri!(ops::cast(&v, &c.types[t as usize], wrap, self));
                     stack.push(r);
                 }
+                Op::IsType(t) => {
+                    let v = pop!();
+                    stack.push(Value::Bool(ops::conforms(&v.deref(), &c.types[t as usize], self)));
+                }
                 Op::Call(f, n) => {
                     let at = stack.len() - n as usize;
                     let r = self.invoke(f, None, stack.drain(at..), None);

@@ -721,6 +721,11 @@ impl<'p> Interp<'p> {
                 let t = self.rt(&e.ty);
                 ops::cast(&v, &t, *wrap, self)?
             }
+            ExprKind::IsType(a, ty) => {
+                let v = self.eval(fr, a)?;
+                let t = self.rt(ty);
+                Value::Bool(ops::conforms(&v.deref(), &t, self))
+            }
             ExprKind::Call(f, args) => {
                 let a = self.eval_args(fr, args)?;
                 self.call(*f, a)?

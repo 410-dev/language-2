@@ -111,6 +111,44 @@ impl<'a> Checker<'a> {
         HExpr::new(H::Cast(Box::new(recv), wrap), target, span)
     }
 
+    /// `.isType(T)`: only on `DTVariable` values and locals declared `STVariable`. The receiver is
+    /// borrowed, so `cfg["key"].isType(String)` does not move the element.
+    fn is_type_expr(&mut self, recv: HExpr, args: &'a [ast::Arg], span: Span) -> HExpr {
+        let from = recv.ty.deref().clone();
+        if !matches!(from, Type::Dyn | Type::Error) && !self.is_st_local(&recv) {
+            let n = self.tname(&from);
+            self.err(span, format!("isType can only be used on a DTVariable or STVariable, found {}", n));
+            return self.none(span);
+        }
+        if args.len() != 1 {
+            self.err(span, "isType takes exactly one type argument");
+            return self.none(span);
+        }
+        if matches!(args[0].value.kind, A::Null) {
+            // `x.isType(Null)`: `Null?` with nothing inside matches only null at runtime
+            return HExpr::new(H::IsType(Box::new(recv), Type::Nullable(Box::new(Type::Void))), Type::Bool, span);
+        }
+        let Some(te) = crate::parser::expr_to_type(&args[0].value) else {
+            self.err(args[0].value.span, "isType expects a type, e.g. x.isType(Int64)");
+            return self.none(span);
+        };
+        let module = self.current_module_pub();
+        let subst = self.cur_ref().subst.clone();
+        let target = self.resolve_type(&te, module, &subst);
+        if target == Type::Void {
+            self.err(args[0].value.span, "isType cannot test for void");
+        }
+        HExpr::new(H::IsType(Box::new(recv), target), Type::Bool, span)
+    }
+
+    fn is_st_local(&self, e: &HExpr) -> bool {
+        match &e.kind {
+            H::Local(id) => self.cur_ref().st_vars.contains(id),
+            H::Deref(a) | H::Unwrap(a) => self.is_st_local(a),
+            _ => false,
+        }
+    }
+
     pub fn current_module_pub(&self) -> usize {
         self.cur_ref().module
     }
@@ -136,6 +174,7 @@ impl<'a> Checker<'a> {
                 HExpr::new(H::Builtin(Builtin::Clone, vec![recv]), rty, span)
             }
             "castTo" => self.cast_expr(recv, args, span),
+            "isType" => self.is_type_expr(recv, args, span),
             // JSON text of strings, numbers, Booleans, arrays and dictionaries (spec 14.5)
             "toJson" => {
                 let a = self.bargs(args, &[P::Val(Type::int64())], 0, "toJson", span)?;
@@ -172,7 +211,7 @@ impl<'a> Checker<'a> {
 
     pub fn builtin_method(&mut self, obj: &'a ast::Expr, recv: HExpr, name: &str, args: &'a [ast::Arg], _expected: Option<&Type>, span: Span) -> Option<HExpr> {
         let rty = recv.ty.deref().clone();
-        if matches!(rty, Type::Nullable(_) | Type::Null) && !matches!(name, "equals" | "isSameReferenceWith" | "toString" | "castTo") {
+        if matches!(rty, Type::Nullable(_) | Type::Null) && !matches!(name, "equals" | "isSameReferenceWith" | "toString" | "castTo" | "isType") {
             let n = self.tname(&rty);
             self.err(span, format!("cannot call '{}' on nullable type {}; check for null first or use '!'", name, n));
             return Some(self.none(span));

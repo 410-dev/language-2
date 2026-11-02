@@ -341,6 +341,7 @@ impl<'a> Checker<'a> {
             Type::Array(_) => vec![Recv::Array],
             Type::Dict(..) => vec![Recv::Dict],
             Type::Func(..) => vec![Recv::Func],
+            Type::Dyn => vec![Recv::Dyn],
             _ => vec![],
         };
         v.push(Recv::Any);

@@ -199,6 +199,8 @@ pub struct FnCtx {
     pub this_local: Option<LocalId>,
     /// Locals holding lambdas that borrow variables of this function (they may not escape).
     pub borrowing_lambdas: HashSet<LocalId>,
+    /// Locals declared as `STVariable` (they accept `.isType(T)`).
+    pub st_vars: HashSet<LocalId>,
 }
 
 impl FnCtx {
@@ -225,6 +227,7 @@ impl FnCtx {
             is_move_lambda: false,
             this_local: None,
             borrowing_lambdas: HashSet::new(),
+            st_vars: HashSet::new(),
         }
     }
 }

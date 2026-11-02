@@ -54,6 +54,8 @@ pub enum Op {
     NonNull(bool),
     Convert(u32),
     Cast(u32, bool),
+    /// Pops a value and pushes whether it conforms to type `types[t]` (`.isType`).
+    IsType(u32),
     Call(u32, u32),
     CallVirtual(u32, u32),
     CallClosure(u32),
@@ -170,7 +172,7 @@ fn effect(op: &Op) -> (u32, u32) {
         Op::Pop | Op::StoreLocal(..) | Op::InitLocal(_) | Op::StoreGlobal(..) | Op::StoreDeref(..) | Op::JumpIfFalse(_) | Op::JumpIfTrue(_) | Op::DropTop | Op::Free | Op::Return | Op::Throw => (1, 0),
         Op::SetField(..) | Op::StoreRef(_) => (2, 0),
         Op::ElemRef => (2, 1),
-        Op::GetField(_) | Op::FieldRef(_) | Op::Deref | Op::TupleGet(_) | Op::Neg(_) | Op::BitNot | Op::Not | Op::NonNull(_) | Op::Convert(_) | Op::Cast(..) => (1, 1),
+        Op::GetField(_) | Op::FieldRef(_) | Op::Deref | Op::TupleGet(_) | Op::Neg(_) | Op::BitNot | Op::Not | Op::NonNull(_) | Op::Convert(_) | Op::Cast(..) | Op::IsType(_) => (1, 1),
         Op::MakeTuple(n) | Op::MakeArray(n) | Op::Concat(n) | Op::Call(_, n) | Op::CallVirtual(_, n) | Op::New(_, _, n) | Op::Builtin(_, n) | Op::BuiltinMutLocal(_, _, n) | Op::MakeClosure(_, n) => (n, 1),
         Op::MakeDict(n) => (2 * n, 1),
         Op::Arith(..) | Op::Cmp(_) => (2, 1),
@@ -747,6 +749,11 @@ impl<'h> FnCompiler<'h> {
                 self.expr(a);
                 let t = self.rt(&e.ty);
                 self.emit(Op::Cast(t, *wrap));
+            }
+            ExprKind::IsType(a, ty) => {
+                self.expr(a);
+                let t = self.rt(ty);
+                self.emit(Op::IsType(t));
             }
             ExprKind::Call(f, args) => {
                 let n = self.args(args);

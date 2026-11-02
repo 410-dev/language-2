@@ -11,6 +11,8 @@
 pub enum Recv {
     /// Every value (`equals`, `toString`, `clone`, ...).
     Any,
+    /// `DTVariable` values (`isType`).
+    Dyn,
     Str,
     /// Integer and float numbers.
     Num,
@@ -58,6 +60,7 @@ pub const MEMBERS: &[Member] = &[
     m(Any, "clone", "", "Self", "복제 (copy-on-write)."),
     m(Any, "castTo", "Type type", "type", "명시적 타입 변환 (4.11)."),
     m(Any, "toJson", "", "String", "JSON 텍스트 (14.5)."),
+    m(Dyn, "isType", "Type type", "Boolean", "실제 값이 `type`인지 (4.9). `DTVariable`과 `STVariable`에만 있다."),
     m(Any, "toJson", "Int64 indent", "String", "들여쓰기 `indent`칸의 JSON 텍스트 (14.5)."),
     // ---------------------------------------------------------------- String (11.3)
     m(Str, "length", "", "Int64", "문자 수."),

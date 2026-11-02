@@ -1167,7 +1167,8 @@ impl Parser {
                 }
                 _ => None,
             };
-            let value = self.expr()?;
+            // type arguments such as `x.castTo(String|Int64)` parse like index arguments
+            let value = self.index_arg()?;
             args.push(Arg { name, value });
             if !self.eat(&Tok::Comma) {
                 break;

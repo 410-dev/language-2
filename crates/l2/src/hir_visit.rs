@@ -25,7 +25,8 @@ pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         | ExprKind::NonNull(a)
         | ExprKind::Unwrap(a)
         | ExprKind::Convert(a)
-        | ExprKind::Cast(a, _) => walk_expr(a, f),
+        | ExprKind::Cast(a, _)
+        | ExprKind::IsType(a, _) => walk_expr(a, f),
         ExprKind::Arith(_, a, b, _)
         | ExprKind::Cmp(_, a, b)
         | ExprKind::And(a, b)

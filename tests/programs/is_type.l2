@@ -1,0 +1,71 @@
+@using sdk 1
+@runtime compiler interpreter bytecode
+using stdio as stdio
+using data.Json as Json
+
+// spec 4.9: .isType(T) on DTVariable and STVariable values
+
+class Animal {
+    public Animal() {}
+}
+
+class Dog extends Animal {
+    public Dog() {}
+}
+
+function String kind(&DTVariable v) {
+    switch (v as x) {
+        case x.isType(Null):
+            return "null"
+        case x.isType(String):
+            return "string"
+        case x.isType(Int64):
+            return "integer"
+        case x.isType(Float64):
+            return "number"
+        case x.isType(Boolean):
+            return "boolean"
+        case x.isType(DTVariable[]):
+            return "array"
+        case x.isType(Dictionary[String, DTVariable]):
+            return "object"
+        default:
+            return "other"
+    }
+}
+
+function void main() throws Exception {
+    // exact runtime type, no numeric conversion
+    DTVariable z = 1
+    stdio.println(f"{z.isType(Int32)} {z.isType(Int64)} {z.isType(Float64)} {z.isType(DTVariable)}")
+    z = "text"
+    Boolean inUnion = z.isType(String|Int64)
+    stdio.println(f"{z.isType(String)} {z.isType(Int32)} {z.isType(String?)} {inUnion}")
+    z = [1, 2, 3]
+    stdio.println(f"{z.isType(Int32[])} {z.isType(Int64[])} {z.isType(String[])}")
+
+    // JSON values: integers are Int64, other numbers Float64
+    Dictionary[String, DTVariable] cfg = Json.decode[Dictionary[String, DTVariable]](
+        "{\"name\": \"app\", \"port\": 8080, \"ratio\": 0.5, \"debug\": true, \"tags\": [\"a\", \"b\"], \"db\": {\"host\": \"h\"}, \"none\": null}")
+    for (k in cfg.keys()) {
+        stdio.println(f"{k}: {kind(&cfg[k])}")
+    }
+    // the receiver is borrowed: no move out of the dictionary
+    if (cfg.containsKey("port") and cfg["port"].isType(Int64)) {
+        Int64 port = cfg["port"].castTo(Int64)
+        stdio.println(port + 1)
+    }
+    stdio.println(f"{cfg["tags"].isType(String[])} {cfg["tags"].isType(Int64[])} {cfg["db"].isType(Dictionary[String, String])}")
+
+    // STVariable: the runtime type of the value, including subclasses
+    STVariable n = 7
+    STVariable s = "hi"
+    STVariable a = new Dog()
+    stdio.println(f"{n.isType(Int32)} {n.isType(Int64)} {s.isType(String)}")
+    stdio.println(f"{a.isType(Dog)} {a.isType(Animal)} {a.isType(String)}")
+    Animal base = new Animal()
+    STVariable b = base
+    stdio.println(f"{b.isType(Dog)} {b.isType(Animal)}")
+    Function[(), Boolean] f = () -> s.isType(String)
+    stdio.println(f())
+}

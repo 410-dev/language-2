@@ -197,7 +197,7 @@ impl<'p> Flow<'p> {
                     st.moved.set(*id);
                 }
             }
-            ExprKind::Deref(a) | ExprKind::Field(a, _) | ExprKind::TupleGet(a, _) | ExprKind::Unary(_, a) | ExprKind::NonNull(a) | ExprKind::Unwrap(a) | ExprKind::Convert(a) | ExprKind::Cast(a, _) => {
+            ExprKind::Deref(a) | ExprKind::Field(a, _) | ExprKind::TupleGet(a, _) | ExprKind::Unary(_, a) | ExprKind::NonNull(a) | ExprKind::Unwrap(a) | ExprKind::Convert(a) | ExprKind::Cast(a, _) | ExprKind::IsType(a, _) => {
                 self.expr(a, st)
             }
             ExprKind::Arith(_, a, b, _) | ExprKind::Cmp(_, a, b) => {
