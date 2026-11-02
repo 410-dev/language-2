@@ -7,28 +7,33 @@
 //! * runtime functions borrow their box arguments unless documented otherwise;
 //! * user functions own their parameters and return owned boxes.
 //!
-//! Exceptions are signalled through a pending-exception flag (`L2_PENDING`) that generated code
-//! checks after every call that may throw.
+//! Exceptions are signalled through a per-thread pending-exception flag (its address comes from
+//! `l2_pending_ptr`) that generated code checks after every call that may throw.
+//!
+//! The class table is shared by all threads; pending exceptions and static fields belong to each
+//! thread (spec 9.9).
 
 #![allow(clippy::missing_safety_doc)]
 
 use l2_runtime::builtins;
+use l2_runtime::sys::thread;
 use l2_runtime::ops::{self, ArithOp, CmpOp};
 use l2_runtime::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 pub type BoxPtr = *mut Value;
 
-#[no_mangle]
-pub static mut L2_PENDING: u8 = 0;
+thread_local! {
+    static PENDING: Cell<u8> = const { Cell::new(0) };
+}
 
-/// Address of the pending-exception flag, for programs linked against the shared runtime
-/// (they cannot import data symbols directly).
+/// Address of the calling thread's pending-exception flag (valid for the thread's lifetime).
 #[no_mangle]
 pub extern "C" fn l2_pending_ptr() -> *mut u8 {
-    std::ptr::addr_of_mut!(L2_PENDING)
+    PENDING.with(|p| p.as_ptr())
 }
 
 type ToStringFn = extern "C" fn(BoxPtr) -> BoxPtr;
@@ -70,16 +75,35 @@ struct Class {
     from_json: Option<ToStringFn>,
 }
 
-struct State {
+/// The program's description, shared by all threads.
+struct Prog {
     classes: Vec<Class>,
     exc: Vec<u32>,
-    pending: Option<Value>,
-    types: HashMap<usize, RtType>,
     args: Vec<String>,
 }
 
+/// Static fields: names and `Immutable` flags.
+struct Statics {
+    names: Vec<String>,
+    immutable: Vec<bool>,
+}
+
+static PROG: OnceLock<Prog> = OnceLock::new();
+static STATICS: OnceLock<Statics> = OnceLock::new();
+
+fn prog() -> &'static Prog {
+    PROG.get().expect("runtime not initialised")
+}
+
+struct State {
+    pending: Option<Value>,
+    types: HashMap<usize, RtType>,
+    /// This thread's static field cells; null = not available on this thread.
+    globals: Vec<BoxPtr>,
+}
+
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { classes: Vec::new(), exc: Vec::new(), pending: None, types: HashMap::new(), args: Vec::new() });
+    static ST: RefCell<State> = RefCell::new(State { pending: None, types: HashMap::new(), globals: Vec::new() });
 }
 
 unsafe fn cstr(p: *const u8) -> String {
@@ -91,16 +115,16 @@ unsafe fn cstr(p: *const u8) -> String {
 
 fn set_pending(v: Value) {
     ST.with(|s| s.borrow_mut().pending = Some(v));
-    unsafe { L2_PENDING = 1 };
+    PENDING.with(|p| p.set(1));
 }
 
 fn take_pending() -> Option<Value> {
-    unsafe { L2_PENDING = 0 };
+    PENDING.with(|p| p.set(0));
     ST.with(|s| s.borrow_mut().pending.take())
 }
 
 fn exception(kind: ExcKind, msg: String) -> Value {
-    let cls = ST.with(|s| s.borrow().exc.get(kind as usize).copied().unwrap_or(0));
+    let cls = prog().exc.get(kind as usize).copied().unwrap_or(0);
     Value::Object(Rc::new(Object { class: cls, fields: RefCell::new(vec![Value::str(msg)]), freed: Cell::new(false) }))
 }
 
@@ -130,7 +154,7 @@ unsafe fn vals(p: *const BoxPtr, n: i32) -> Vec<Value> {
 }
 
 fn class_of_name(cls: u32) -> String {
-    ST.with(|s| s.borrow().classes.get(cls as usize).map(|c| c.name.clone()).unwrap_or_default())
+    prog().classes.get(cls as usize).map(|c| c.name.clone()).unwrap_or_default()
 }
 
 /// Host implementation that calls back into compiled code.
@@ -154,7 +178,7 @@ impl Host for NHost {
         if o.freed.get() {
             return Err(exception(ExcKind::UseAfterFree, "use of freed object".into()));
         }
-        let f = ST.with(|s| s.borrow().classes.get(o.class as usize).and_then(|c| c.to_string));
+        let f = prog().classes.get(o.class as usize).and_then(|c| c.to_string);
         if let Some(f) = f {
             let r = f(bx(Value::Object(o.clone())));
             Self::check()?;
@@ -168,7 +192,7 @@ impl Host for NHost {
         default_object_string(o, self)
     }
     fn obj_to_json(&mut self, o: &Rc<Object>) -> Result<Option<Value>, Value> {
-        let f = ST.with(|s| s.borrow().classes.get(o.class as usize).and_then(|c| c.to_json));
+        let f = prog().classes.get(o.class as usize).and_then(|c| c.to_json);
         let Some(f) = f else { return Ok(None) };
         let r = f(bx(Value::Object(o.clone())));
         Self::check()?;
@@ -177,7 +201,7 @@ impl Host for NHost {
         Ok(Some(v))
     }
     fn obj_from_json(&mut self, cls: u32, v: &Value) -> Result<Option<Value>, Value> {
-        let f = ST.with(|s| s.borrow().classes.get(cls as usize).and_then(|c| c.from_json));
+        let f = prog().classes.get(cls as usize).and_then(|c| c.from_json);
         let Some(f) = f else { return Ok(None) };
         let r = f(bx(v.clone()));
         Self::check()?;
@@ -189,7 +213,7 @@ impl Host for NHost {
         default_object_string(o, self)
     }
     fn obj_equals(&mut self, a: &Rc<Object>, b: &Rc<Object>) -> Result<bool, Value> {
-        let f = ST.with(|s| s.borrow().classes.get(a.class as usize).and_then(|c| c.equals));
+        let f = prog().classes.get(a.class as usize).and_then(|c| c.equals);
         if let Some(f) = f {
             let r = f(bx(Value::Object(a.clone())), bx(Value::Object(b.clone())));
             Self::check()?;
@@ -198,7 +222,7 @@ impl Host for NHost {
         ops::fields_equal(a, b, self)
     }
     fn obj_compare(&mut self, a: &Rc<Object>, b: &Rc<Object>) -> Result<i32, Value> {
-        let f = ST.with(|s| s.borrow().classes.get(a.class as usize).and_then(|c| c.compare));
+        let f = prog().classes.get(a.class as usize).and_then(|c| c.compare);
         match f {
             Some(f) => {
                 let r = f(bx(Value::Object(a.clone())), bx(Value::Object(b.clone())));
@@ -209,32 +233,88 @@ impl Host for NHost {
         }
     }
     fn is_subclass(&self, cls: u32, of: u32) -> bool {
-        ST.with(|s| {
-            let s = s.borrow();
-            let mut c = Some(cls);
-            while let Some(cc) = c {
-                if cc == of {
-                    return true;
-                }
-                c = s.classes.get(cc as usize).and_then(|k| k.parent);
+        let s = prog();
+        let mut c = Some(cls);
+        while let Some(cc) = c {
+            if cc == of {
+                return true;
             }
-            false
-        })
+            c = s.classes.get(cc as usize).and_then(|k| k.parent);
+        }
+        false
     }
     fn implements(&self, cls: u32, iface: u32) -> bool {
-        ST.with(|s| s.borrow().classes.get(cls as usize).map(|c| c.ifaces.contains(&iface)).unwrap_or(false))
+        prog().classes.get(cls as usize).map(|c| c.ifaces.contains(&iface)).unwrap_or(false)
     }
     fn class_name(&self, cls: u32) -> String {
         class_of_name(cls)
     }
+    fn throw_value(&mut self, v: Value) -> Value {
+        v
+    }
+    fn spawn(&mut self, name: Option<String>, body: Value) -> Result<Value, Value> {
+        let body = thread::Sendable::new(body).map_err(|m| exception(ExcKind::IllegalArgument, m))?;
+        let statics = export_statics()?;
+        let st = thread::spawn(
+            name,
+            Box::new(move || unsafe {
+                let cells = statics.into_iter().map(|v| v.map(|v| l2_cell_new(bx(v.into_value()))).unwrap_or(std::ptr::null_mut())).collect();
+                ST.with(|s| s.borrow_mut().globals = cells);
+                let b = bx(body.into_value());
+                let f = l2_closure_fn(b);
+                if !f.is_null() {
+                    let f: extern "C" fn(BoxPtr) = std::mem::transmute(f);
+                    f(b);
+                }
+                report_uncaught();
+                l2_free(b);
+                let cells = ST.with(|s| std::mem::take(&mut s.borrow_mut().globals));
+                for c in cells {
+                    l2_free(c);
+                }
+            }),
+        )
+        .map_err(|m| exception(ExcKind::IllegalState, m))?;
+        Ok(thread::thread_handle(st))
+    }
+}
+
+/// Copies of this thread's `Immutable` statics for a new thread (`None`: main thread only).
+fn export_statics() -> Result<Vec<Option<thread::Sendable>>, Value> {
+    let Some(info) = STATICS.get() else { return Ok(Vec::new()) };
+    let cells = ST.with(|s| s.borrow().globals.clone());
+    let mut out = Vec::with_capacity(cells.len());
+    for (i, c) in cells.into_iter().enumerate() {
+        out.push(if info.immutable[i] && !c.is_null() {
+            let v = unsafe { ref_target(c) }.map(|t| t.get()).unwrap_or(Value::Null);
+            Some(thread::Sendable::new(v).map_err(|m| exception(ExcKind::IllegalArgument, m))?)
+        } else {
+            None
+        });
+    }
+    Ok(out)
+}
+
+/// Prints the pending exception of a finished thread; whether there was one.
+fn report_uncaught() -> bool {
+    match take_pending() {
+        Some(e) => {
+            builtins::flush_out();
+            let msg = match &e {
+                Value::Object(o) => NHost.obj_to_string(o).unwrap_or_else(|_| class_of_name(o.class)),
+                other => format!("{:?}", other),
+            };
+            let _ = take_pending();
+            eprintln!("Exception in thread \"{}\" {}", thread::current().name, msg);
+            true
+        }
+        None => false,
+    }
 }
 
 fn default_object_string(o: &Rc<Object>, h: &mut NHost) -> Result<String, Value> {
-    let (name, throwable, names) = ST.with(|s| {
-        let s = s.borrow();
-        let c = &s.classes[o.class as usize];
-        (c.name.clone(), c.throwable, c.field_names.clone())
-    });
+    let c = &prog().classes[o.class as usize];
+    let (name, throwable, names) = (c.name.clone(), c.throwable, c.field_names.clone());
     if throwable {
         let msg = match o.fields.borrow().first() {
             Some(Value::Str(s)) => s.to_string(),
@@ -307,35 +387,42 @@ pub unsafe extern "C" fn l2_rt_init(classes: *const ClassDesc, n: i32, exc: *con
     }
     let excs = (0..nexc as usize).map(|i| *exc.add(i) as u32).collect();
     let args: Vec<String> = (1..argc.max(1) as usize).map(|i| cstr(*argv.add(i))).collect();
-    ST.with(|s| {
-        let mut s = s.borrow_mut();
-        s.classes = cs;
-        s.exc = excs;
-        s.args = args;
-    });
+    let _ = PROG.set(Prog { classes: cs, exc: excs, args });
 }
 
 #[no_mangle]
 pub extern "C" fn l2_args() -> BoxPtr {
-    let args = ST.with(|s| s.borrow().args.clone());
+    let args = prog().args.clone();
     bx(Value::array(args.into_iter().map(Value::str).collect(), false))
 }
 
-/// Finishes the program: reports an uncaught exception and flushes stdout.
+/// Creates the main thread's static field cells.
+#[no_mangle]
+pub unsafe extern "C" fn l2_globals_init(names: *const *const u8, immutable: *const u8, n: i32) {
+    let n = n.max(0) as usize;
+    let _ = STATICS.set(Statics { names: (0..n).map(|i| cstr(*names.add(i))).collect(), immutable: (0..n).map(|i| *immutable.add(i) != 0).collect() });
+    let cells = (0..n).map(|_| l2_cell_new(std::ptr::null_mut())).collect();
+    ST.with(|s| s.borrow_mut().globals = cells);
+}
+
+/// The cell of static field `i` on this thread (borrowed); IllegalStateException when the field
+/// belongs to the main thread.
+#[no_mangle]
+pub extern "C" fn l2_global(i: i32) -> BoxPtr {
+    let c = ST.with(|s| s.borrow().globals.get(i as usize).copied().unwrap_or(std::ptr::null_mut()));
+    if c.is_null() {
+        let name = STATICS.get().and_then(|s| s.names.get(i as usize).cloned()).unwrap_or_default();
+        rt_throw(ExcKind::IllegalState, format!("static field '{}' belongs to the main thread; share state between threads through an Immutable Mutex, AtomicInt64 or Channel", name));
+    }
+    c
+}
+
+/// Finishes the program: reports an uncaught exception, waits for the other threads and
+/// flushes stdout.
 #[no_mangle]
 pub extern "C" fn l2_rt_finish(code: i32) -> i32 {
-    let code = match take_pending() {
-        Some(e) => {
-            builtins::flush_out();
-            let msg = match &e {
-                Value::Object(o) => NHost.obj_to_string(o).unwrap_or_else(|_| class_of_name(o.class)),
-                other => format!("{:?}", other),
-            };
-            eprintln!("Exception in thread \"main\" {}", msg);
-            1
-        }
-        None => code,
-    };
+    let code = if report_uncaught() { 1 } else { code };
+    thread::join_all();
     builtins::flush_out();
     code
 }
@@ -521,7 +608,7 @@ unsafe fn object(p: BoxPtr) -> Option<Rc<Object>> {
 
 #[no_mangle]
 pub extern "C" fn l2_new_object(cls: i32) -> BoxPtr {
-    let nullable = ST.with(|s| s.borrow().classes[cls as usize].field_nullable.clone());
+    let nullable = prog().classes[cls as usize].field_nullable.clone();
     let fields = nullable.iter().map(|n| if *n { Value::Null } else { Value::Void }).collect();
     bx(Value::Object(Rc::new(Object { class: cls as u32, fields: RefCell::new(fields), freed: Cell::new(false) })))
 }
@@ -880,7 +967,7 @@ fn drop_rec(v: &Value) -> Result<(), Value> {
             if o.freed.get() {
                 return Ok(());
             }
-            let f = ST.with(|s| s.borrow().classes.get(o.class as usize).and_then(|c| c.drop));
+            let f = prog().classes.get(o.class as usize).and_then(|c| c.drop);
             if let Some(f) = f {
                 f(bx(Value::Object(o.clone())));
                 NHost::check()?;
@@ -915,7 +1002,7 @@ fn free_rec(v: &Value) -> Result<(), Value> {
             if o.freed.get() {
                 return Ok(());
             }
-            let f = ST.with(|s| s.borrow().classes.get(o.class as usize).and_then(|c| c.drop));
+            let f = prog().classes.get(o.class as usize).and_then(|c| c.drop);
             if let Some(f) = f {
                 f(bx(Value::Object(o.clone())));
                 NHost::check()?;

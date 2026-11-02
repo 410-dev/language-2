@@ -196,9 +196,21 @@ public class PlatformTask {
         throw UnsupportedOperationException(f"task{label()} has nothing to run on {p.systemName}")
     }
 
-    // Not available yet: needs the multithreading runtime.
-    public function *PlatformTask executePromise(&Promise promise) {
-        throw UnsupportedOperationException("PlatformTask.executePromise is not implemented yet (it needs multithreading); use execute() and wait()")
+    // Like execute(); `promise` completes with the exit code when the task finishes. Actions
+    // (lambdas) run here, so the promise is already complete when this returns.
+    public function *PlatformTask executePromise(&Promise[Int64] promise) {
+        execute()
+        if (finished) {
+            promise.complete(code)
+            return this
+        }
+        Promise[Int64] done = promise.clone()
+        DTVariable p = process.clone()
+        Thread.start(move () -> {
+            c, o, e = intr.procWait(p)
+            done.complete(c)
+        })
+        return this
     }
 
     private function String label() {

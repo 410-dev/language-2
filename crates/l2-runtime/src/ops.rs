@@ -483,7 +483,7 @@ pub fn values_equal<H: Host>(a: &Value, b: &Value, h: &mut H) -> Result<bool, H:
             h.obj_equals(x, y)?
         }
         (Value::Closure(x), Value::Closure(y)) => Rc::ptr_eq(x, y),
-        (Value::Handle(x), Value::Handle(y)) => Rc::ptr_eq(x, y),
+        (Value::Handle(x), Value::Handle(y)) => std::sync::Arc::ptr_eq(x, y),
         _ => match num_cmp(a, b) {
             Some(o) => o == Ordering::Equal,
             None => false,

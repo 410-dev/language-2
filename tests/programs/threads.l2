@@ -1,0 +1,168 @@
+@using sdk 1
+using stdio as stdio
+using system.*
+using net.*
+
+// Threads, promises, channels, mutexes and atomics (spec 9.9, 14.16). Only output whose order
+// is fixed by join / await / channel order is printed.
+
+public class Stats {
+    public static Immutable AtomicInt64 hits = new AtomicInt64(0)
+    public static Immutable Mutex[Int64[]] seen = new Mutex[Int64[]](Int64.array())
+    public static Immutable String greeting = "shared greeting"
+    public static Int64 mainOnly = 5
+}
+
+public class Node {
+    public String label
+    public Node? next = null
+
+    public Node(&String label) {
+        this.label = label.clone()
+    }
+}
+
+function Int64 fib(Int64 n) {
+    return n < 2 ? n : fib(n - 1) + fib(n - 2)
+}
+
+function void serve(TcpSocket conn) {
+    String? line = conn.readLine()
+    conn.writeLine(f"echo {line!}")
+    conn.close()
+}
+
+function void main() {
+    // start / join
+    Thread t = Thread.start(move () -> {
+        stdio.println("in thread")
+    })
+    t.join()
+    stdio.println(f"alive after join: {t.isAlive()}")
+    Thread named = Thread.start("worker", move () -> {
+        stdio.println(Threads.current().name())
+    })
+    named.join()
+    stdio.println(Threads.main.isMain())
+
+    // atomics and a mutex shared through Immutable statics
+    Thread[] ts = Thread.array()
+    for (Int64 i = 0; i < 4; i += 1) {
+        Int64 k = i
+        ts.add(Thread.start(move () -> {
+            for (Int64 j = 0; j < 1000; j += 1) {
+                Stats.hits.increment()
+            }
+            Stats.seen.lock((*Int64[] xs) -> {
+                xs.add(k)
+            })
+        }))
+    }
+    for (th in ts) {
+        th.join()
+    }
+    stdio.println(Stats.hits.get())
+    Int64[] seen = Stats.seen.get()
+    seen.sort()
+    stdio.println(seen)
+    stdio.println(Stats.hits.compareAndSet(4000, 1))
+    stdio.println(Stats.hits.getAndSet(7))
+    stdio.println(Stats.hits)
+
+    // values cross by move; shared copy-on-write data is copied
+    String text = "abc"
+    String copy = text.clone()
+    Node a = new Node("a")
+    a.next = new Node("b")
+    Promise[String] joined = Promise.run(move () -> {
+        copy.append("!")
+        return f"{copy} {a.label}->{a.next!.label} {Stats.greeting}"
+    })
+    stdio.println(joined.await())
+    stdio.println(text)
+
+    // promises: results, exceptions, manual completion
+    Promise[Int64] p = Promise.run(move () -> fib(20))
+    stdio.println(p.await())
+    stdio.println(p.await())
+    stdio.println(p.isDone())
+    Promise[Int64] bad = Promise.run(move () -> 10 / 0)
+    try {
+        bad.await()
+    } catch (ArithmeticException e) {
+        stdio.println(f"caught: {e}")
+    }
+    stdio.println(bad.isFailed())
+    Promise[String] manual = new Promise[String]()
+    stdio.println(manual)
+    try {
+        manual.await(10)
+    } catch (TimeoutException e) {
+        stdio.println("timed out")
+    }
+    manual.complete("done")
+    stdio.println(manual.await())
+    try {
+        manual.complete("again")
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+
+    // channels
+    Channel[String] ch = new Channel[String](2)
+    Channel[String] tx = ch.clone()
+    Thread.start(move () -> {
+        for (Int64 i = 0; i < 5; i += 1) {
+            tx.send(f"msg {i}")
+        }
+        tx.close()
+    })
+    for (String? m = ch.receive(); m != null; m = ch.receive()) {
+        stdio.println(m!)
+    }
+    stdio.println(ch.isClosed())
+    stdio.println(ch.tryReceive() == null)
+    try {
+        ch.send("late")
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+
+    // mutex misuse
+    Mutex[Int64] m = new Mutex[Int64](1)
+    try {
+        m.lock((*Int64 x) -> {
+            m.set(2)
+        })
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+    m.lock((*Int64 x) -> {
+        x += 10
+    })
+    stdio.println(m.get())
+
+    // a server handling each connection on its own thread
+    TcpServer server = new TcpServer(0)
+    Int64 port = server.port()
+    Thread acceptor = Thread.start(move () -> {
+        for (Int64 i = 0; i < 2; i += 1) {
+            TcpSocket conn = server.accept()
+            Thread.start(move () -> serve(conn))
+        }
+    })
+    for (Int64 i = 0; i < 2; i += 1) {
+        TcpSocket c = new TcpSocket("127.0.0.1", port)
+        c.writeLine(f"hello {i}")
+        stdio.println(c.readLine()!)
+        c.close()
+    }
+    acceptor.join()
+
+    // statics that are not Immutable belong to the main thread
+    Thread s = Thread.start("bad", move () -> {
+        stdio.println(Stats.mainOnly)
+    })
+    s.join()
+    stdio.println("end")
+}

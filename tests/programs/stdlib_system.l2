@@ -64,12 +64,15 @@ function void main() {
     } catch (UnsupportedOperationException e) {
         stdio.println(e.getMessage().startsWith("task 'empty' has nothing to run"))
     }
-    try {
-        Promise pr = new Promise()
-        new PlatformTask().executePromise(&pr)
-    } catch (UnsupportedOperationException e) {
-        stdio.println("executePromise: not implemented yet")
-    }
+    Promise[Int64] pr = new Promise[Int64]()
+    PlatformTask bg = new PlatformTask()
+        .windows(["cmd", "/c", "exit 3"])
+        .mac(["sh", "-c", "exit 3"])
+        .linux(["sh", "-c", "exit 3"])
+        .executePromise(&pr)
+    Promise[Int64] pa = new Promise[Int64]()
+    new PlatformTask().windows(() -> {}).mac(() -> {}).linux(() -> {}).executePromise(&pa)
+    stdio.println(f"executePromise: {pr.await()} {pa.isDone()} {pa.await()} {bg.exitCode()}")
 
     // durations
     Duration d = Duration.ofMinutes(2) + Duration.ofMillis(1500)

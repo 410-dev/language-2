@@ -2,9 +2,10 @@
 
 use crate::bytecode::{Chunk, Module, Op};
 use crate::hir::*;
-use crate::interp::{default_object_string, make_exception, Exc, MAX_DEPTH};
+use crate::interp::{default_object_string, export_statics, foreign_static, make_exception, Exc, MAX_DEPTH};
 use l2_runtime::builtins;
 use l2_runtime::ops;
+use l2_runtime::sys::thread;
 use l2_runtime::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,6 +14,8 @@ pub struct Vm<'p> {
     p: &'p Program,
     m: &'p Module,
     globals: Vec<Rc<RefCell<Value>>>,
+    /// Started by `Thread.start`: only `Immutable` statics are available (spec 9.9).
+    child: bool,
     depth: usize,
 }
 
@@ -69,6 +72,36 @@ impl<'p> Host for Vm<'p> {
     fn class_name(&self, cls: u32) -> String {
         self.p.classes[cls as usize].name.clone()
     }
+    fn throw_value(&mut self, v: Value) -> Exc {
+        Exc(v)
+    }
+    fn spawn(&mut self, name: Option<String>, body: Value) -> Result<Value, Exc> {
+        let body = thread::Sendable::new(body).map_err(|m| self.throw(ExcKind::IllegalArgument, m))?;
+        let globals = self.globals.clone();
+        let p = self.p;
+        let statics = export_statics(p, &globals, self)?;
+        // SAFETY: `run_module` joins every thread before it returns, so the program outlives them.
+        let p: &'static Program = unsafe { &*(self.p as *const Program) };
+        let st = thread::spawn(
+            name,
+            Box::new(move || {
+                // constants hold reference-counted values, so each thread compiles its own module
+                let m = crate::bytecode::compile(p);
+                let globals = statics.into_iter().map(|v| Rc::new(RefCell::new(v.map(thread::Sendable::into_value).unwrap_or(Value::Void)))).collect();
+                let mut vm = Vm { p, m: &m, globals, child: true, depth: 0 };
+                let body = body.into_value();
+                let r = match &body {
+                    Value::Closure(cl) => vm.call(cl.func as u32, vec![], Some(&cl.captures)),
+                    _ => Ok(Value::Void),
+                };
+                if let Err(e) = r {
+                    vm.uncaught(e);
+                }
+            }),
+        )
+        .map_err(|m| self.throw(ExcKind::IllegalState, m))?;
+        Ok(thread::thread_handle(st))
+    }
 }
 
 /// Compiles the program to bytecode and runs it. Returns the exit code.
@@ -78,7 +111,7 @@ pub fn run(p: &Program, args: Vec<String>) -> i32 {
 }
 
 pub fn run_module(p: &Program, m: &Module, args: Vec<String>) -> i32 {
-    let mut vm = Vm { p, m, globals: p.globals.iter().map(|_| Rc::new(RefCell::new(Value::Void))).collect(), depth: 0 };
+    let mut vm = Vm { p, m, globals: p.globals.iter().map(|_| Rc::new(RefCell::new(Value::Void))).collect(), child: false, depth: 0 };
     let code = match vm.call(p.init, vec![], None) {
         Err(e) => vm.uncaught(e),
         Ok(_) => {
@@ -90,6 +123,7 @@ pub fn run_module(p: &Program, m: &Module, args: Vec<String>) -> i32 {
             }
         }
     };
+    thread::join_all();
     builtins::flush_out();
     code
 }
@@ -99,6 +133,14 @@ fn cell(v: Value) -> Value {
 }
 
 impl<'p> Vm<'p> {
+    fn global(&mut self, g: u32) -> Result<Rc<RefCell<Value>>, Exc> {
+        if self.child && !self.p.globals[g as usize].immutable {
+            let p = self.p;
+            return Err(foreign_static(p, g, self));
+        }
+        Ok(self.globals[g as usize].clone())
+    }
+
     fn uncaught(&mut self, e: Exc) -> i32 {
         builtins::flush_out();
         let msg = match &e.0 {
@@ -108,7 +150,7 @@ impl<'p> Vm<'p> {
             },
             other => format!("{:?}", other),
         };
-        eprintln!("Exception in thread \"main\" {}", msg);
+        eprintln!("Exception in thread \"{}\" {}", thread::current().name, msg);
         1
     }
 
@@ -316,16 +358,24 @@ impl<'p> Vm<'p> {
                     }
                     stack.push(locals[i].clone());
                 }
-                Op::LoadGlobal(g) => stack.push(self.globals[g as usize].borrow().clone()),
+                Op::LoadGlobal(g) => {
+                    let cell = tri!(self.global(g));
+                    let v = cell.borrow().clone();
+                    stack.push(v);
+                }
                 Op::StoreGlobal(g, drop_old) => {
                     let v = pop!();
+                    let cell = tri!(self.global(g));
                     if drop_old {
-                        let old = std::mem::replace(&mut *self.globals[g as usize].borrow_mut(), Value::Void);
+                        let old = std::mem::replace(&mut *cell.borrow_mut(), Value::Void);
                         tri!(self.drop_value(old));
                     }
-                    *self.globals[g as usize].borrow_mut() = v;
+                    *cell.borrow_mut() = v;
                 }
-                Op::GlobalRef(g) => stack.push(Value::Ref(RefTarget::Cell(self.globals[g as usize].clone()))),
+                Op::GlobalRef(g) => {
+                    let cell = tri!(self.global(g));
+                    stack.push(Value::Ref(RefTarget::Cell(cell)));
+                }
                 Op::GetField(idx) => {
                     let o = pop!();
                     let obj = tri!(self.object(&o));

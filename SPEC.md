@@ -700,6 +700,18 @@ class Holder { private &String ref }
 | `T` (소유권)        | 라이브러리가 소유권을 가져가 해제한다. 이후 사용/`free`는 금지 (탐지 가능한 경우 경고) |
 | 반환값 `T`          | 호출자가 소유하며 `free` 책임을 진다                         |
 
+### 9.9 스레드와 소유권
+스레드(14.16)는 데이터를 공유하지 않는다. 값은 소유권을 넘겨서 다른 스레드로 보낸다.
+
+- **경계를 넘는 값**: `Thread.start`와 `Promise.run`에 넘긴 람다(캡처한 값 포함), `Channel.send`로 보낸 값, `Mutex`에 넣은 값, `Promise`의 결과, 다른 스레드로 다시 던져지는 예외.
+- 경계를 넘는 값은 이동한다 (보낸 쪽에서 더 쓸 수 없다). 런타임은 이 시점에 값이 다른 변수와 함께 쓰고 있던 부분(복제 후 아직 수정하지 않은 copy-on-write 데이터, manual 모드의 별칭 등)을 실제로 복사한다. 따라서 두 스레드가 같은 데이터를 동시에 만지는 일은 없고, 프로그램에서 관찰되는 동작은 이동과 같다.
+- **공유되는 객체**: `Thread`, `Promise`, `Channel`, `Mutex`, `AtomicInt64`와 운영체제 자원(파일, 소켓, 프로세스 등)은 복사되지 않고 같은 대상을 가리킨다. 이 객체들의 `clone()`도 같은 대상을 가리키는 핸들을 하나 더 만든다. 자원에 대한 각 연산은 원자적이다.
+- **보낼 수 없는 것**: 참조(`&T`, `*T`). 스레드 람다가 바깥 변수를 빌려서 캡처하면 컴파일 에러이고, `move` 람다로 소유권을 가져가야 한다. 람다 리터럴이 아닌 함수 값이 빌린 캡처를 가지고 있으면 시작할 때 `IllegalArgumentException`.
+- **정적 필드**:
+  - `Immutable` 정적 필드는 모든 스레드에서 읽을 수 있다. 각 스레드는 시작할 때 그 값의 사본을 받는다 (공유되는 객체는 같은 대상을 가리킨다). 스레드끼리 상태를 나누려면 `Immutable` 정적 필드에 `Mutex`, `AtomicInt64`, `Channel`을 담는다.
+  - 그 밖의 정적 필드는 메인 스레드 전용이다. 다른 스레드에서 읽거나 쓰면 `IllegalStateException`.
+- manual 모드에도 같은 규칙이 적용된다. 보낸 객체에 다른 별칭이 있었다면 받는 쪽은 그 사본을 받으며, 보낸 쪽의 별칭은 원래 객체를 계속 가리킨다.
+
 ---
 
 ## 10. 클래스와 인터페이스
@@ -1215,9 +1227,9 @@ new PlatformTask().windows(() -> { ... }).mac(() -> { ... }).linux(() -> { ... }
 - `windows`, `mac`, `linux`는 명령(`String[]`) 또는 동작(`Function[(), void]`)을 받는다. `windowsPowerShell([...])`은 단어들을 이어 `powershell -Command`로 실행하며 `windows()`와 함께 쓰면 `IllegalStateException`.
 - 현재 운영체제에 해당하는 것이 없으면 `otherOS`의 동작을 실행한다. 그 안에서 `p.shell(...)`로 실행한 마지막 명령의 결과가 작업의 결과가 된다. 아무것도 없으면 `UnsupportedOperationException`.
 - 명령은 `execute()`에서 시작되어 백그라운드에서 실행되고, `wait()` / `exitCode()` / `stdout()` / `stderr()`가 끝날 때까지 기다린다. `isDone()`, `kill()`. 동작(람다)은 `execute()` 안에서 실행된다.
-- `executePromise(&Promise)`와 `Promise`는 멀티스레딩이 도입될 때 구현한다. 지금은 `UnsupportedOperationException`.
+- `executePromise(&Promise[Int64] promise)`는 `execute()`처럼 작업을 시작하고, 끝나면 `promise`를 종료 코드로 완료한다. 결과는 `promise.await()`로 받는다 (14.16). 동작(람다)은 `executePromise` 안에서 실행되고, 돌아올 때 `promise`는 이미 완료되어 있다.
 - `Platform`: `systemName`, `family`(`"windows"` / `"unix"`), `architecture`, `isWindows()`, `isMac()`, `isLinux()`, `isUnix()`, `shell(...)`.
-- `Threads`: 지금은 단일 스레드 `Threads.main`(`Thread`: `id()`, `name()`, `sleep(ms)`, `exit(code)`, `kill(code)`)만 있다.
+- `Threads`와 `Thread`는 14.16에 있다. `Threads.main.exit(code)`와 `kill(code)`는 모든 스레드를 끝낸다.
 
 ### 14.7 `time`: 시간과 날짜
 ```
@@ -1290,7 +1302,7 @@ Http.post(url, "text")  Http.postJson(url, &value)  Http.request("PUT", url, hea
 ```
 - 읽기와 쓰기는 블로킹이다. `setTimeout(ms)` 후 시간이 지나면 `TimeoutException`. 연결 실패는 `IOException`.
 - HTTP 클라이언트는 `http://`와 `https://`(TLS)를 지원하고 리다이렉트를 5번까지 따라간다. 404, 500 같은 상태는 예외가 아니라 응답이다. 헤더 이름은 소문자.
-- 동시에 여러 연결을 처리하는 서버는 멀티스레딩 도입 후 지원한다.
+- 여러 연결을 동시에 처리하려면 연결마다 스레드를 시작한다 (14.16): `TcpSocket conn = server.accept()` 후 `Thread.start(move () -> serve(conn))`.
 
 ### 14.10 `math.Random`
 ```
@@ -1390,6 +1402,58 @@ Regex.escape("1+1=2?")                                  // "1\+1=2\?"
 - 잘못된 패턴은 `IllegalArgumentException`. 리터럴 패턴(`new Regex("...")`, `Regex.fancy("...")`, String의 정규식 메서드)은 컴파일할 때 검사한다. 선형 엔진에 역참조를 쓰면 `Regex.fancy`를 쓰라는 메시지가 나온다.
 - String 메서드(`matches`, `containsMatch`, `findAll`, `replaceRegex`, `splitRegex`)는 선형 엔진을 쓰며, 컴파일된 패턴을 내부적으로 캐시한다.
 
+### 14.16 `system`: 스레드, Promise, 채널, 뮤텍스
+스레드는 운영체제 스레드다. 스레드 사이의 값 전달 규칙은 9.9를 따른다.
+```
+using system.*
+
+Thread t = Thread.start(move () -> { work() })        // Thread.start("worker", move () -> ...)
+t.join()                                              // 끝날 때까지 기다린다
+Boolean done = t.join(500)                            // 최대 500ms, 끝났으면 true
+t.isAlive()   t.id()   t.name()   Threads.current()   Threads.count()
+
+Promise[Int64] p = Promise.run(move () -> compute())  // 새 스레드에서 계산
+Int64 v = p.await()                                   // 결과, 또는 계산 중 던져진 예외를 다시 던진다
+
+Channel[String] ch = new Channel[String]()            // new Channel[String](16): 용량 16
+Channel[String] tx = ch.clone()                       // 같은 채널
+Thread.start(move () -> { tx.send("hello")  tx.close() })
+for (String? m = ch.receive(); m != null; m = ch.receive()) { stdio.println(m!) }
+
+public static Immutable Mutex[Int64[]] log = new Mutex[Int64[]](Int64.array())
+log.lock((*Int64[] xs) -> { xs.add(1) })              // 람다가 도는 동안 잠근다
+Int64[] snapshot = log.get()                          // 복제본
+
+public static Immutable AtomicInt64 hits = new AtomicInt64(0)
+hits.increment()   hits.add(5)   hits.get()   hits.set(0)   hits.compareAndSet(0, 1)
+```
+- **Thread**
+  - `Thread.start(body)`, `Thread.start(&String name, body)`: `body`(`Function[(), void]`)를 새 스레드에서 실행하고 바로 돌아온다. 이름을 주지 않으면 `"Thread-<id>"`이다. 메인 스레드의 id는 0, 새 스레드는 1부터 차례로 받는다.
+  - `join()`은 끝날 때까지, `join(millis)`는 최대 `millis` 밀리초 기다린다. `isAlive()`, `id()`, `name()`, `isMain()`.
+  - `sleep(ms)`은 호출한 스레드를 멈춘다 (`System.sleep`과 같다). `exit(code)`와 `kill(code)`는 어느 스레드에서 부르든 프로그램 전체를 끝낸다.
+  - `Threads.main`은 메인 스레드, `Threads.current()`는 호출한 스레드, `Threads.count()`는 살아 있는 스레드 수(메인 포함)다.
+  - 스레드에서 잡히지 않은 예외는 표준 오류에 `Exception in thread "<name>" <예외>`로 출력되고, 그 스레드만 끝난다. `join()`은 예외를 던지지 않는다. 결과나 예외가 필요하면 `Promise`를 쓴다.
+  - `main`이 끝나면 프로그램은 살아 있는 모든 스레드가 끝날 때까지 기다린 뒤 종료한다. 종료 코드는 `main`이 정한다.
+- **Promise[T]**: 나중에 끝나는 계산의 결과.
+  - `Promise.run(body)`: `body`(`Function[(), T]`)를 새 스레드에서 실행한다. 타입 인자는 기대 타입에서 정해진다 (`Promise[Int64] p = Promise.run(...)`).
+  - `new Promise[T]()`는 직접 완료하는 Promise다. `complete(T)`로 결과를, `fail(Throwable)`로 예외를 정한다. 이미 완료된 Promise에 다시 하면 `IllegalStateException`.
+  - `await()`는 완료될 때까지 기다려 결과를 돌려준다 (이동 타입은 복제본). 실패했으면 그 예외를 다시 던진다. `await(millis)`는 시간 안에 끝나지 않으면 `TimeoutException`.
+  - `wait()`는 완료될 때까지 기다리기만 한다. `isDone()`, `isFailed()`.
+- **Channel[T]**: 스레드 사이의 선입선출 큐.
+  - `new Channel[T]()`는 용량 제한이 없고, `new Channel[T](capacity)`(1 이상)는 가득 차면 `send`가 자리가 날 때까지 기다린다.
+  - `send(T)`: 값을 보낸다 (소유권 이동). 닫힌 채널이면 `IllegalStateException`.
+  - `receive()`: 값이 올 때까지 기다린다. 채널이 닫히고 비었으면 `null`. `tryReceive()`는 기다리지 않고, 지금 값이 없으면 `null`. `receive(millis)`는 시간 안에 값이 없으면 `null`.
+  - `close()`: 더 보낼 수 없게 한다. 이미 들어간 값은 계속 받을 수 있다. `isClosed()`, `length()`.
+  - `T`가 nullable이면 `null` 메시지와 "닫힘"을 구별할 수 없으므로 `isClosed()`로 확인한다.
+- **Mutex[T]**: 한 번에 한 스레드만 값을 만질 수 있게 한다.
+  - `new Mutex[T](value)`는 값의 소유권을 가져간다.
+  - `lock(action)`: 잠금을 얻을 때까지 기다린 뒤 `action`(`Function[(*T), void]`)에 값의 변경 가능 참조를 넘긴다. 참조는 람다 밖으로 나갈 수 없으므로(9.5), 람다가 끝나면 (예외로 끝나도) 반드시 잠금이 풀린다.
+  - `get()`은 값의 복제본, `set(T)`는 값을 바꾼다. 둘 다 잠금 안에서 일어난다.
+  - 같은 스레드가 `lock` 안에서 같은 뮤텍스를 다시 잠그면 교착 대신 `IllegalStateException`.
+- **AtomicInt64**: 잠금 없는 정수. `get()`, `set(v)`, `add(delta)`(새 값을 돌려준다), `increment()`, `decrement()`, `getAndSet(v)`, `compareAndSet(expected, v)`(바꿨으면 `true`). 오버플로는 감싼다 (2의 보수).
+- 표준 출력은 한 번의 `println`/`print` 단위로 섞이지 않는다.
+- 세 백엔드(인터프리터, VM, 네이티브)가 같은 운영체제 스레드 모델을 쓴다. 스레드 사이의 실행 순서는 정해지지 않으므로, 차분 테스트는 순서가 정해진 출력(`join`, `await`, 채널 순서 등)만 비교한다.
+
 ---
 
 ## 15. 컴파일러 아키텍처
@@ -1449,6 +1513,6 @@ Regex.escape("1+1=2?")                                  // "1\+1=2\?"
 | 3    | Dictionary 키로 사용할 수 있는 타입 | 클래스를 키로 쓸 때의 해시 규칙           |
 | 4    | 표준 라이브러리 전반                | 입출력, 네트워크, 시간(IANA 시간대), 암호화, 컬렉션, JSON(객체 포함), 정규식, 수학 함수 완료(10.8, 12.3, 14.5~14.15). 남은 것: 압축 |
 | 5    | 사용자 정의 `Numeric` 타입           | 연산자 오버로딩한 클래스(복소수 등)를 `Tensor` 요소로 |
-| 6    | 멀티스레딩                          | `Thread` 생성, 채널/뮤텍스, `Promise`·`PlatformTask.executePromise` 구현, 동시 접속 서버 |
+| 6    | 멀티스레딩                          | 스레드, `Promise`, 채널, 뮤텍스, 원자 정수 완료(9.9, 14.16). 남은 것: 스레드 풀, 비동기 I/O, 정적 필드 규칙의 컴파일 시 검사 |
 | 7    | FFI와 `sys.win32`                   | C ABI 함수 호출(`extern`), 그 위의 운영체제 API 라이브러리 |
 | 8    | 공유 런타임 ABI 버전 검사            | 같은 SDK 버전 안에서 런타임과 실행 파일의 빌드가 다를 때 감지 |

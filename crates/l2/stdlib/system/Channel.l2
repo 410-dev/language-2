@@ -1,0 +1,76 @@
+@using sdk 1
+
+// system.Channel: a first-in first-out queue between threads (spec 14.16).
+//
+//     Channel[String] ch = new Channel[String]()
+//     Channel[String] tx = ch.clone()            // the same channel
+//     Thread.start(move () -> { tx.send("hi")  tx.close() })
+//     for (String? m = ch.receive(); m != null; m = ch.receive()) { ... }
+
+using intrinsics as intr
+
+public class Channel[T] {
+    private DTVariable handle
+
+    // no capacity limit
+    public Channel() {
+        this.handle = intr.chanNew(0)
+    }
+
+    // send() waits while `capacity` values are queued
+    public Channel(Int64 capacity) {
+        if (capacity < 1) {
+            throw IllegalArgumentException(f"channel capacity must be at least 1, got {capacity}")
+        }
+        this.handle = intr.chanNew(capacity)
+    }
+
+    // moves `value` into the channel; IllegalStateException when closed
+    public function void send(T value) {
+        intr.chanSend(handle, value)
+    }
+
+    // waits for the next value; null once the channel is closed and empty
+    public function T? receive() {
+        return take(-1)
+    }
+
+    // like receive(), but null when nothing arrives within `millis` milliseconds
+    public function T? receive(Int64 millis) {
+        if (millis < 0) {
+            throw IllegalArgumentException(f"receive time must not be negative, got {millis}")
+        }
+        return take(millis)
+    }
+
+    // the next value if one is queued now, else null
+    public function T? tryReceive() {
+        return take(0)
+    }
+
+    private function T? take(Int64 millis) {
+        got, value = intr.chanReceive(handle, millis)
+        if (!got) {
+            return null
+        }
+        return value.castTo(T)
+    }
+
+    // no more sends; queued values can still be received
+    public function void close() {
+        intr.chanClose(handle)
+    }
+
+    public function Boolean isClosed() {
+        return intr.chanIsClosed(handle)
+    }
+
+    // values queued now
+    public function Int64 length() {
+        return intr.chanLength(handle)
+    }
+
+    public function String toString() {
+        return f"Channel(length={length()}, closed={isClosed()})"
+    }
+}

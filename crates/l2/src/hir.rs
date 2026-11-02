@@ -150,6 +150,9 @@ pub struct Func {
 pub struct Global {
     pub name: String,
     pub ty: Type,
+    /// `Immutable` statics are copied into every thread; the others belong to the main thread
+    /// (spec 9.9).
+    pub immutable: bool,
 }
 
 #[derive(Clone, Debug)]

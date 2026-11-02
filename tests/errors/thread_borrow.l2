@@ -1,0 +1,9 @@
+// error: a thread body cannot borrow 's'; use a 'move' lambda that owns its captures
+using system.*
+function void main() {
+    String s = "hello"
+    Thread t = Thread.start(() -> {
+        String u = s.clone()
+    })
+    t.join()
+}

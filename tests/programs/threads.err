@@ -1,0 +1,1 @@
+Exception in thread "bad" IllegalStateException: static field 'Stats.mainOnly' belongs to the main thread; share state between threads through an Immutable Mutex, AtomicInt64 or Channel

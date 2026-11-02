@@ -688,7 +688,7 @@ pub enum Value {
     Raw(usize),
     /// An operating-system resource (file, socket, process, random generator, key...) owned by
     /// the standard library; released when the last reference is dropped.
-    Handle(Rc<crate::sys::Handle>),
+    Handle(std::sync::Arc<crate::sys::Handle>),
 }
 
 impl Value {
@@ -911,5 +911,14 @@ pub trait Host {
     /// when the class cannot be decoded.
     fn obj_from_json(&mut self, _cls: u32, _v: &Value) -> Result<Option<Value>, Self::Err> {
         Ok(None)
+    }
+    /// Throws an existing exception object (one that crossed from another thread).
+    fn throw_value(&mut self, _v: Value) -> Self::Err {
+        self.throw(ExcKind::IllegalState, "exception from another thread".into())
+    }
+    /// Starts closure `body` (no parameters, no result) on a new thread; returns the thread's
+    /// handle (spec 14.16).
+    fn spawn(&mut self, _name: Option<String>, _body: Value) -> Result<Value, Self::Err> {
+        Err(self.throw(ExcKind::UnsupportedOperation, "threads cannot be started here".into()))
     }
 }

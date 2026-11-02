@@ -1403,7 +1403,7 @@ impl<'a> Checker<'a> {
                     self.err(f.span, "getter/setter are not supported on static fields");
                 }
                 let gid = self.globals.len() as GlobalId;
-                self.globals.push(Global { name: format!("{}.{}", cname, f.name), ty: ty.clone() });
+                self.globals.push(Global { name: format!("{}.{}", cname, f.name), ty: ty.clone(), immutable: f.mods.immutable });
                 if self.cmeta[id as usize].statics.contains_key(&f.name) {
                     self.err(f.span, format!("duplicate field '{}'", f.name));
                 }

@@ -1,0 +1,33 @@
+in thread
+alive after join: false
+worker
+true
+4000
+[0, 1, 2, 3]
+true
+1
+7
+abc! a->b shared greeting
+abc
+6765
+6765
+true
+caught: ArithmeticException: / by zero
+true
+Promise(pending)
+timed out
+done
+IllegalStateException: the promise is already completed
+msg 0
+msg 1
+msg 2
+msg 3
+msg 4
+true
+true
+IllegalStateException: send on a closed channel
+IllegalStateException: the mutex is already locked by this thread
+11
+echo hello 0
+echo hello 1
+end

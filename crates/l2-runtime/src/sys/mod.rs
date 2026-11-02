@@ -15,12 +15,13 @@ mod fs;
 mod net;
 mod proc;
 pub mod regex;
+pub mod thread;
 mod time;
 
 use crate::value::*;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use encoding::{json_convert, json_kind, json_parse, json_stringify};
 
@@ -210,15 +211,61 @@ sys_ops! {
     rsaSign = "HYH>Y",
     rsaSignOs = "HY>Y",
     rsaVerify = "HYY>B",
+
+    // ---------------- threads (spec 14.16); millisecond arguments < 0 wait forever
+    threadSpawn = "sD>H",
+    threadCurrent = ">H",
+    threadCount = ">I",
+    threadId = "H>I",
+    threadName = "H>S",
+    threadJoin = "HI>B",
+    threadIsAlive = "H>B",
+    promiseNew = ">H",
+    promiseComplete = "HD>V",
+    promiseFail = "HD>V",
+    promiseAwait = "HI>D",
+    promiseWait = "HI>B",
+    // 0 pending, 1 done, 2 failed
+    promiseState = "H>I",
+    chanNew = "I>H",
+    chanSend = "HD>V",
+    chanReceive = "HI>(BD)",
+    chanClose = "H>V",
+    chanIsClosed = "H>B",
+    chanLength = "H>I",
+    mutexNew = "D>H",
+    mutexLock = "H>D",
+    mutexUnlock = "HD>V",
+    mutexGet = "H>D",
+    mutexSet = "HD>V",
+    atomicNew = "I>H",
+    atomicGet = "H>I",
+    atomicSet = "HI>V",
+    atomicAdd = "HI>I",
+    atomicSwap = "HI>I",
+    atomicCas = "HII>B",
 }
 
 // ---------------------------------------------------------------------------------------------
 // resource handles
 
 /// An operating-system resource shared by the standard library objects that refer to it.
+/// Handles are shared between threads (spec 9.9); every operation locks the resource.
 pub struct Handle {
     kind: &'static str,
-    pub res: RefCell<Resource>,
+    pub res: ResCell,
+}
+
+/// The lock around a handle's resource.
+pub struct ResCell(Mutex<Resource>);
+
+impl ResCell {
+    pub fn borrow(&self) -> MutexGuard<'_, Resource> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn borrow_mut(&self) -> MutexGuard<'_, Resource> {
+        self.borrow()
+    }
 }
 
 impl std::fmt::Debug for Handle {
@@ -246,10 +293,15 @@ pub enum Resource {
     RsaPrivate(Box<rsa::RsaPrivateKey>),
     Cell(Value),
     Regex(Box<regex::Compiled>),
+    Thread(Arc<thread::ThreadState>),
+    Promise(Arc<thread::PromiseState>),
+    Channel(Arc<thread::Chan>),
+    Mutex(Arc<thread::MutexState>),
+    Atomic(Arc<std::sync::atomic::AtomicI64>),
 }
 
-fn handle(kind: &'static str, r: Resource) -> Value {
-    Value::Handle(Rc::new(Handle { kind, res: RefCell::new(r) }))
+pub(crate) fn handle(kind: &'static str, r: Resource) -> Value {
+    Value::Handle(Arc::new(Handle { kind, res: ResCell(Mutex::new(r)) }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -333,7 +385,7 @@ impl<'a> Args<'a> {
             _ => Vec::new(),
         }
     }
-    fn handle<H: Host>(&self, i: usize, h: &mut H) -> Result<Rc<Handle>, H::Err> {
+    fn handle<H: Host>(&self, i: usize, h: &mut H) -> Result<Arc<Handle>, H::Err> {
         match self.v(i) {
             Value::Handle(x) => Ok(x),
             Value::Null => Err(h.throw(ExcKind::NullPointer, "resource handle is Null".into())),
@@ -423,6 +475,8 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
         }
         tcpConnect | tcpListen | tcpAccept | tcpRead | tcpReadLine | tcpWrite | tcpSetTimeout | tcpLocalAddress | tcpPeerAddress | tcpShutdown | udpBind | udpSend | udpReceive | udpSetTimeout | httpRequest => net::call(op, &a, h),
         regexNew | regexGroupNames | regexFind | regexFindAll | regexReplace | regexSplit | regexEscape | regexCheck | strMatches | strContainsMatch | strReplaceRegex | strSplitRegex | strFindAllRegex => regex::call(op, &a, h),
+        threadSpawn | threadCurrent | threadCount | threadId | threadName | threadJoin | threadIsAlive | promiseNew | promiseComplete | promiseFail | promiseAwait | promiseWait | promiseState | chanNew | chanSend
+        | chanReceive | chanClose | chanIsClosed | chanLength | mutexNew | mutexLock | mutexUnlock | mutexGet | mutexSet | atomicNew | atomicGet | atomicSet | atomicAdd | atomicSwap | atomicCas => thread::call(op, &a, h),
         timeNowMillis | timeMonotonicNanos | timeFields | timeFromFields | timeAddCalendar | timeFormat | timeParse | durationString | tzLocalName | tzAvailable | tzValid | tzOffset | tzOffsetOf | tzAbbreviation => time::call(op, &a, h),
         _ => crypto::call(op, &a, h),
     }

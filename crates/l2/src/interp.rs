@@ -4,6 +4,7 @@ use crate::hir::*;
 use crate::types::*;
 use l2_runtime::builtins;
 use l2_runtime::ops;
+use l2_runtime::sys::thread;
 use l2_runtime::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,6 +37,8 @@ struct Frame {
 pub struct Interp<'p> {
     p: &'p Program,
     globals: Vec<Rc<RefCell<Value>>>,
+    /// Started by `Thread.start`: only `Immutable` statics are available (spec 9.9).
+    child: bool,
     depth: usize,
     ownership: bool,
     rt_cache: std::collections::HashMap<*const Type, RtType>,
@@ -119,11 +122,51 @@ impl<'p> Host for Interp<'p> {
     fn class_name(&self, cls: u32) -> String {
         self.p.classes[cls as usize].name.clone()
     }
+    fn throw_value(&mut self, v: Value) -> Exc {
+        Exc(v)
+    }
+    fn spawn(&mut self, name: Option<String>, body: Value) -> R<Value> {
+        let body = thread::Sendable::new(body).map_err(|m| self.throw(ExcKind::IllegalArgument, m))?;
+        let statics = self.export_statics()?;
+        // SAFETY: `run` joins every thread before it returns, so the program outlives them.
+        let p: &'static Program = unsafe { &*(self.p as *const Program) };
+        let st = thread::spawn(
+            name,
+            Box::new(move || {
+                let mut it = Interp::new(p, Some(statics.into_iter().map(|v| v.map(thread::Sendable::into_value)).collect()));
+                let body = body.into_value();
+                let r = match &body {
+                    Value::Closure(cl) => it.call_with(cl.func as FuncId, vec![], Some(&cl.captures)),
+                    _ => Ok(Value::Void),
+                };
+                if let Err(e) = r {
+                    it.uncaught(e);
+                }
+            }),
+        )
+        .map_err(|m| self.throw(ExcKind::IllegalState, m))?;
+        Ok(thread::thread_handle(st))
+    }
+}
+
+/// Copies of the `Immutable` statics for a new thread (`None`: main thread only).
+pub fn export_statics<H: Host>(p: &Program, globals: &[Rc<RefCell<Value>>], h: &mut H) -> Result<Vec<Option<thread::Sendable>>, H::Err> {
+    let mut out = Vec::with_capacity(globals.len());
+    for (g, v) in p.globals.iter().zip(globals) {
+        out.push(if g.immutable { Some(thread::Sendable::copy(&v.borrow()).map_err(|m| h.throw(ExcKind::IllegalArgument, m))?) } else { None });
+    }
+    Ok(out)
+}
+
+/// The error for a non-`Immutable` static used outside the main thread.
+pub fn foreign_static<H: Host>(p: &Program, g: u32, h: &mut H) -> H::Err {
+    let name = &p.globals[g as usize].name;
+    h.throw(ExcKind::IllegalState, format!("static field '{}' belongs to the main thread; share state between threads through an Immutable Mutex, AtomicInt64 or Channel", name))
 }
 
 /// Runs a program. Returns the process exit code.
 pub fn run(p: &Program, args: Vec<String>) -> i32 {
-    let mut it = Interp { p, globals: p.globals.iter().map(|_| Rc::new(RefCell::new(Value::Void))).collect(), depth: 0, ownership: p.config.memory == MemoryMode::Ownership, rt_cache: Default::default() };
+    let mut it = Interp::new(p, None);
     let code = match it.call(p.init, vec![]) {
         Err(e) => it.uncaught(e),
         Ok(_) => {
@@ -135,11 +178,35 @@ pub fn run(p: &Program, args: Vec<String>) -> i32 {
             }
         }
     };
+    thread::join_all();
     builtins::flush_out();
     code
 }
 
 impl<'p> Interp<'p> {
+    /// `statics` (one per global, `None` = unavailable) is given for threads other than `main`.
+    fn new(p: &'p Program, statics: Option<Vec<Option<Value>>>) -> Interp<'p> {
+        let child = statics.is_some();
+        let globals = match statics {
+            Some(st) => st.into_iter().map(|v| Rc::new(RefCell::new(v.unwrap_or(Value::Void)))).collect(),
+            None => p.globals.iter().map(|_| Rc::new(RefCell::new(Value::Void))).collect(),
+        };
+        Interp { p, globals, child, depth: 0, ownership: p.config.memory == MemoryMode::Ownership, rt_cache: Default::default() }
+    }
+
+    fn export_statics(&mut self) -> R<Vec<Option<thread::Sendable>>> {
+        let globals = self.globals.clone();
+        export_statics(self.p, &globals, self)
+    }
+
+    fn global(&mut self, g: u32) -> R<Rc<RefCell<Value>>> {
+        if self.child && !self.p.globals[g as usize].immutable {
+            let p = self.p;
+            return Err(foreign_static(p, g, self));
+        }
+        Ok(self.globals[g as usize].clone())
+    }
+
     fn uncaught(&mut self, e: Exc) -> i32 {
         builtins::flush_out();
         let msg = match &e.0 {
@@ -149,7 +216,7 @@ impl<'p> Interp<'p> {
             },
             other => format!("{:?}", other),
         };
-        eprintln!("Exception in thread \"main\" {}", msg);
+        eprintln!("Exception in thread \"{}\" {}", thread::current().name, msg);
         1
     }
 
@@ -282,7 +349,7 @@ impl<'p> Interp<'p> {
                 let obj = self.object(&ov)?;
                 Value::Ref(RefTarget::Field(obj, *idx as usize))
             }
-            Place::Global(g) => Value::Ref(RefTarget::Cell(self.globals[*g as usize].clone())),
+            Place::Global(g) => Value::Ref(RefTarget::Cell(self.global(*g)?)),
             Place::Elem(b, k) => {
                 let parent = match self.place_ref(fr, b)? {
                     Value::Ref(t) => t,
@@ -343,7 +410,7 @@ impl<'p> Interp<'p> {
                 Ok(())
             }
             Place::Global(g) => {
-                *self.globals[*g as usize].borrow_mut() = v;
+                *self.global(*g)?.borrow_mut() = v;
                 Ok(())
             }
             Place::Elem(..) => {
@@ -640,7 +707,7 @@ impl<'p> Interp<'p> {
                 }
             }
             ExprKind::Deref(inner) => self.eval(fr, inner)?.deref(),
-            ExprKind::Global(g) => self.globals[*g as usize].borrow().clone(),
+            ExprKind::Global(g) => self.global(*g)?.borrow().clone(),
             ExprKind::Field(o, idx) => {
                 let ov = self.eval(fr, o)?;
                 let obj = self.object(&ov)?;

@@ -1,0 +1,49 @@
+@using sdk 1
+
+// system.AtomicInt64: an integer shared by threads without locking (spec 14.16). Arithmetic
+// wraps around on overflow.
+
+using intrinsics as intr
+
+public class AtomicInt64 {
+    private DTVariable handle
+
+    public AtomicInt64(Int64 value) {
+        this.handle = intr.atomicNew(value)
+    }
+
+    public function Int64 get() {
+        return intr.atomicGet(handle)
+    }
+
+    public function void set(Int64 value) {
+        intr.atomicSet(handle, value)
+    }
+
+    // adds `delta`; the new value
+    public function Int64 add(Int64 delta) {
+        return intr.atomicAdd(handle, delta)
+    }
+
+    public function Int64 increment() {
+        return intr.atomicAdd(handle, 1)
+    }
+
+    public function Int64 decrement() {
+        return intr.atomicAdd(handle, -1)
+    }
+
+    // sets `value`; the previous value
+    public function Int64 getAndSet(Int64 value) {
+        return intr.atomicSwap(handle, value)
+    }
+
+    // sets `value` if the current value is `expected`; whether it did
+    public function Boolean compareAndSet(Int64 expected, Int64 value) {
+        return intr.atomicCas(handle, expected, value)
+    }
+
+    public function String toString() {
+        return f"{get()}"
+    }
+}

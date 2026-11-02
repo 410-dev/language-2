@@ -171,10 +171,19 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
         }
         procSpawn => spawn(a.strs(0), a.opt_str(1), a.bool(2), a.opt_str(3), h)?,
         procWait => {
+            // poll instead of blocking under the handle's lock, so that other threads can still
+            // query or kill the process
             let x = a.handle(0, h)?;
-            let r = match &mut *x.res.borrow_mut() {
-                Resource::Process(p) => p.wait(),
-                _ => return Err(super::closed("process", h)),
+            let r = loop {
+                match &mut *x.res.borrow_mut() {
+                    Resource::Process(p) => {
+                        if p.result.is_some() || !matches!(p.child.try_wait(), Ok(None)) {
+                            break p.wait();
+                        }
+                    }
+                    _ => return Err(super::closed("process", h)),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
             };
             let (code, out, err) = r.map_err(|e| io_err(e, "wait", h))?;
             tuple(vec![Value::i64(code), Value::str(out), Value::str(err)])

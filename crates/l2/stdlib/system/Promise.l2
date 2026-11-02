@@ -1,21 +1,75 @@
 @using sdk 1
 
-// system.Promise: the result of work that finishes later (spec 14.6).
-// Placeholder: the API exists so code can be written against it; the implementation arrives
-// with multithreading and every operation currently throws UnsupportedOperationException.
+// system.Promise: the result of work that finishes later (spec 14.16).
+//
+//     Promise[Int64] p = Promise.run(move () -> compute())
+//     Int64 v = p.await()
+//
+// A copy of a Promise (clone()) refers to the same result.
 
-public class Promise {
-    public Promise() {}
+using intrinsics as intr
 
-    public function Boolean isDone() {
-        throw UnsupportedOperationException("Promise is not implemented yet (it needs multithreading)")
+public class Promise[T] {
+    private DTVariable handle
+
+    // a promise completed by complete() or fail()
+    public Promise() {
+        this.handle = intr.promiseNew()
     }
 
+    // runs `body` on a new thread; the promise completes with its result or its exception
+    public static function Promise[T] run(Function[(), T] body) {
+        Promise[T] p = new Promise[T]()
+        Promise[T] q = p.clone()
+        Thread.start(move () -> {
+            try {
+                q.complete(body())
+            } catch (Throwable e) {
+                q.fail(e)
+            }
+        })
+        return p
+    }
+
+    public function void complete(T value) {
+        intr.promiseComplete(handle, value)
+    }
+
+    public function void fail(Throwable error) {
+        intr.promiseFail(handle, error)
+    }
+
+    // waits for the result (a copy); rethrows the exception the promise failed with
+    public function T await() {
+        return intr.promiseAwait(handle, -1).castTo(T)
+    }
+
+    // like await(), but TimeoutException after `millis` milliseconds
+    public function T await(Int64 millis) {
+        if (millis < 0) {
+            throw IllegalArgumentException(f"await time must not be negative, got {millis}")
+        }
+        return intr.promiseAwait(handle, millis).castTo(T)
+    }
+
+    // waits until the promise is completed, without taking the result
     public function void wait() {
-        throw UnsupportedOperationException("Promise is not implemented yet (it needs multithreading)")
+        intr.promiseWait(handle, -1)
+    }
+
+    public function Boolean isDone() {
+        return intr.promiseState(handle) != 0
+    }
+
+    public function Boolean isFailed() {
+        return intr.promiseState(handle) == 2
     }
 
     public function String toString() {
-        return "Promise(unsupported)"
+        Int64 s = intr.promiseState(handle)
+        if (s == 0) {
+            return "Promise(pending)"
+        }
+        return s == 1 ? "Promise(done)" : "Promise(failed)"
     }
 }

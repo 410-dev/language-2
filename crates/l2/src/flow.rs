@@ -141,9 +141,46 @@ pub fn check_program(p: &mut Program) -> Vec<Diag> {
             }
         }
         borrow_check(p, f, &f.body, &mut fl.errors);
+        thread_bodies(p, f, &mut fl.errors);
         errors.extend(fl.errors);
     }
     errors
+}
+
+/// Whether `name` is a standard library function that runs its function argument on another
+/// thread (spec 9.9).
+fn starts_thread(name: &str) -> bool {
+    let base = match name.find('[') {
+        Some(i) => format!("{}{}", &name[..i], &name[name.rfind(']').unwrap_or(i) + 1..]),
+        None => name.to_string(),
+    };
+    matches!(base.trim_start_matches("system."), "Thread.start" | "Promise.run")
+}
+
+/// Thread bodies given as lambda literals must not borrow outer variables or capture references.
+fn thread_bodies(p: &Program, f: &Func, errors: &mut Vec<Diag>) {
+    crate::hir_visit::walk_stmts(&f.body, &mut |s| {
+        crate::hir_visit::walk_stmt_exprs(s, &mut |e| {
+            let ExprKind::Call(callee, args) = &e.kind else { return };
+            if !starts_thread(&p.funcs[*callee as usize].name) {
+                return;
+            }
+            for a in args {
+                let ExprKind::Lambda(lf, caps) = &a.kind else { continue };
+                let lam = &p.funcs[*lf as usize];
+                for (c, src) in lam.captures.iter().zip(caps) {
+                    let borrowed = match src {
+                        CaptureSrc::Ref(_) => true,
+                        CaptureSrc::Value(x) => matches!(x.ty, Type::Ref(..)),
+                    };
+                    if borrowed {
+                        let name = &lam.locals[c.inner as usize].name;
+                        errors.push(Diag::error(a.span, format!("a thread body cannot borrow '{}'; use a 'move' lambda that owns its captures (spec 9.9)", name)));
+                    }
+                }
+            }
+        })
+    });
 }
 
 impl<'p> Flow<'p> {

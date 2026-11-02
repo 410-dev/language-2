@@ -5,7 +5,6 @@ use super::{closed, handle, str_array, tuple, Args, Resource, SysOp};
 use crate::value::*;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, OsRng, RngCore, SeedableRng};
-use std::rc::Rc;
 
 pub struct Rng {
     pub r: ChaCha20Rng,
@@ -313,7 +312,7 @@ impl RngCore for AnyRng<'_> {
 
 impl CryptoRng for AnyRng<'_> {}
 
-fn rsa_key<H: Host>(a: &Args, i: usize, h: &mut H) -> Result<Rc<super::Handle>, H::Err> {
+fn rsa_key<H: Host>(a: &Args, i: usize, h: &mut H) -> Result<std::sync::Arc<super::Handle>, H::Err> {
     let x = a.handle(i, h)?;
     if !matches!(&*x.res.borrow(), Resource::RsaPublic(_) | Resource::RsaPrivate(_)) {
         return Err(closed("key", h));
