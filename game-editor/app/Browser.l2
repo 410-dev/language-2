@@ -1,0 +1,842 @@
+@using sdk 1
+
+// app.Browser: the panel at the bottom: files, objects (definitions) and the hierarchy of the
+// worlds, as a tree on the left and as grid, tree or list on the right.
+
+using game.*
+using game.world.*
+using io.*
+using app.*
+
+public class Entry {
+    // unique, also names the entry's parents
+    public String key = ""
+    public String label = ""
+    public String detail = ""
+    // "dir", "file", "group", or the kind of `selection`
+    public String kind = ""
+    public Boolean folder = false
+    public Selection? selection
+    // "dir" and "file"
+    public String path = ""
+    // the kind of definitions in a "group"
+    public String group = ""
+    public String world = ""
+    public Entry() {}
+}
+
+public class TreeRow {
+    public Entry entry
+    public Int64 depth
+    public TreeRow(Entry entry, Int64 depth) {
+        this.entry = entry
+        this.depth = depth
+    }
+}
+
+public class Browser {
+    public App app
+    // 0 files, 1 objects, 2 hierarchy, 3 console
+    public Int64 tab = 1
+    // 0 grid, 1 tree, 2 list
+    public Int64 mode = 0
+    public Float32 treeWidth = 230.0
+    // the opened folder of each tab
+    private Entry[] current = []
+    private Dictionary[String, Boolean] opened = {}
+    private Dictionary[String, Entry[]] cache = {}
+    private Int64 cacheVersion = -1
+    private Float64 cacheTime = 0.0
+    private String filter = ""
+    private Entry? menuEntry
+    private String[] menuActions = []
+    private String pressedKey = ""
+    private Vec2 pressedAt = Vec2(0.0, 0.0)
+    private Entry[] moveTargets = []
+    private String creating = ""
+
+    public Browser(App app) {
+        this.app = app
+        current = [this.root(0), this.root(1), this.root(2)]
+        for (e in current) { opened[e.key] = true }
+    }
+
+    // ------------------------------------------------------------------ the entries
+    private function Entry root(Int64 i) {
+        Entry e = new Entry()
+        e.folder = true
+        if (i == 0) {
+            return this.dir(app.project.root)
+        }
+        e.key = i == 1 ? "objects" : "worlds"
+        e.label = i == 1 ? "객체" : "월드"
+        e.kind = e.key
+        return e
+    }
+
+    private function Entry dir(String path) {
+        Entry e = new Entry()
+        e.key = "file:" + path
+        e.label = Path.fileName(path) ?? path
+        e.path = path
+        e.folder = Path.isDirectory(path)
+        e.kind = e.folder ? "dir" : "file"
+        if (not e.folder) {
+            e.selection = Selection.file(path)
+            Int64 n = File.size(path)
+            e.detail = n < 10240 ? f"{n} B" : f"{n / 1024} KB"
+        }
+        return e
+    }
+
+    private function Entry group(String parent, String kind, String label, String world) {
+        Entry e = new Entry()
+        e.key = parent + "/" + kind
+        e.label = label
+        e.kind = world.isEmpty() ? "group" : "part"
+        e.group = kind
+        e.world = world
+        e.folder = true
+        return e
+    }
+
+    private function Entry definition(String kind, String id) {
+        Entry e = new Entry()
+        e.key = "def:" + kind + "/" + id
+        e.kind = kind
+        e.selection = Selection.definition(kind, id)
+        String name = app.nameOf(kind, id)
+        e.label = name
+        e.detail = id
+        return e
+    }
+
+    private function Entry thing(String key, String label, String detail, Selection s, Boolean folder) {
+        Entry e = new Entry()
+        e.key = key
+        e.label = label
+        e.detail = detail
+        e.kind = s.kind
+        e.selection = s
+        e.world = s.world
+        e.folder = folder
+        return e
+    }
+
+    private function Entry[] stacks(String key, Selection holder, ItemStack[] items) {
+        Entry[] out = []
+        for (i, s in items.kv()) {
+            out.add(this.thing(f"{key}/{i}", app.nameOf("items", s.item), f"x{s.count}", Selection.stack(holder, i), false))
+        }
+        return out
+    }
+
+    // what is inside an entry
+    public function Entry[] children(Entry e) {
+        if (cacheVersion != app.project.version or app.ui.time - cacheTime > 2.0) {
+            cacheVersion = app.project.version
+            cacheTime = app.ui.time
+            cache = {}
+        }
+        if (cache.containsKey(e.key)) {
+            return cache[e.key]
+        }
+        Entry[] out = this.find(e)
+        cache[e.key] = out
+        return out
+    }
+
+    private function Entry[] find(Entry e) {
+        Entry[] out = []
+        Project p = app.project
+        switch (e.kind) {
+            case e.kind == "dir":
+                Entry[] files = []
+                try {
+                    for (f in Directory.list(e.path)) {
+                        // hidden files stay hidden, except the project's own trash
+                        if (not f.startsWith(".") or f == ".trash") {
+                            Entry x = this.dir(Path.join(e.path, f))
+                            if (x.folder) { out.add(x) } else { files.add(x) }
+                        }
+                    }
+                } catch (IOException x) {
+                    app.ui.say("폴더를 읽을 수 없습니다.", Theme.BAD)
+                }
+                out.addAll(files)
+            case e.kind == "objects":
+                for (k in Project.KINDS) { out.add(this.group("objects", k, Project.kindName(k), "")) }
+            case e.kind == "group":
+                for (id in p.ids(e.group)) { out.add(this.definition(e.group, id)) }
+            case e.kind == "worlds" and e.key == "worlds":
+                for (id in p.ids("worlds")) {
+                    out.add(this.thing("worlds/" + id, app.nameOf("worlds", id), id, Selection.definition("worlds", id), true))
+                }
+            case e.kind == "worlds":
+                String w = e.selection!.id
+                out.add(this.group(e.key, "entities", f"엔티티 ({p.worlds[w].entities.length()})", w))
+                out.add(this.group(e.key, "items", f"아이템 ({p.worlds[w].items.length()})", w))
+                out.add(this.group(e.key, "blocks", "블록", w))
+                out.add(this.group(e.key, "triggers", f"트리거 ({p.worlds[w].triggers.length()})", w))
+            case e.kind == "part":
+                this.findPart(e)
+                return found
+            case e.kind == "placement":
+                WorldDef w = p.worlds[e.world]
+                Placement x = w.entities[w.entities.findIndex((q) -> q.id == e.selection!.n)]
+                // without items of its own it starts with those of its definition
+                ItemStack[] items = x.items
+                if (items.isEmpty() and p.defs.entities.containsKey(x.entity)) { items = p.defs.entities[x.entity].items }
+                return this.stacks(e.key, e.selection!, items)
+            case e.kind == "cell":
+                WorldDef w = p.worlds[e.world]
+                Int64 i = w.dataAt(e.selection!.x, e.selection!.y)
+                return i < 0 ? [] : this.stacks(e.key, e.selection!, w.blocks[i].items)
+            case e.kind == "blockgroup":
+                return this.cells(e)
+            default:
+                break
+        }
+        return out
+    }
+
+    private Entry[] found = []
+
+    private function void findPart(Entry e) {
+        found = []
+        Project p = app.project
+        WorldDef w = p.worlds[e.world]
+        if (e.group == "entities") {
+            for (x in w.entities) {
+                String name = x.name != null ? x.name! : app.nameOf("entities", x.entity)
+                Boolean holds = not x.items.isEmpty() or (p.defs.entities.containsKey(x.entity) and not p.defs.entities[x.entity].items.isEmpty())
+                found.add(this.thing(f"{e.key}/{x.id}", name, f"{x.entity} #{x.id}", Selection.inWorld("placement", e.world, x.id), holds))
+            }
+        } else if (e.group == "items") {
+            for (x in w.items) {
+                found.add(this.thing(f"{e.key}/{x.id}", app.nameOf("items", x.item), f"x{x.count} #{x.id}", Selection.inWorld("drop", e.world, x.id), false))
+            }
+        } else if (e.group == "triggers") {
+            for (x in w.triggers) {
+                found.add(this.thing(f"{e.key}/{x.id}", x.label.isEmpty() ? x.event.name() : x.label, f"{x.event.name()} #{x.id}", Selection.inWorld("trigger", e.world, x.id), false))
+            }
+        } else {
+            // blocks that hold something one by one, the others counted
+            Int64[] counts = Int64.array(w.palette.length() + 1)
+            for (l in w.layers) {
+                for (t in l.tiles) { counts[t] += 1 }
+            }
+            for (Int64 y = 0; y < w.height; y += 1) {
+                for (Int64 x = 0; x < w.width; x += 1) {
+                    String b = this.holderAt(w, x, y)
+                    if (not b.isEmpty()) {
+                        Int64 i = w.dataAt(x, y)
+                        Int64 n = i < 0 ? 0 : w.blocks[i].items.length()
+                        found.add(this.thing(f"{e.key}/{x},{y}", app.nameOf("blocks", b), f"({x}, {y}) 아이템 {n}개", Selection.cell(e.world, x, y), true))
+                    }
+                }
+            }
+            for (i, b in w.palette.kv()) {
+                if (counts[i + 1] > 0) {
+                    Entry g = this.thing(f"{e.key}/{b}", app.nameOf("blocks", b), f"{counts[i + 1]}개", Selection.definition("blocks", b), true)
+                    g.kind = "blockgroup"
+                    g.world = e.world
+                    found.add(g)
+                }
+            }
+        }
+    }
+
+    // the block of a cell when it can hold items or values
+    private function String holderAt(WorldDef w, Int64 x, Int64 y) {
+        Boolean data = w.dataAt(x, y) >= 0
+        for (Int64 l = 0; l < w.layers.length(); l += 1) {
+            Int32 t = w.layers[l].tiles[y * w.width + x]
+            if (t > 0 and t <= w.palette.length()) {
+                String b = w.palette[t - 1]
+                if (this.isContainer(b)) { return b }
+                if (data and l == w.layers.length() - 1) { return b }
+            }
+        }
+        return data ? this.topBlock(w, x, y) : ""
+    }
+
+    private function Boolean isContainer(String b) {
+        return app.project.defs.blocks.containsKey(b) and app.project.defs.blocks[b].container
+    }
+
+    private function String topBlock(WorldDef w, Int64 x, Int64 y) {
+        for (Int64 l = w.layers.length() - 1; l >= 0; l -= 1) {
+            String b = w.blockAt(l, x, y)
+            if (not b.isEmpty()) { return b }
+        }
+        return ""
+    }
+
+    // the places of one kind of block, at most 500
+    private function Entry[] cells(Entry e) {
+        Entry[] out = []
+        WorldDef w = app.project.worlds[e.world]
+        Int32 at = (w.palette.indexOf(e.selection!.id) + 1).castTo(Int32)
+        for (l in w.layers) {
+            for (i, t in l.tiles.kv()) {
+                if (t == at and out.length() < 500) {
+                    Int64 x = i % w.width
+                    Int64 y = i / w.width
+                    out.add(this.thing(f"{e.key}/{x},{y}", f"({x}, {y})", l.name, Selection.cell(e.world, x, y), false))
+                }
+            }
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update(Ui ui, Rect area) {
+        ui.fill(area, Theme.PANEL)
+        Int64 before = tab
+        Int64 errors = app.project.log.count((l) -> l.level == 2)
+        tab = ui.tabs(Rect(area.x, area.y, area.width, 28.0), ["파일", "객체", "계층", errors == 0 ? "콘솔" : f"콘솔 ({errors})"], tab)
+        if (tab != before) { filter = "" }
+        Rect body = Rect(area.x, area.y + 28.0, area.width, area.height - 28.0)
+        if (tab == 3) {
+            this.console(ui, body)
+            return
+        }
+        treeWidth = (ui.splitter("tree", Rect(body.x + treeWidth, body.y, 5.0, body.height), true, body.x + treeWidth) - body.x).clamp(120.0, body.width - 200.0)
+        this.leftTree(ui, Rect(body.x, body.y, treeWidth, body.height))
+        Rect right = Rect(body.x + treeWidth + 5.0, body.y, body.width - treeWidth - 5.0, body.height)
+        this.toolbar(ui, Rect(right.x, right.y, right.width, 30.0))
+        Rect list = Rect(right.x, right.y + 30.0, right.width, right.height - 30.0)
+        switch (mode) {
+            case mode == 0:
+                this.asGrid(ui, list)
+            case mode == 1:
+                this.asTree(ui, list)
+            default:
+                this.asList(ui, list)
+        }
+        if (ui.hovers(list) and ui.rightPressed) {
+            this.openMenu(ui, current[tab], true)
+        }
+        this.handleMenus(ui)
+        if (not ui.down) { pressedKey = "" }
+    }
+
+    private function void toolbar(Ui ui, Rect bar) {
+        ui.fill(bar, Theme.RAISED)
+        Entry here = current[tab]
+        Boolean canGoUp = here.key != this.root(tab).key or tab == 0
+        if (ui.button(Rect(bar.x + 6.0, bar.y + 3.0, 28.0, 24.0), "↑", false, canGoUp)) {
+            this.goUp()
+        }
+        Float32 x = bar.x + bar.width
+        for (i, name in ["리스트", "트리", "그리드"].kv()) {
+            Float32 w = ui.widthOf(name)
+            x -= w + 3.0
+            if (ui.button(Rect(x, bar.y + 3.0, w, 24.0), name, mode == 2 - i)) { mode = 2 - i }
+        }
+        x -= 156.0
+        filter = ui.search("filter", Rect(x, bar.y + 3.0, 150.0, 24.0), filter, "찾기")
+        if (tab == 0 or here.kind == "group" or here.kind == "objects" or here.key == "worlds") {
+            x -= 72.0
+            if (ui.button(Rect(x, bar.y + 3.0, 66.0, 24.0), "+ 새로", false)) {
+                this.openCreate(ui, here)
+            }
+        }
+        String where = tab == 0 ? here.path : here.key.replace("def:", "").replace("/", " › ").replace("objects", "객체").replace("worlds", "월드").replace("entities", "엔티티").replace("items", "아이템").replace("blocks", "블록").replace("triggers", "트리거")
+        ui.label(Rect(bar.x + 44.0, bar.y, x - bar.x - 50.0, 30.0), where, Theme.DIM)
+    }
+
+    private function void goUp() {
+        Entry here = current[tab]
+        if (tab == 0) {
+            String? up = Path.parent(here.path)
+            if (up != null) { this.enter(this.dir(up!)) }
+            return
+        }
+        // the parent is the entry whose children contain this one
+        Entry at = this.root(tab)
+        for (Int64 n = 0; n < 8; n += 1) {
+            Entry? next = null
+            for (c in this.children(at)) {
+                if (c.key == here.key) {
+                    current[tab] = at
+                    return
+                }
+                if (here.key.startsWith(c.key + "/")) { next = c }
+            }
+            if (next == null) {
+                current[tab] = this.root(tab)
+                return
+            }
+            at = next!
+        }
+    }
+
+    private function void enter(Entry e) {
+        current[tab] = e
+        opened[e.key] = true
+        filter = ""
+        ui().scrolls["items"] = 0.0
+    }
+
+    private function Ui ui() {
+        return app.ui
+    }
+
+    // ------------------------------------------------------------------ trees
+    private function void flatten(Entry e, Int64 depth) {
+        rows.add(new TreeRow(e, depth))
+        if (e.folder and opened.containsKey(e.key) and opened[e.key] and depth < 24) {
+            for (c in this.children(e)) {
+                this.flatten(c, depth + 1)
+            }
+        }
+    }
+
+    private TreeRow[] rows = []
+
+    private function void leftTree(Ui ui, Rect area) {
+        ui.fill(area, Theme.BACK)
+        rows = []
+        this.flatten(this.root(tab), 0)
+        this.drawTree(ui, area, "left " + f"{tab}", true)
+    }
+
+    private function void asTree(Ui ui, Rect area) {
+        rows = []
+        for (c in this.shown()) { this.flatten(c, 0) }
+        this.drawTree(ui, area, "items", false)
+    }
+
+    private function void drawTree(Ui ui, Rect area, String id, Boolean left) {
+        ui.clip(area)
+        Float32 h = 22.0
+        Float32 y = area.y + 3.0 - ui.scroll(id, area, rows.length().castTo(Float32) * h + 8.0)
+        TreeRow[] all = rows
+        for (r in all) {
+            if (y > area.y - h and y < area.y + area.height) {
+                Entry e = r.entry
+                Rect line = Rect(area.x, y, area.width - 10.0, h)
+                Float32 x = area.x + 6.0 + r.depth.castTo(Float32) * 14.0
+                this.background(ui, line, e, left)
+                Boolean arrow = false
+                if (e.folder) {
+                    Rect a = Rect(x - 4.0, y, 16.0, h)
+                    Boolean isOpen = opened.containsKey(e.key) and opened[e.key]
+                    ui.arrow(x, y + (isOpen ? 9.0 : 7.0), isOpen, Theme.DIM)
+                    if (ui.hovers(a) and ui.pressed) {
+                        opened[e.key] = not isOpen
+                        arrow = true
+                    }
+                }
+                this.thumb(ui, Rect(x + 13.0, y + 2.0, 18.0, 18.0), e)
+                ui.label(Rect(x + 36.0, y, area.width - (x - area.x) - 46.0, h), e.label, Theme.TEXT)
+                if (not left) {
+                    ui.smallLabel(Rect(area.x + area.width * 0.6, y, area.width * 0.4 - 16.0, h), e.detail, Theme.DIM)
+                }
+                if (not arrow) { this.mouseOn(ui, line, e, left) }
+            }
+            y += h
+        }
+        ui.unclip()
+    }
+
+    private function void background(Ui ui, Rect area, Entry e, Boolean left) {
+        Boolean chosen = e.selection != null and e.selection!.same(app.selection)
+        if (left and e.key == current[tab].key) { chosen = true }
+        if (chosen) {
+            ui.fill(area, Theme.SELECTED)
+        } else if (ui.hovers(area)) {
+            ui.fill(area, Theme.HOVER)
+        }
+        if (e.folder and e.kind == "dir" and not ui.carried.isEmpty() and ui.hovers(area)) {
+            ui.frame(area, Theme.ACCENT)
+        }
+    }
+
+    // ------------------------------------------------------------------ grid and list
+    private function Entry[] shown() {
+        Entry[] all = this.children(current[tab])
+        if (filter.isEmpty()) {
+            return all
+        }
+        String f = filter.toLowerCase()
+        return all.filter((e) -> e.label.toLowerCase().contains(f) or e.detail.toLowerCase().contains(f))
+    }
+
+    private function void asGrid(Ui ui, Rect area) {
+        Entry[] all = this.shown()
+        Float32 w = 92.0
+        Float32 h = 94.0
+        Int64 columns = ((area.width - 14.0) / w).castTo(Int64).clamp(1, 1000)
+        Int64 lines = (all.length() + columns - 1) / columns
+        ui.clip(area)
+        Float32 top = ui.scroll("items", area, lines.castTo(Float32) * h + 12.0)
+        for (i, e in all.kv()) {
+            Rect c = Rect(area.x + 6.0 + (i % columns).castTo(Float32) * w, area.y + 6.0 + (i / columns).castTo(Float32) * h - top, w - 4.0, h - 4.0)
+            if (c.y + c.height < area.y or c.y > area.y + area.height) { continue }
+            this.background(ui, c, e, false)
+            this.thumb(ui, Rect(c.x + 20.0, c.y + 5.0, 48.0, 48.0), e)
+            String name = ui.fit(ui.small, e.label, c.width - 6.0)
+            ui.smallText(name, c.x + (c.width - ui.small.measure(name)) / 2.0, c.y + 54.0, Theme.TEXT)
+            String detail = ui.fit(ui.small, e.detail, c.width - 6.0)
+            ui.smallText(detail, c.x + (c.width - ui.small.measure(detail)) / 2.0, c.y + 70.0, Theme.DIM)
+            this.mouseOn(ui, c, e, false)
+        }
+        ui.unclip()
+        if (all.isEmpty()) {
+            ui.smallText(filter.isEmpty() ? "비어 있습니다. 우클릭하면 새로 만들 수 있습니다." : "맞는 항목이 없습니다.", area.x + 14.0, area.y + 12.0, Theme.DIM)
+        }
+    }
+
+    private function void asList(Ui ui, Rect area) {
+        Entry[] all = this.shown()
+        Float32 h = 24.0
+        ui.clip(area)
+        Float32 y = area.y + 4.0 - ui.scroll("items", area, all.length().castTo(Float32) * h + 10.0)
+        for (e in all) {
+            if (y > area.y - h and y < area.y + area.height) {
+                Rect line = Rect(area.x, y, area.width - 10.0, h)
+                this.background(ui, line, e, false)
+                this.thumb(ui, Rect(area.x + 8.0, y + 2.0, 20.0, 20.0), e)
+                ui.label(Rect(area.x + 36.0, y, area.width * 0.45, h), e.label, Theme.TEXT)
+                ui.smallLabel(Rect(area.x + 50.0 + area.width * 0.45, y, area.width * 0.3, h), e.detail, Theme.DIM)
+                ui.smallLabel(Rect(area.x + 60.0 + area.width * 0.75, y, area.width * 0.2, h), this.typeName(e), Theme.DIM)
+                this.mouseOn(ui, line, e, false)
+            }
+            y += h
+        }
+        ui.unclip()
+    }
+
+    private function String typeName(Entry e) {
+        switch (e.kind) {
+            case e.kind == "dir" or e.kind == "group" or e.kind == "part":
+                return "폴더"
+            case e.kind == "file":
+                return (Path.extension(e.path) ?? "").toUpperCase()
+            case e.kind == "entities" or e.kind == "placement":
+                return "엔티티"
+            case e.kind == "items" or e.kind == "drop" or e.kind == "stack":
+                return "아이템"
+            case e.kind == "worlds":
+                return "월드"
+            case e.kind == "trigger":
+                return "트리거"
+            default:
+                return "블록"
+        }
+    }
+
+    // ------------------------------------------------------------------ pictures
+    private function void thumb(Ui ui, Rect r, Entry e) {
+        Project p = app.project
+        Renderer q = app.map.renderer
+        String kind = e.kind
+        String id = e.selection == null ? "" : e.selection!.id
+        WorldDef? w = p.worlds.containsKey(e.world) ? p.worlds[e.world] : null
+        if (kind == "placement" and w != null) {
+            Int64 i = w!.entities.findIndex((x) -> x.id == e.selection!.n)
+            if (i < 0) { return }
+            kind = "entities"
+            id = w!.entities[i].entity
+        } else if (kind == "drop" and w != null) {
+            Int64 i = w!.items.findIndex((x) -> x.id == e.selection!.n)
+            if (i < 0) { return }
+            kind = "items"
+            id = w!.items[i].item
+        } else if (kind == "stack") {
+            ItemStack? s = app.stackOf(e.selection!)
+            if (s == null) { return }
+            kind = "items"
+            id = s!.item
+        } else if (kind == "cell" and w != null) {
+            kind = "blocks"
+            id = this.topBlock(w!, e.selection!.x, e.selection!.y)
+        } else if (kind == "blockgroup") {
+            kind = "blocks"
+        }
+        if (kind == "entities" and p.defs.entities.containsKey(id)) {
+            Vec2 s = q.spriteSize(p.defs, id)
+            Float32 k = r.width / (s.x > s.y ? s.x : s.y)
+            q.drawEntity(ui.win, p.defs, id, Direction.DOWN, 0, Rect(r.x + (r.width - s.x * k) / 2.0, r.y + (r.height - s.y * k) / 2.0, s.x * k, s.y * k), Color.WHITE)
+        } else if (kind == "items" and p.defs.items.containsKey(id)) {
+            q.drawItem(ui.win, p.defs, id, r)
+        } else if (kind == "blocks" and p.defs.blocks.containsKey(id)) {
+            q.drawBlock(ui.win, p.defs, id, r)
+        } else if (kind == "file" and (e.path.endsWith(".png") or e.path.endsWith(".bmp"))) {
+            Texture t = app.images().get(p.isInside(e.path) ? e.path.substring(Path.normalize(p.root).length() + 1, e.path.length()) : e.path)
+            Float32 tw = t.width().castTo(Float32)
+            Float32 th = t.height().castTo(Float32)
+            Float32 k = r.width / (tw > th ? tw : th)
+            ui.win.draw(t, Rect(0.0, 0.0, tw, th), Rect(r.x + (r.width - tw * k) / 2.0, r.y + (r.height - th * k) / 2.0, tw * k, th * k))
+        } else if (e.folder and kind != "worlds") {
+            Float32 s = r.width
+            ui.fill(Rect(r.x + s * 0.08, r.y + s * 0.18, s * 0.4, s * 0.2), Color(214, 170, 84, 255))
+            ui.fill(Rect(r.x + s * 0.08, r.y + s * 0.28, s * 0.84, s * 0.54), Color(232, 190, 104, 255))
+        } else if (kind == "worlds") {
+            Float32 s = r.width
+            ui.fill(Rect(r.x + s * 0.06, r.y + s * 0.14, s * 0.88, s * 0.72), Color(84, 146, 80, 255))
+            ui.fill(Rect(r.x + s * 0.06, r.y + s * 0.5, s * 0.5, s * 0.36), Color(72, 122, 190, 255))
+            ui.fill(Rect(r.x + s * 0.6, r.y + s * 0.26, s * 0.2, s * 0.2), Color(150, 116, 80, 255))
+        } else if (kind == "trigger") {
+            ui.fill(r, Color(240, 190, 60, 50))
+            ui.frame(r, Theme.WARN)
+        } else {
+            Float32 s = r.width
+            Boolean code = e.path.endsWith(".l2")
+            ui.fill(Rect(r.x + s * 0.18, r.y + s * 0.06, s * 0.64, s * 0.88), code ? Color(78, 116, 178, 255) : Color(120, 126, 142, 255))
+            if (s > 30.0) {
+                String x = (Path.extension(e.path) ?? "").toUpperCase()
+                ui.smallText(x, r.x + (s - ui.small.measure(x)) / 2.0, r.y + s * 0.34, Theme.TEXT)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the mouse
+    private function void mouseOn(Ui ui, Rect area, Entry e, Boolean left) {
+        if (not ui.hovers(area)) {
+            return
+        }
+        // a dragged file is dropped on a folder
+        if (ui.released and ui.carried.startsWith("path:") and e.kind == "dir") {
+            app.moveFile(ui.carried.substring(5, ui.carried.length()), e.path)
+            ui.carried = ""
+            return
+        }
+        if (ui.pressed) {
+            pressedKey = e.key
+            pressedAt = ui.mouse
+            if (e.selection != null) {
+                app.select(e.selection!)
+            }
+            if (left and e.folder) {
+                current[tab] = e
+            }
+            if (ui.doubleClicked) {
+                this.open(e)
+            }
+        }
+        if (pressedKey == e.key and ui.down and ui.carried.isEmpty() and ui.mouse.distanceTo(pressedAt) > 6.0) {
+            if (e.kind == "file" or e.kind == "dir") {
+                ui.carried = "path:" + e.path
+                ui.carriedLabel = e.label
+            } else if (e.kind == "entities" or e.kind == "items" or e.kind == "blocks") {
+                ui.carried = "def:" + e.kind + "/" + e.selection!.id
+                ui.carriedLabel = e.label
+            }
+        }
+        if (ui.rightPressed) {
+            if (e.selection != null) { app.select(e.selection!) }
+            this.openMenu(ui, e, false)
+            ui.rightPressed = false
+        }
+    }
+
+    // a double click: goes into folders; a single thing is opened in its editor
+    private function void open(Entry e) {
+        if (e.folder and not this.children(e).isEmpty()) {
+            this.enter(e)
+        } else if (e.selection != null) {
+            app.openSelection(e.selection!)
+        }
+    }
+
+    // ------------------------------------------------------------------ menus
+    private function void openMenu(Ui ui, Entry e, Boolean empty) {
+        menuEntry = e
+        String[] names = []
+        menuActions = []
+        String k = e.kind
+        if (not empty) {
+            this.item("열기", "open")
+            if (k == "entities" or k == "items" or k == "blocks" or k == "worlds") { this.item("코드 편집", "code") }
+            if (k == "placement") { this.item("코드 편집", "code") }
+            if (k == "file" and e.path.endsWith(".png")) { this.item("이미지 편집", "image") }
+            Boolean fixed = k == "group" or k == "part" or k == "objects" or k == "blockgroup" or (k == "worlds" and e.selection == null) or (k == "cell")
+            if (not fixed) {
+                this.item("-", "")
+                if (k != "stack" and k != "drop") { this.item("이름 바꾸기", "rename") }
+                if (k == "file" or k == "dir" or k == "placement" or k == "drop" or k == "trigger" or k == "stack") { this.item("이동…", "move") }
+                if (k != "file" and k != "dir") { this.item("복제", "copy") }
+                this.item("삭제", "delete")
+            }
+            if (k == "cell" or k == "placement") { this.item("아이템 넣기", "additem") }
+        }
+        if (k == "dir" or k == "group" or k == "objects" or (e.key == "worlds")) {
+            if (not menuNames.isEmpty()) { this.item("-", "") }
+            this.item("새로 만들기…", "new")
+        }
+        names = menuNames
+        menuNames = []
+        if (not names.isEmpty()) {
+            ui.openMenu("browser", ui.mouse, names)
+        }
+    }
+
+    private String[] menuNames = []
+
+    private function void item(String name, String action) {
+        menuNames.add(name)
+        menuActions.add(action)
+    }
+
+    private function void openCreate(Ui ui, Entry e) {
+        menuEntry = e
+        if (e.kind == "dir") {
+            ui.openMenu("create file", ui.mouse, ["폴더", "텍스트 파일", "이미지 (16 x 16)", "이미지 (32 x 32)"])
+        } else if (e.kind == "group") {
+            creating = e.group
+            ui.ask("create", f"새 {Project.kindName(creating)}의 ID (영문 소문자, 숫자, _)", "")
+        } else if (e.key == "worlds") {
+            creating = "worlds"
+            ui.ask("create", "새 월드의 ID (영문 소문자, 숫자, _)", "")
+        } else {
+            ui.openMenu("create kind", ui.mouse, Project.KINDS.map((k) -> Project.kindName(k.clone())))
+        }
+    }
+
+    private function void handleMenus(Ui ui) {
+        Int64 i = ui.chosen("browser")
+        if (i >= 0 and menuEntry != null) {
+            this.act(ui, menuEntry!, menuActions[i])
+        }
+        i = ui.chosen("create kind")
+        if (i >= 0) {
+            creating = Project.KINDS[i]
+            ui.ask("create", f"새 {Project.kindName(creating)}의 ID (영문 소문자, 숫자, _)", "")
+        }
+        String? id = ui.answer("create")
+        if (id != null) {
+            if (app.checkId(creating, id!)) {
+                app.project.create(creating, id!)
+                app.select(Selection.definition(creating, id!))
+                if (creating == "worlds") { app.map.open(id!) }
+                app.inspector.tab = 0
+            }
+        }
+        i = ui.chosen("create file")
+        if (i >= 0) {
+            creating = ["dir", "text", "16", "32"][i]
+            ui.ask("create file", i == 0 ? "새 폴더의 이름" : "새 파일의 이름", i == 0 ? "" : (i == 1 ? "새 파일.txt" : "image.png"))
+        }
+        String? name = ui.answer("create file")
+        if (name != null and menuEntry != null) {
+            app.createFile(menuEntry!.path, name!, creating)
+        }
+        String? renamed = ui.answer("rename")
+        if (renamed != null and menuEntry != null) {
+            app.rename(menuEntry!, renamed!)
+        }
+        if (ui.decided("delete") == 0 and menuEntry != null) {
+            app.delete(menuEntry!)
+        }
+        String? target = ui.answer("move file")
+        if (target != null and menuEntry != null) {
+            app.moveFile(menuEntry!.path, target!)
+        }
+        i = ui.chosen("move")
+        if (i >= 0 and menuEntry != null) {
+            app.moveTo(menuEntry!.selection!, moveTargets[i].selection!)
+        }
+    }
+
+    private function void act(Ui ui, Entry e, String action) {
+        switch (action) {
+            case action == "open":
+                this.open(e)
+            case action == "code":
+                app.openCodeOf(e.selection!)
+            case action == "image":
+                app.openImage(e.path)
+            case action == "new":
+                this.openCreate(ui, e)
+            case action == "copy":
+                app.copy(ui, e)
+            case action == "additem":
+                app.addItem(e.selection!)
+            case action == "rename":
+                String old = e.kind == "file" or e.kind == "dir" ? e.label : (e.kind == "placement" or e.kind == "trigger" ? e.label : e.selection!.id)
+                Boolean definition = e.selection != null and e.selection!.isDefinition()
+                ui.ask("rename", definition ? "새 ID (영문 소문자, 숫자, _)" : "새 이름", old)
+            case action == "delete":
+                String text = "\"" + e.label + "\""
+                if (e.selection != null and e.selection!.isDefinition()) {
+                    Int64 n = app.project.uses(e.kind, e.selection!.id)
+                    text += n > 0 ? f"\n월드에서 {n}번 쓰이고 있습니다. 그 자리는 분홍색으로 표시됩니다." : ""
+                    text += "\n파일은 프로젝트의 .trash 폴더로 옮겨집니다."
+                } else if (e.kind == "file" or e.kind == "dir") {
+                    text += "\n프로젝트의 .trash 폴더로 옮겨집니다."
+                } else {
+                    text += "\nCtrl+Z로 되돌릴 수 있습니다."
+                }
+                ui.openDialog("delete", "삭제할까요?", text, ["삭제", "취소"])
+            case action == "move":
+                if (e.kind == "file" or e.kind == "dir") {
+                    ui.ask("move file", "옮길 폴더의 경로", Path.parent(e.path) ?? "")
+                } else {
+                    this.chooseTarget(ui, e)
+                }
+            default:
+                break
+        }
+    }
+
+    // where something of a world can go: things to other worlds, items to other holders
+    private function void chooseTarget(Ui ui, Entry e) {
+        moveTargets = []
+        Selection s = e.selection!
+        if (s.kind == "stack") {
+            for (part in ["entities", "blocks"]) {
+                for (c in this.children(this.group("worlds/" + s.world, part, "", s.world))) {
+                    if ((c.kind == "placement" or c.kind == "cell") and not c.selection!.same(s.holder!)) { moveTargets.add(c) }
+                }
+            }
+        } else {
+            for (id in app.project.ids("worlds")) {
+                if (id != s.world) { moveTargets.add(this.definition("worlds", id)) }
+            }
+        }
+        if (moveTargets.isEmpty()) {
+            ui.say("옮길 수 있는 곳이 없습니다.", Theme.WARN)
+            return
+        }
+        ui.openMenu("move", ui.input.mousePosition(), moveTargets.map((t) -> f"{t.label}  {t.detail}"))
+    }
+
+    // ------------------------------------------------------------------ console
+    private function void console(Ui ui, Rect area) {
+        ui.fill(area, Theme.BACK)
+        LogLine[] log = app.project.log
+        if (ui.button(Rect(area.x + area.width - 78.0, area.y + 4.0, 62.0, 22.0), "지우기", false)) {
+            app.project.log = []
+        }
+        ui.clip(area)
+        Float32 h = 19.0
+        Float32 content = log.length().castTo(Float32) * h + 12.0
+        if (log.length() != seenLines) {
+            seenLines = log.length()
+            ui.scrolls["console"] = 1000000.0
+        }
+        Float32 y = area.y + 6.0 - ui.scroll("console", area, content)
+        for (l in log) {
+            if (y > area.y - h and y < area.y + area.height) {
+                ui.win.drawText(app.console, l.text, Vec2(area.x + 10.0, y), l.level == 2 ? Theme.BAD : (l.level == 1 ? Theme.ACCENT : Theme.TEXT))
+                // "file.l2:12:5" opens the place
+                Rect line = Rect(area.x, y, area.width - 90.0, h)
+                if (ui.hovers(line) and l.text.contains(".l2:")) {
+                    ui.setCursor(Cursor.HAND)
+                    if (ui.pressed) { app.openLogLine(l.text) }
+                }
+            }
+            y += h
+        }
+        ui.unclip()
+        if (log.isEmpty()) {
+            ui.smallText("게임의 출력과 오류가 여기에 보입니다.", area.x + 12.0, area.y + 8.0, Theme.DIM)
+        }
+    }
+
+    private Int64 seenLines = 0
+}

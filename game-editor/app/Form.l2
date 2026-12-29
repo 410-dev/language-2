@@ -1,0 +1,395 @@
+@using sdk 1
+
+// app.Form: edits any JSON value as a tree of rows: numbers, texts, choices, lists. It changes
+// the tree in place and tells which value was changed; the caller stores it.
+
+using game.*
+using game.world.*
+using io.*
+using app.*
+
+public class FormRow {
+    public Int64 depth = 0
+    public String label = ""
+    public Node node = new Node()
+    public Node? parent
+    public Int64 index = -1
+    // names of the steps to the value
+    public String[] path = []
+    // inside `props`: values can be added, removed and have any type
+    public Boolean open = false
+    public FormRow() {}
+    public function String key() {
+        return path.join(".")
+    }
+}
+
+public class Form {
+    public App app
+    private String id
+    public Dictionary[String, Boolean] closed = {}
+    private FormRow? menuRow
+    private String menuKind = ""
+    private String[] menuValues = []
+    private String newType = ""
+
+    public Form(App app, String id) {
+        this.app = app
+        this.id = id
+    }
+
+    private static Immutable Dictionary[String, String] NAMES = {
+        "name": "이름", "texture": "텍스처", "frames": "프레임 수", "frameTime": "프레임 시간", "directions": "방향별 그림", "size": "충돌 크기", "solid": "막힘",
+        "health": "체력", "maxHealth": "최대 체력", "invulnerable": "무적", "speed": "속도", "items": "아이템", "props": "사용자 값", "maxStack": "최대 묶음", "consumable": "소모품",
+        "container": "보관함", "entity": "엔티티", "item": "아이템", "count": "개수", "position": "위치", "facing": "방향", "area": "영역", "event": "이벤트", "target": "대상 ID",
+        "once": "한 번만", "conditions": "조건", "actions": "동작", "type": "종류", "text": "대사", "label": "이름표", "width": "너비", "height": "높이", "background": "배경색",
+        "playerStart": "시작 위치", "startPhase": "시작 phase", "startWorld": "시작 월드", "player": "플레이어", "tileSize": "블록 크기", "zoom": "확대", "windowWidth": "창 너비",
+        "windowHeight": "창 높이", "state": "상태", "selected": "선택한 칸", "entities": "엔티티", "blocks": "블록 데이터", "changes": "바뀐 블록", "fired": "실행된 트리거", "phase": "phase",
+        "values": "값", "flags": "플래그", "worlds": "다녀온 월드", "time": "시간", "playTime": "플레이 시간", "world": "월드", "game": "게임", "settings": "설정", "lifetime": "남은 수명",
+        "safeTime": "무적 시간", "volume": "음량", "showHealth": "체력 표시", "showBoxes": "충돌 상자 표시", "fullscreen": "전체 화면", "x": "x", "y": "y", "id": "ID", "layers": "레이어", "above": "위에 그림"
+    }
+
+    public static function String nameOf(String key) {
+        return NAMES.containsKey(key) ? NAMES[key] : key
+    }
+
+    // how a path names a child: by key, by "#id", or by position
+    public static function String stepName(Node parent, Int64 i) {
+        if (parent.kind == NodeKind.OBJECT) {
+            return parent.keys[i]
+        }
+        Node n = parent.items[i]
+        if (n.kind == NodeKind.OBJECT and n.get("id").kind == NodeKind.INTEGER and n.get("id").integer != 0) {
+            return f"#{n.get("id").integer}"
+        }
+        return f"{i}"
+    }
+
+    // ------------------------------------------------------------------ rows
+    private static function Boolean isInline(Node n) {
+        return n.isShape(["x", "y"]) or n.isShape(["x", "y", "width", "height"]) or n.isShape(["red", "green", "blue", "alpha"])
+    }
+
+    private FormRow[] rows = []
+
+    private function void collect(Node node, Int64 depth, String[] path, Boolean open) {
+        for (Int64 i = 0; i < node.items.length(); i += 1) {
+            FormRow r = new FormRow()
+            r.depth = depth
+            r.node = node.items[i]
+            r.parent = node
+            r.index = i
+            String step = Form.stepName(node, i)
+            String[] p = path
+            p.add(step)
+            r.path = p
+            Boolean list = node.kind == NodeKind.LIST
+            r.label = list ? f"{i + 1}" + (r.node.isGroup() and not Form.isInline(r.node) ? "  " + this.titleOf(r.node) : "") : Form.nameOf(step)
+            r.open = open or step == "props" or step == "values" or step == "flags"
+            rows.add(r)
+            if (r.node.isGroup() and not Form.isInline(r.node) and not this.isClosed(r)) {
+                this.collect(r.node, depth + 1, p, r.open)
+            }
+        }
+    }
+
+    private function String titleOf(Node n) {
+        String s = n.summary()
+        if (n.has("item")) {
+            Definitions d = app.project.defs
+            String i = n.get("item").text
+            s = (d.items.containsKey(i) and not d.items[i].name.isEmpty() ? d.items[i].name : i) + f" x{n.get("count").integer}"
+        }
+        return s
+    }
+
+    private function Boolean isClosed(FormRow r) {
+        String k = r.key()
+        // long lists of the running game start closed
+        return closed.containsKey(k) ? closed[k] : (r.depth >= 1 and r.node.items.length() > 6 and r.parent!.kind == NodeKind.OBJECT) or (r.depth >= 2 and id == "live")
+    }
+
+    // ------------------------------------------------------------------ choices
+    private function String[]? choices(FormRow r) {
+        String key = r.path[r.path.length() - 1]
+        Boolean inList = r.path.length() >= 3
+        String group = inList ? r.path[r.path.length() - 3] : ""
+        Project p = app.project
+        if (r.open or r.node.kind != NodeKind.TEXT) {
+            return null
+        }
+        switch (key) {
+            case key == "facing":
+                return Direction.values().map((v) -> v.name())
+            case key == "event":
+                return TriggerEvent.values().map((v) -> v.name())
+            case key == "type" and group == "conditions":
+                return ConditionType.values().map((v) -> v.name())
+            case key == "type" and group == "actions":
+                return ActionType.values().map((v) -> v.name())
+            case key == "entity" or key == "player":
+                return p.ids("entities")
+            case key == "item":
+                return p.ids("items")
+            case key == "startWorld":
+                return p.ids("worlds")
+            case key == "texture":
+                String[] out = [""]
+                for (f in Directory.list(Path.join(p.root, "textures"))) {
+                    if (f.endsWith(".png") or f.endsWith(".bmp")) { out.add("textures/" + f) }
+                }
+                return out
+            case key == "name" and (group == "actions" or group == "conditions"):
+                String t = r.parent!.get("type").text
+                if (t == "TRAVEL") { return p.ids("worlds") }
+                if (t == "SPAWN") { return p.ids("entities") }
+                if (t == "GIVE" or t == "TAKE" or t == "HAS_ITEM") { return p.ids("items") }
+                if (t == "SET_BLOCK") {
+                    String[] all = [""]
+                    all.addAll(p.ids("blocks"))
+                    return all
+                }
+                return null
+            default:
+                return null
+        }
+    }
+
+    // what a new element of a list looks like
+    private function Node template(FormRow list) {
+        String key = list.path[list.path.length() - 1]
+        if (list.node.items.length() > 0 and (list.open or key != "items")) {
+            return list.node.items[list.node.items.length() - 1].copy()
+        }
+        switch (key) {
+            case key == "items":
+                String[] ids = app.project.ids("items")
+                return Node.parse(new ItemStack(ids.isEmpty() ? "" : ids[0], 1).toJson())
+            case key == "conditions":
+                return Node.parse(new Condition().toJson())
+            case key == "actions":
+                return Node.parse(new Action().toJson())
+            default:
+                return Node.ofText("")
+        }
+    }
+
+    // ------------------------------------------------------------------ drawing
+    // Shows the tree and returns the row whose value the user changed, if any. `changedAt`: when
+    // values changed by themselves, to mark them.
+    public function FormRow? update(Ui ui, Rect area, Node root, Dictionary[String, Float64] changedAt) {
+        FormRow? changed = null
+        rows = []
+        this.collect(root, 0, [], false)
+        Float32 h = 27.0
+        ui.clip(area)
+        Float32 top = ui.scroll(id + " form", area, rows.length().castTo(Float32) * h + 12.0)
+        Float32 y = area.y + 4.0 - top
+        for (r in rows) {
+            if (y > area.y - h and y < area.y + area.height) {
+                Rect line = Rect(area.x, y, area.width - 10.0, h)
+                String key = r.key()
+                if (changedAt.containsKey(key) and ui.time - changedAt[key] < 1.5) {
+                    Int64 a = ((1.5 - (ui.time - changedAt[key])) * 90.0).castTo(Int64).clamp(0, 140)
+                    ui.fill(line, Color(230, 180, 60, a.castTo(UInt8)))
+                }
+                if (this.row(ui, line, r)) {
+                    changed = r
+                }
+            }
+            y += h
+        }
+        ui.unclip()
+        FormRow? chosen = this.menu(ui)
+        return chosen != null ? chosen : changed
+    }
+
+    private function Boolean row(Ui ui, Rect line, FormRow r) {
+        Float32 indent = 10.0 + r.depth.castTo(Float32) * 14.0
+        Boolean group = r.node.isGroup() and not Form.isInline(r.node)
+        Boolean removable = r.parent!.kind == NodeKind.LIST or (r.open and r.path.length() > 1 and r.path[r.path.length() - 1] != "props" and r.path[r.path.length() - 1] != "values" and r.path[r.path.length() - 1] != "flags")
+        Float32 right = line.x + line.width
+        if (removable) {
+            right -= 22.0
+            Rect x = Rect(right, line.y + 3.0, 20.0, 20.0)
+            if (ui.button(x, "×", false)) {
+                r.parent!.removeAt(r.index)
+                r.node = r.parent!
+                r.path = r.path.slice(0, r.path.length() - 1)
+                return true
+            }
+            right -= 4.0
+        }
+        if (group) {
+            Boolean shut = this.isClosed(r)
+            Rect head = Rect(line.x, line.y, right - line.x - 26.0, line.height)
+            if (ui.hovers(head)) { ui.fill(line, Color(255, 255, 255, 10)) }
+            ui.arrow(line.x + indent - 6.0, line.y + (shut ? 9.0 : 11.0), not shut, Theme.DIM)
+            ui.label(Rect(line.x + indent + 6.0, line.y, right - line.x - indent - 80.0, line.height), r.label, Theme.TEXT)
+            Boolean addable = r.node.kind == NodeKind.LIST or r.open
+            ui.smallText(f"{r.node.items.length()}", right - (addable ? 48.0 : 22.0), line.y + 5.0, Theme.DIM)
+            if (addable and ui.button(Rect(right - 24.0, line.y + 3.0, 20.0, 20.0), "+", false)) {
+                closed[r.key()] = false
+                if (r.node.kind == NodeKind.LIST and (not r.open or not r.node.items.isEmpty())) {
+                    r.node.items.add(this.template(r))
+                    return true
+                }
+                menuRow = r
+                menuKind = "add"
+                ui.openMenu(id + " form", ui.mouse, ["글자", "정수", "실수", "참/거짓", "목록", "묶음"])
+                return false
+            }
+            if (ui.hovers(head) and ui.pressed) {
+                closed[r.key()] = not shut
+            }
+            return false
+        }
+        Float32 split = (line.width * 0.4).clamp(90.0, 190.0)
+        Rect name = Rect(line.x + indent, line.y, split - indent, line.height)
+        ui.label(name, r.label, Theme.DIM)
+        ui.tooltip(name, r.key())
+        Rect box = Rect(line.x + split + 4.0, line.y + 2.0, right - line.x - split - 6.0, line.height - 4.0)
+        String fieldId = id + "/" + r.key()
+        Node n = r.node
+        if (Form.isInline(n)) {
+            Int64 count = n.items.length()
+            Float32 swatch = count == 4 and n.has("red") ? 24.0 : 0.0
+            if (swatch > 0.0) {
+                Color c = Color(this.byte(n, 0), this.byte(n, 1), this.byte(n, 2), 255)
+                ui.fill(Rect(box.x, box.y + 2.0, 20.0, box.height - 4.0), c)
+            }
+            Float32 w = (box.width - swatch) / count.castTo(Float32)
+            for (Int64 i = 0; i < count; i += 1) {
+                String? s = ui.field(fieldId + f"/{i}", Rect(box.x + swatch + w * i.castTo(Float32), box.y, w - 3.0, box.height), this.shown(n.items[i]))
+                if (s != null and this.enter(ui, n.items[i], s!)) {
+                    return true
+                }
+            }
+            return false
+        }
+        String key = r.path[r.path.length() - 1]
+        if (key == "id" and not r.open) {
+            ui.label(box, n.write(-1), Theme.DIM)
+            return false
+        }
+        if (n.kind == NodeKind.BOOLEAN) {
+            Boolean now = ui.checkbox(box, n.on)
+            if (now != n.on) {
+                n.on = now
+                return true
+            }
+            return false
+        }
+        if (n.kind == NodeKind.NOTHING) {
+            if (ui.button(Rect(box.x, box.y, 110.0, box.height), "없음 (설정)", false)) {
+                if (key == "name") {
+                    n.kind = NodeKind.TEXT
+                } else {
+                    n.kind = NodeKind.INTEGER
+                    n.integer = 1
+                }
+                return true
+            }
+            return false
+        }
+        String[]? options = this.choices(r)
+        if (options != null) {
+            Boolean picture = key == "texture"
+            String image = n.text
+            String shown = n.text.isEmpty() ? "(없음)" : n.text
+            if (picture and image.isEmpty()) {
+                image = app.textureOf(app.selection)
+                if (not image.isEmpty()) { shown = "코드: " + image }
+            }
+            if (ui.dropdown(Rect(box.x, box.y, box.width - (picture ? 28.0 : 0.0), box.height), shown)) {
+                menuRow = r
+                menuKind = "choose"
+                menuValues = options!
+                ui.openMenu(id + " form", Vec2(box.x, box.y + box.height), options!.map((o) -> o.isEmpty() ? "(없음)" : o.clone()))
+            }
+            if (picture) {
+                ui.win.draw(app.images().get(image), Rect(0.0, 0.0, 16.0, 16.0), Rect(box.x + box.width - 24.0, box.y, 22.0, 22.0))
+            }
+            return false
+        }
+        // a value that may be missing goes back to "nothing"
+        Boolean optional = (key == "name" or key == "health") and r.path.length() == 1 and app.selection.kind == "placement" and id != "live"
+        if (optional) {
+            box.width -= 24.0
+            if (ui.button(Rect(box.x + box.width + 3.0, box.y, 20.0, box.height), "×", false)) {
+                n.kind = NodeKind.NOTHING
+                return true
+            }
+        }
+        String? text = ui.field(fieldId, box, this.shown(n))
+        return text != null and this.enter(ui, n, text!)
+    }
+
+    private function UInt8 byte(Node n, Int64 i) {
+        return n.items[i].integer.clamp(0, 255).castTo(UInt8)
+    }
+
+    private function String shown(Node n) {
+        if (n.kind == NodeKind.NUMBER) {
+            String s = f"{n.number.round(3)}"
+            return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s
+        }
+        return n.kind == NodeKind.TEXT ? n.text.replace("\n", "\\n") : n.write(-1)
+    }
+
+    // takes over what was typed; false when it is not a value of this type
+    private function Boolean enter(Ui ui, Node n, String text) {
+        if (n.kind == NodeKind.TEXT) {
+            n.text = text.replace("\\n", "\n")
+            return true
+        }
+        try {
+            if (n.kind == NodeKind.INTEGER) {
+                n.integer = text.trim().parse(Int64)
+            } else {
+                n.number = text.trim().parse(Float64)
+            }
+            return true
+        } catch (RuntimeException e) {
+            ui.say(f"\"{text}\"은(는) 숫자가 아닙니다.", Theme.BAD)
+            return false
+        }
+    }
+
+    private function FormRow? menu(Ui ui) {
+        String? name = ui.answer(id + " form")
+        if (name != null and menuRow != null) {
+            if (name!.isEmpty() or menuRow!.node.has(name!)) {
+                ui.say("비어 있거나 이미 있는 이름입니다.", Theme.BAD)
+                return null
+            }
+            menuRow!.node.keys.add(name!)
+            menuRow!.node.items.add(this.blank(newType))
+            return menuRow
+        }
+        Int64 i = ui.chosen(id + " form")
+        if (i < 0 or menuRow == null) {
+            return null
+        }
+        if (menuKind == "choose") {
+            menuRow!.node.text = menuValues[i]
+            return menuRow
+        }
+        newType = ["TEXT", "INTEGER", "NUMBER", "BOOLEAN", "LIST", "OBJECT"][i]
+        if (menuRow!.path[menuRow!.path.length() - 1] == "flags") {
+            newType = "BOOLEAN"
+        }
+        if (menuRow!.node.kind == NodeKind.LIST) {
+            menuRow!.node.items.add(this.blank(newType))
+            return menuRow
+        }
+        ui.ask(id + " form", "값의 이름", "")
+        return null
+    }
+
+    private function Node blank(String type) {
+        Node n = new Node()
+        n.kind = NodeKind.fromName(type)!
+        return n
+    }
+}

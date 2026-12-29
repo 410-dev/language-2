@@ -4,25 +4,90 @@
 
 using intrinsics as intr
 using io.File
+using system.System
 
 public class Font {
+    private static Int64 count = 0
+
     private DTVariable handle
     private Float64 size
+    // tells fonts apart in caches
+    private Int64 id
 
-    private Font(DTVariable handle, Float64 size) {
+    private Font(DTVariable handle, Float64 size, Int64 id) {
         this.handle = handle
         this.size = size
+        this.id = id
     }
 
-    // a .ttf or .otf file; `size` in pixels
+    private static function Int64 next() {
+        count += 1
+        return count
+    }
+
+    // a .ttf, .otf or .ttc file; `size` in pixels
     public static function Font load(&String path, Float64 size) {
-        return new Font(intr.fontNew(File.readBytes(path).toArray()), size)
+        return new Font(intr.fontNew(File.readBytes(path).toArray(), null), size, next())
+    }
+
+    // `fallback` draws the characters that the file lacks
+    public static function Font load(&String path, Float64 size, &Font fallback) {
+        return new Font(intr.fontNew(File.readBytes(path).toArray(), fallback.handle), size, next())
+    }
+
+    // a font of the operating system with many languages, Korean included
+    public static function Font system(Float64 size) {
+        return load(find([
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf", "/usr/share/fonts/nanum/NanumGothic.ttf",
+            "C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\segoeui.ttf",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"
+        ]), size)
+    }
+
+    // a font of the operating system whose letters are all equally wide, for code
+    public static function Font monospace(Float64 size) {
+        return load(find([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "C:\\Windows\\Fonts\\consola.ttf", "/System/Library/Fonts/Menlo.ttc"
+        ]), size, system(size))
+    }
+
+    private static function String find(String[] paths) {
+        for (p in paths) {
+            if (File.exists(p)) {
+                return p.clone()
+            }
+        }
+        throw IllegalStateException("no usable font was found on this system; load one with Font.load()")
+    }
+
+    // the same font in another size
+    public function Font withSize(Float64 size) {
+        return new Font(handle.clone(), size, id)
+    }
+
+    public function Float64 size() {
+        return size
+    }
+
+    // the width of the text in pixels
+    public function Float32 measure(&String text) {
+        return intr.fontMeasure(handle, text, size).castTo(Float32)
     }
 
     // the text as a white image on a transparent background; "\n" starts a new line
     public function Texture render(&String text) {
         w, h, pixels = intr.fontRender(handle, text, size)
         return Texture.fromPixels(w, h, pixels)
+    }
+
+    // different for every font and size (for Window's cache of texts)
+    public function String key() {
+        return f"{id}/{size}"
     }
 
     @Override

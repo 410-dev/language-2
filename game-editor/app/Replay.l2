@@ -1,0 +1,125 @@
+@using sdk 1
+
+// app.Replay: plays recorded input into a window, for tests: `--replay file`. Each line is one
+// step: "wait 5", "move x y", "click x y", "double x y", "right x y", "press x y", "release x y",
+// "key NAME", "down NAME", "up NAME", "text ...", "wheel x y n", "sleep ms", "shot file.png",
+// "quit".
+
+using ffi.*
+using game.*
+using game.sdl.Sdl as sdl
+using io.*
+using system.*
+
+public class Replay {
+    private String[] lines
+    private Int64 at = 0
+    private Int64 waiting = 3
+    private String shot = ""
+    private Float32 x = 0.0
+    private Float32 y = 0.0
+    // events for the coming frames
+    private sdl.SDL_Event[] queue = []
+
+    public Replay(String path) {
+        this.lines = File.readLines(path)
+    }
+
+    private function sdl.SDL_Event mouse(UInt32 kind, Int32 a) {
+        sdl.SDL_Event e = sdl.SDL_Event()
+        e.kind = kind
+        e.a = a
+        e.b = Int32.fromBytes(new Bytes(x.toBytes().toArray()))
+        UInt8[] r = y.toBytes("little").toArray()
+        for (Int64 i = 0; i < 4; i += 1) { e.rest[i] = r[i] }
+        return e
+    }
+
+    private function sdl.SDL_Event key(String name, Boolean down) {
+        sdl.SDL_Event e = sdl.SDL_Event()
+        e.kind = down ? 0x300 : 0x301
+        e.a = Key.fromName(name)!.value()
+        return e
+    }
+
+    private function sdl.SDL_Event typed(String c) {
+        Bytes t = c.encode()
+        t.append(0.castTo(UInt8))
+        Pointer[UInt8] m = Pointer[UInt8].allocate(t.length())
+        m.writeBytes(t.toArray())
+        sdl.SDL_Event e = sdl.SDL_Event()
+        e.kind = 0x303
+        Bytes a = m.toAddress().toBytes("little")
+        e.a = Int32.fromBytes(a.slice(0, 4), "little")
+        e.b = Int32.fromBytes(a.slice(4, 8), "little")
+        return e
+    }
+
+    // call it after beginFrame(); returns false at the end
+    public function Boolean feed(Input input) {
+        if (not queue.isEmpty()) {
+            input.handle(queue.remove(0))
+            return true
+        }
+        if (waiting > 0) {
+            waiting -= 1
+            return true
+        }
+        if (at >= lines.length()) {
+            return false
+        }
+        String line = lines[at]
+        at += 1
+        String[] p = line.split(" ")
+        if (p.length() >= 3 and p[0] != "text") {
+            x = p[1].parse(Float64).castTo(Float32)
+            y = p[2].parse(Float64).castTo(Float32)
+        }
+        waiting = 1
+        switch (p[0]) {
+            case p[0] == "wait":
+                waiting = p[1].parse(Int64)
+            case p[0] == "sleep":
+                System.sleep(p[1].parse(Int64))
+            case p[0] == "move":
+                input.handle(this.mouse(0x400, 0))
+            case p[0] == "press" or p[0] == "click" or p[0] == "double" or p[0] == "right":
+                Int32 b = p[0] == "right" ? 3 : 1
+                Int32 clicks = p[0] == "double" ? 2 : 1
+                input.handle(this.mouse(0x400, 0))
+                queue.add(this.mouse(0x401, b + 65536 * clicks))
+                if (p[0] != "press") { queue.add(this.mouse(0x402, b)) }
+            case p[0] == "release":
+                input.handle(this.mouse(0x400, 0))
+                queue.add(this.mouse(0x402, 1))
+            case p[0] == "wheel":
+                input.handle(this.mouse(0x400, 0))
+                sdl.SDL_Event e = this.mouse(0x403, 0)
+                e.b = Int32.fromBytes(new Bytes(p[3].parse(Float64).castTo(Float32).toBytes().toArray()))
+                queue.add(e)
+            case p[0] == "key":
+                input.handle(this.key(p[1], true))
+                queue.add(this.key(p[1], false))
+            case p[0] == "down" or p[0] == "up":
+                input.handle(this.key(p[1], p[0] == "down"))
+            case p[0] == "text":
+                for (c in line.substring(5, line.length()).characters()) { queue.add(this.typed(c)) }
+            case p[0] == "shot":
+                shot = p[1]
+            case p[0] == "quit":
+                at = lines.length()
+                return false
+            default:
+                break
+        }
+        return true
+    }
+
+    // call it before endFrame()
+    public function void picture(Window win) {
+        if (not shot.isEmpty()) {
+            win.saveScreenshot(shot)
+            shot = ""
+        }
+    }
+}

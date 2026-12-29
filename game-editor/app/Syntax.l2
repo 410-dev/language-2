@@ -1,0 +1,117 @@
+@using sdk 1
+
+// app.Syntax: splits lines of code into colored pieces.
+
+using game.Color
+using text.Regex
+using app.Theme
+
+public class Token {
+    public Int64 at = 0
+    public String text = ""
+    public Color color = Theme.TEXT
+    // whether every character is one cell wide
+    public Boolean narrow = true
+    public Token(Int64 at, String text, Color color) {
+        this.at = at
+        this.text = text
+        this.color = color
+        this.narrow = text.encode().length() == text.length()
+    }
+}
+
+public class Syntax {
+    private static Immutable Color KEYWORD = Color(198, 134, 226, 255)
+    private static Immutable Color TYPE = Color(92, 200, 190, 255)
+    private static Immutable Color TEXT = Color(206, 164, 112, 255)
+    private static Immutable Color NUMBER = Color(156, 206, 134, 255)
+    private static Immutable Color COMMENT = Color(110, 136, 112, 255)
+    private static Immutable Color CALL = Color(122, 180, 250, 255)
+    private static Immutable Color MARK = Color(230, 192, 104, 255)
+
+    private static Immutable String[] WORDS = ["function", "class", "interface", "struct", "enum", "abstract", "extends", "implements", "public", "private", "protected", "static", "Immutable", "copied",
+        "return", "if", "else", "for", "in", "switch", "case", "default", "fallthrough", "break", "continue", "try", "catch", "finally", "throw", "throws", "new", "this", "super", "origin",
+        "using", "as", "and", "or", "not", "true", "false", "null", "void", "move", "getter", "setter", "json", "encode", "decode", "extern", "operator"]
+
+    // \x22 is a quotation mark
+    private Regex pattern = new Regex(r"//.*|/\*|[fr]?\x22(?:\\.|[^\x22\\])*\x22?|@\w+|\d[\w.]*|\w+|[^\w\s\x22]+|\s+")
+    private Dictionary[String, Token[]] cache = {}
+    private Dictionary[String, Boolean] words = {}
+    // whether to color at all
+    public Boolean code = true
+
+    public Syntax(Boolean code) {
+        this.code = code
+        for (w in WORDS) { words[w] = true }
+    }
+
+    // the pieces of a line; `inside` = it begins inside a /* comment */
+    public function Token[] split(String line, Boolean inside) {
+        String key = inside ? "\t" + line : line
+        if (not cache.containsKey(key)) {
+            if (cache.length() > 6000) { cache = {} }
+            cache[key] = code ? this.tokens(line, inside) : [new Token(0, line, Theme.TEXT)]
+        }
+        return cache[key]
+    }
+
+    private function Token[] tokens(String line, Boolean inside) {
+        Token[] out = []
+        Int64 at = 0
+        if (inside) {
+            Int64 end = line.indexOf("*/")
+            if (end < 0) {
+                return [new Token(0, line, COMMENT)]
+            }
+            at = end + 2
+            out.add(new Token(0, line.substring(0, at), COMMENT))
+        }
+        for (; at < line.length();) {
+            Match? m = pattern.find(line, at)
+            if (m == null) { break }
+            String t = m!.text()
+            at = m!.start()
+            if (t == "/*") {
+                Int64 end = line.substring(at + 2, line.length()).indexOf("*/")
+                String c = end < 0 ? line.substring(at, line.length()) : line.substring(at, at + end + 4)
+                out.add(new Token(at, c, COMMENT))
+                at += c.length()
+                continue
+            }
+            if (not t.trim().isEmpty()) {
+                Int64 after = at + t.length()
+                Boolean call = after < line.length() and line.substring(after, after + 1) == "("
+                out.add(new Token(at, t, this.colorOf(t, call)))
+            }
+            at += t.length()
+        }
+        return out
+    }
+
+    private function Color colorOf(String t, Boolean call) {
+        String c = t.substring(0, 1)
+        if (t.startsWith("//")) { return COMMENT }
+        if (c == "\"" or t.startsWith("f\"") or t.startsWith("r\"")) { return TEXT }
+        if (c == "@") { return MARK }
+        if (c >= "0" and c <= "9") { return NUMBER }
+        if (words.containsKey(t)) { return KEYWORD }
+        if (c >= "A" and c <= "Z") { return t.length() > 1 and t == t.toUpperCase() ? NUMBER : TYPE }
+        if (call) { return CALL }
+        return Theme.TEXT
+    }
+
+    // for every line whether it begins inside a /* comment */
+    public static function Boolean[] insideComments(String[] lines) {
+        Boolean[] out = Boolean.array()
+        Boolean inside = false
+        for (l in lines) {
+            out.add(inside)
+            if (inside) {
+                if (l.contains("*/")) { inside = false }
+            } else if (l.contains("/*") and not l.contains("*/") and not l.trim().startsWith("//")) {
+                inside = true
+            }
+        }
+        return out
+    }
+}

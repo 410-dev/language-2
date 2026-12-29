@@ -54,6 +54,14 @@ language-2 sdk install | list | path    # SDK 설치 (여러 버전을 나란히
 language-2 lsp                          # 언어 서버 (에디터용, 사양 15.4)
 ```
 
+### 게임 에디터
+
+`game` 라이브러리와 탑다운 엔진 `game.world`(사양 14.19)로 만든 게임을 편집하고 바로 플레이한다. 사용법은 [`game-editor/README.md`](game-editor/README.md)에 있다. SDL 3.4 이상이 필요하다.
+
+```bash
+./target/release/language-2 run --backend bytecode game-editor/Editor.l2 examples/topdown
+```
+
 VS Code 확장(문법 강조, 진단, 호버, 정의로 이동, 자동완성, 시그니처 도움말)의 설치는 [`editors/README.md`](editors/README.md)를 참고하세요.
 
 프로그램의 `@using sdk N`이 이 툴체인의 SDK 버전과 다르면, 설치된 SDK N의 툴체인이 명령을 대신 실행합니다 (사양 2.3).

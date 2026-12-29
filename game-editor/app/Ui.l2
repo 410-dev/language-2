@@ -1,0 +1,731 @@
+@using sdk 1
+
+// app.Ui: buttons, fields, lists, menus and dialogs, drawn again in every frame ("immediate
+// mode"): a widget is a call that draws it and returns what the user did with it.
+//
+//     ui.begin()
+//     if (ui.button(Rect(10.0, 10.0, 80.0, 24.0), "저장", false)) { save() }
+//     ui.end()
+//
+// Menus and dialogs lie above everything else. They are opened by one call and answer in a later
+// frame: ui.openMenu("file", ...) and then ui.chosen("file") >= 0.
+
+using game.*
+using app.Theme
+using system.System
+
+public class Ui {
+    public Window win
+    public Input input
+    public Font font
+    public Font small
+    public Font mono
+    // for the wide characters between those of `mono`
+    public Font wide
+    // the mouse; far away while a menu or dialog is open
+    public Vec2 mouse = Vec2(-1000.0, -1000.0)
+    public Boolean pressed = false
+    public Boolean down = false
+    public Boolean released = false
+    public Boolean rightPressed = false
+    public Boolean middleDown = false
+    public Boolean doubleClicked = false
+    public Float32 wheel = 0.0
+    public Float32 width = 0.0
+    public Float32 height = 0.0
+    public Float32 dt = 0.0
+    public Float64 time = 0.0
+    // the widget that is being dragged and the field that gets the keys; "" = none
+    public String active = ""
+    public String focus = ""
+    // the text of the focused field
+    public LineEdit edit = new LineEdit()
+    public Dictionary[String, Float32] scrolls = {}
+    // something changes by itself: draw again without waiting for the user
+    public Boolean busy = false
+    // what is dragged between panels, e.g. a file; "" = nothing
+    public String carried = ""
+    public String carriedLabel = ""
+
+    // an area that lies above everything in the next frame, e.g. a list of suggestions
+    public Rect overlay = Rect(0.0, 0.0, 0.0, 0.0)
+
+    private Rect[] clips = Rect.array()
+    private Boolean keysTaken = false
+    private String menuId = ""
+    private Vec2 menuAt = Vec2(0.0, 0.0)
+    private String[] menuItems = []
+    private Boolean menuFresh = false
+    private String chosenId = ""
+    private Int64 chosenIndex = -1
+    private String dialogId = ""
+    private String dialogTitle = ""
+    private String dialogText = ""
+    private String[] dialogButtons = []
+    private Boolean dialogField = false
+    private LineEdit dialogEdit = new LineEdit()
+    private String answeredId = ""
+    private Int64 answeredButton = -1
+    private String answeredText = ""
+    private String tip = ""
+    private String message = ""
+    private Float64 messageUntil = 0.0
+    private Color messageColor = Theme.TEXT
+    private Cursor cursor = Cursor.ARROW
+    private Boolean typing = false
+
+    public Ui(Window win) {
+        this.win = win
+        this.input = win.input()
+        this.font = Font.system(14.0)
+        this.small = this.font.withSize(12.0)
+        this.mono = Font.monospace(14.0)
+        this.wide = this.font.withSize((this.mono.measure("00") * 0.96).castTo(Float64))
+    }
+
+    // ------------------------------------------------------------------ frames
+    public function void begin(Float32 passed) {
+        dt = passed
+        time += passed.castTo(Float64)
+        width = win.width().castTo(Float32)
+        height = win.height().castTo(Float32)
+        Boolean covered = this.isCovered() or overlay.contains(input.mousePosition())
+        overlay = Rect(0.0, 0.0, 0.0, 0.0)
+        mouse = covered ? Vec2(-1000.0, -1000.0) : input.mousePosition()
+        pressed = not covered and input.isMousePressed(MouseButton.LEFT)
+        down = input.isMouseDown(MouseButton.LEFT)
+        released = input.isMouseReleased(MouseButton.LEFT)
+        rightPressed = not covered and input.isMousePressed(MouseButton.RIGHT)
+        middleDown = not covered and input.isMouseDown(MouseButton.MIDDLE)
+        doubleClicked = pressed and input.clickCount() == 2
+        wheel = covered ? 0.0 : input.wheel()
+        keysTaken = this.isCovered()
+        tip = ""
+        cursor = Cursor.ARROW
+        typing = false
+        busy = false
+        clips = Rect.array()
+        win.clear(Theme.LINE)
+        // a click anywhere takes the keys away from a field; the field itself takes them back
+        if (pressed) {
+            this.commitFocus()
+        }
+    }
+
+    public function void end() {
+        if (not down) {
+            active = ""
+            if (not carried.isEmpty() and not released) {
+                carried = ""
+            }
+        }
+        if (not carried.isEmpty()) {
+            Vec2 m = input.mousePosition()
+            Float32 w = small.measure(carriedLabel) + 12.0
+            win.fillRect(Rect(m.x + 12.0, m.y + 6.0, w, 20.0), Theme.SELECTED)
+            win.drawText(small, carriedLabel, Vec2(m.x + 18.0, m.y + 6.0), Theme.TEXT)
+        }
+        if (time < messageUntil) {
+            Float32 w = font.measure(message) + 28.0
+            Rect r = Rect((width - w) / 2.0, height - 52.0, w, 30.0)
+            win.fillRect(r, Theme.RAISED)
+            win.drawRect(r, messageColor)
+            win.drawText(font, message, Vec2(r.x + 14.0, r.y + 5.0), messageColor)
+            busy = true
+        }
+        if (not menuId.isEmpty()) {
+            this.drawMenu()
+        }
+        if (not dialogId.isEmpty()) {
+            this.drawDialog()
+        }
+        if (not tip.isEmpty()) {
+            Vec2 m = input.mousePosition()
+            Float32 w = small.measure(tip) + 12.0
+            Float32 x = (m.x + 12.0).clamp(0.0, (width - w).clamp(0.0, 100000.0))
+            Rect r = Rect(x, m.y + 18.0 + 22.0 > height ? m.y - 26.0 : m.y + 18.0, w, 20.0)
+            win.fillRect(r, Theme.RAISED)
+            win.drawRect(r, Theme.BORDER)
+            win.drawText(small, tip, Vec2(r.x + 6.0, r.y + 1.0), Theme.TEXT)
+        }
+        if (not typing) {
+            win.stopTextInput()
+        }
+        win.setCursor(cursor)
+    }
+
+    public function Boolean isCovered() {
+        return not menuId.isEmpty() or not dialogId.isEmpty()
+    }
+
+    // shows a line at the bottom for some seconds
+    public function void say(String text, Color color) {
+        message = text
+        messageColor = color
+        messageUntil = time + 3.5
+    }
+
+    public function void setCursor(Cursor shape) {
+        cursor = shape
+    }
+
+    // ------------------------------------------------------------------ keys
+    // whether shortcuts may be used: no field, menu or dialog has the keys
+    public function Boolean keysFree() {
+        return focus.isEmpty() and not keysTaken
+    }
+
+    public function Boolean ctrl() {
+        return input.isDown(Key.LEFT_CTRL) or input.isDown(Key.RIGHT_CTRL) or input.isDown(Key.LEFT_SUPER)
+    }
+
+    public function Boolean shift() {
+        return input.isDown(Key.LEFT_SHIFT) or input.isDown(Key.RIGHT_SHIFT)
+    }
+
+    // Ctrl and the key, also while a field has the keys
+    public function Boolean shortcut(Key key) {
+        return not keysTaken and this.ctrl() and input.isPressed(key)
+    }
+
+    // ------------------------------------------------------------------ areas
+    public function void clip(Rect area) {
+        Rect r = area
+        if (not clips.isEmpty()) {
+            Rect o = clips[clips.length() - 1]
+            Float32 x1 = r.x + r.width < o.x + o.width ? r.x + r.width : o.x + o.width
+            Float32 y1 = r.y + r.height < o.y + o.height ? r.y + r.height : o.y + o.height
+            r.x = r.x > o.x ? r.x : o.x
+            r.y = r.y > o.y ? r.y : o.y
+            r.width = (x1 - r.x).clamp(0.0, 100000.0)
+            r.height = (y1 - r.y).clamp(0.0, 100000.0)
+        }
+        clips.add(r)
+        win.setClip(r)
+    }
+
+    public function void unclip() {
+        clips.pop()
+        if (clips.isEmpty()) {
+            win.clearClip()
+        } else {
+            win.setClip(clips[clips.length() - 1])
+        }
+    }
+
+    // whether the mouse is over the visible part of an area
+    public function Boolean hovers(Rect area) {
+        return area.contains(mouse) and (clips.isEmpty() or clips[clips.length() - 1].contains(mouse))
+    }
+
+    public function void tooltip(Rect area, String text) {
+        if (this.hovers(area) and active.isEmpty()) {
+            tip = text
+        }
+    }
+
+    public function void fill(Rect area, Color color) {
+        win.fillRect(area, color)
+    }
+
+    public function void frame(Rect area, Color color) {
+        win.drawRect(area, color)
+    }
+
+    // ------------------------------------------------------------------ text
+    public function void text(String text, Float32 x, Float32 y, Color color) {
+        win.drawText(font, text, Vec2(x, y), color)
+    }
+
+    public function void smallText(String text, Float32 x, Float32 y, Color color) {
+        win.drawText(small, text, Vec2(x, y), color)
+    }
+
+    // the text, shortened with "…" to a width
+    public function String fit(Font f, String text, Float32 room) {
+        if (f.measure(text) <= room) {
+            return text
+        }
+        Int64 low = 0
+        Int64 high = text.length()
+        for (; low < high;) {
+            Int64 middle = (low + high + 1) / 2
+            if (f.measure(text.substring(0, middle) + "…") <= room) {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        return low == 0 ? "" : text.substring(0, low) + "…"
+    }
+
+    // text in the vertical middle of an area, shortened to it
+    public function void label(Rect area, String text, Color color) {
+        this.text(this.fit(font, text, area.width), area.x, area.y + (area.height - 20.0) / 2.0, color)
+    }
+
+    public function void smallLabel(Rect area, String text, Color color) {
+        this.smallText(this.fit(small, text, area.width), area.x, area.y + (area.height - 17.0) / 2.0, color)
+    }
+
+    // the small triangle of something that can be opened: points down when it is open
+    public function void arrow(Float32 x, Float32 y, Boolean open, Color color) {
+        Rect[] r = Rect.array()
+        for (Int64 i = 0; i < 4; i += 1) {
+            Float32 n = i.castTo(Float32)
+            r.add(open ? Rect(x + n, y + n, 8.0 - 2.0 * n, 1.0) : Rect(x + n, y + n, 1.0, 8.0 - 2.0 * n))
+        }
+        win.fillRects(r, color)
+    }
+
+    // ------------------------------------------------------------------ widgets
+    public function Boolean button(Rect area, String label, Boolean on) {
+        return this.button(area, label, on, true)
+    }
+
+    public function Boolean button(Rect area, String label, Boolean on, Boolean enabled) {
+        Boolean over = enabled and this.hovers(area) and active.isEmpty()
+        this.fill(area, on ? Theme.SELECTED : (over ? Theme.HOVER : Theme.RAISED))
+        String shown = this.fit(font, label, area.width - 6.0)
+        this.text(shown, area.x + (area.width - font.measure(shown)) / 2.0, area.y + (area.height - 20.0) / 2.0, enabled ? Theme.TEXT : Theme.BORDER)
+        return over and pressed
+    }
+
+    // a button that opens a menu
+    public function Boolean dropdown(Rect area, String label) {
+        Boolean over = this.hovers(area) and active.isEmpty()
+        this.fill(area, over ? Theme.HOVER : Theme.RAISED)
+        this.label(Rect(area.x + 8.0, area.y, area.width - 26.0, area.height), label, Theme.TEXT)
+        this.arrow(area.x + area.width - 15.0, area.y + area.height / 2.0 - 2.0, true, Theme.DIM)
+        return over and pressed
+    }
+
+    // the width a button needs for its text
+    public function Float32 widthOf(String label) {
+        return font.measure(label) + 18.0
+    }
+
+    // tabs along the top of an area; returns the chosen one
+    public function Int64 tabs(Rect area, String[] labels, Int64 current) {
+        this.fill(area, Theme.LINE)
+        Float32 x = area.x
+        Int64 result = current
+        for (i, name in labels.kv()) {
+            Rect r = Rect(x, area.y, font.measure(name) + 26.0, area.height)
+            Boolean over = this.hovers(r)
+            this.fill(r, i == current ? Theme.PANEL : (over ? Theme.RAISED : Theme.LINE))
+            if (i == current) {
+                this.fill(Rect(r.x, r.y, r.width, 2.0), Theme.ACCENT)
+            }
+            this.text(name, r.x + 13.0, r.y + (r.height - 20.0) / 2.0, i == current ? Theme.TEXT : Theme.DIM)
+            if (over and pressed) {
+                result = i
+            }
+            x += r.width + 1.0
+        }
+        return result
+    }
+
+    public function Boolean checkbox(Rect area, Boolean on) {
+        Rect box = Rect(area.x, area.y + (area.height - 16.0) / 2.0, 16.0, 16.0)
+        this.fill(box, Theme.FIELD)
+        this.frame(box, this.hovers(area) ? Theme.ACCENT : Theme.BORDER)
+        if (on) {
+            this.fill(Rect(box.x + 4.0, box.y + 4.0, 8.0, 8.0), Theme.ACCENT)
+        }
+        return this.hovers(area) and pressed ? not on : on
+    }
+
+    // the border between two panels: returns the new position while it is dragged
+    public function Float32 splitter(String id, Rect area, Boolean vertical, Float32 value) {
+        if (this.hovers(area) or active == id) {
+            this.fill(area, Theme.ACCENT)
+            cursor = vertical ? Cursor.RESIZE_HORIZONTAL : Cursor.RESIZE_VERTICAL
+        }
+        if (this.hovers(area) and pressed) {
+            active = id
+        }
+        if (active == id) {
+            return vertical ? mouse.x : mouse.y
+        }
+        return value
+    }
+
+    // a list that can be longer than its area. Returns how far it is scrolled; draw the content
+    // that much higher, between clip() and unclip().
+    public function Float32 scroll(String id, Rect area, Float32 content) {
+        Float32 most = (content - area.height).clamp(0.0, 10000000.0)
+        Float32 at = scrolls.containsKey(id) ? scrolls[id] : 0.0
+        if (this.hovers(area) and wheel != 0.0) {
+            at -= wheel * 60.0
+        }
+        if (most > 0.0) {
+            Float32 handle = (area.height * area.height / content).clamp(24.0, area.height)
+            Float32 room = area.height - handle
+            Rect bar = Rect(area.x + area.width - 9.0, area.y, 9.0, area.height)
+            if (this.hovers(bar) and pressed) {
+                active = "scroll " + id
+            }
+            if (active == "scroll " + id) {
+                at = (mouse.y - area.y - handle / 2.0) / room.clamp(1.0, 100000.0) * most
+                pressed = false
+            }
+            at = at.clamp(0.0, most)
+            this.fill(Rect(bar.x + 2.0, area.y + room * (at / most), 5.0, handle), active == "scroll " + id or this.hovers(bar) ? Theme.DIM : Theme.BORDER)
+        }
+        at = at.clamp(0.0, most)
+        scrolls[id] = at
+        return at
+    }
+
+    // ------------------------------------------------------------------ fields
+    // A line of text. Returns the new text when the user finished it with Enter or by clicking
+    // somewhere else, otherwise null.
+    public function String? field(String id, Rect area, String value) {
+        String? result = null
+        if (finishedId == id) {
+            finishedId = ""
+            if (finishedText != value) {
+                result = finishedText
+            }
+        }
+        Boolean over = this.hovers(area)
+        if (over) {
+            cursor = Cursor.TEXT
+        }
+        if (over and pressed) {
+            focus = id
+            edit.set(value)
+            edit.selectAll()
+            pressed = false
+            focusFresh = true
+        }
+        Boolean on = focus == id
+        this.fill(area, Theme.FIELD)
+        this.frame(area, on ? Theme.ACCENT : (over ? Theme.DIM : Theme.BORDER))
+        this.clip(Rect(area.x + 2.0, area.y + 1.0, area.width - 4.0, area.height - 2.0))
+        if (on) {
+            this.useText(area)
+            edit.handle(this)
+            this.drawEdit(edit, area)
+            if (input.isPressed(Key.ENTER) and edit.composing.isEmpty()) {
+                focus = ""
+                if (edit.text != value) {
+                    result = edit.text
+                }
+            } else if (input.isPressed(Key.ESCAPE)) {
+                focus = ""
+            }
+        } else {
+            this.text(value, area.x + 6.0, area.y + (area.height - 20.0) / 2.0, Theme.TEXT)
+        }
+        this.unclip()
+        return result
+    }
+
+    // like field(), but returns the text while it is being typed
+    public function String search(String id, Rect area, String value, String hint) {
+        if (this.hovers(area) and pressed) {
+            focus = id
+            edit.set(value)
+            pressed = false
+        }
+        Boolean on = focus == id
+        this.fill(area, Theme.FIELD)
+        this.frame(area, on ? Theme.ACCENT : Theme.BORDER)
+        this.clip(area)
+        String now = value
+        if (on) {
+            this.useText(area)
+            edit.handle(this)
+            this.drawEdit(edit, area)
+            now = edit.text
+            if (input.isPressed(Key.ESCAPE)) {
+                now = ""
+                focus = ""
+            }
+        } else {
+            this.text(value.isEmpty() ? hint : value, area.x + 6.0, area.y + (area.height - 20.0) / 2.0, value.isEmpty() ? Theme.BORDER : Theme.TEXT)
+        }
+        this.unclip()
+        return now
+    }
+
+    private String finishedId = ""
+    private String finishedText = ""
+    private Boolean focusFresh = false
+
+    // hands the text of the focused field over, as Enter does
+    public function void commitFocus() {
+        if (not focus.isEmpty()) {
+            finishedId = focus
+            finishedText = edit.text
+            focus = ""
+        }
+    }
+
+    // the keys go to whoever draws a cursor in `area` in this frame
+    public function void useText(Rect area) {
+        typing = true
+        win.startTextInput(area)
+    }
+
+    private function void drawEdit(LineEdit e, Rect area) {
+        Float32 y = area.y + (area.height - 20.0) / 2.0
+        String before = e.text.substring(0, e.cursor)
+        Float32 at = font.measure(before)
+        Float32 shift = (at - area.width + 24.0).clamp(0.0, 100000.0)
+        Float32 x = area.x + 6.0 - shift
+        if (e.anchor != e.cursor) {
+            Int64 a = e.anchor < e.cursor ? e.anchor : e.cursor
+            Int64 b = e.anchor < e.cursor ? e.cursor : e.anchor
+            Float32 x0 = font.measure(e.text.substring(0, a))
+            Float32 x1 = font.measure(e.text.substring(0, b))
+            this.fill(Rect(x + x0, area.y + 3.0, x1 - x0, area.height - 6.0), Theme.SELECTED)
+        }
+        this.text(before + e.composing + e.text.substring(e.cursor, e.text.length()), x, y, Theme.TEXT)
+        Float32 end = at + font.measure(e.composing)
+        if (not e.composing.isEmpty()) {
+            this.fill(Rect(x + at, area.y + area.height - 4.0, end - at, 1.0), Theme.ACCENT)
+        }
+        if ((time * 2.0).castTo(Int64) % 2 == 0) {
+            this.fill(Rect(x + end, area.y + 4.0, 1.0, area.height - 8.0), Theme.TEXT)
+        }
+    }
+
+    // ------------------------------------------------------------------ menus
+    // a list of choices at a place; "-" is a line, and a leading "!" makes an item unusable
+    public function void openMenu(String id, Vec2 at, String[] items) {
+        menuId = id
+        menuAt = at
+        menuItems = items
+        menuFresh = true
+        scrolls["menu"] = 0.0
+    }
+
+    // the index chosen in the menu, once; -1 = nothing (yet)
+    public function Int64 chosen(String id) {
+        if (chosenId != id) {
+            return -1
+        }
+        chosenId = ""
+        return chosenIndex
+    }
+
+    private function void drawMenu() {
+        Float32 w = 120.0
+        Float32 h = 8.0
+        for (i in menuItems) {
+            Float32 n = font.measure(i) + 36.0
+            w = n > w ? n : w
+            h += i == "-" ? 9.0 : Theme.ROW
+        }
+        Float32 full = h
+        h = h.clamp(0.0, height - 16.0)
+        Rect r = Rect(menuAt.x.clamp(0.0, (width - w).clamp(0.0, 100000.0)), menuAt.y.clamp(0.0, (height - h).clamp(0.0, 100000.0)), w, h)
+        Vec2 m = input.mousePosition()
+        Boolean click = input.isMousePressed(MouseButton.LEFT) and not menuFresh
+        Float32 at = (scrolls["menu"] - input.wheel() * 40.0).clamp(0.0, (full - h).clamp(0.0, 100000.0))
+        scrolls["menu"] = at
+        win.fillRect(Rect(r.x + 4.0, r.y + 4.0, w, h), Theme.SHADE)
+        win.fillRect(r, Theme.RAISED)
+        win.drawRect(r, Theme.BORDER)
+        win.setClip(r)
+        Float32 y = r.y + 4.0 - at
+        for (i, item in menuItems.kv()) {
+            if (item == "-") {
+                win.fillRect(Rect(r.x + 6.0, y + 4.0, w - 12.0, 1.0), Theme.BORDER)
+                y += 9.0
+                continue
+            }
+            Boolean usable = not item.startsWith("!")
+            Rect row = Rect(r.x + 1.0, y, w - 2.0, Theme.ROW)
+            if (usable and row.contains(m) and r.contains(m)) {
+                win.fillRect(row, Theme.SELECTED)
+                if (click) {
+                    chosenId = menuId
+                    chosenIndex = i
+                    menuId = ""
+                }
+            }
+            win.drawText(font, usable ? item : item.substring(1, item.length()), Vec2(r.x + 14.0, y + 2.0), usable ? Theme.TEXT : Theme.DIM)
+            y += Theme.ROW
+        }
+        win.clearClip()
+        if ((click and not r.contains(m)) or input.isPressed(Key.ESCAPE) or (input.isMousePressed(MouseButton.RIGHT) and not menuFresh)) {
+            menuId = ""
+        }
+        menuFresh = false
+    }
+
+    // ------------------------------------------------------------------ dialogs
+    // asks for a line of text
+    public function void ask(String id, String title, String value) {
+        this.openDialog(id, title, "", ["확인", "취소"])
+        dialogField = true
+        dialogEdit.set(value)
+        dialogEdit.selectAll()
+    }
+
+    // asks to choose one of the buttons; the last one means "nothing happens"
+    public function void openDialog(String id, String title, String text, String[] buttons) {
+        dialogId = id
+        dialogTitle = title
+        dialogText = text
+        dialogButtons = buttons
+        dialogField = false
+        this.commitFocus()
+    }
+
+    // the text of ask() after 확인, once
+    public function String? answer(String id) {
+        if (answeredId != id) {
+            return null
+        }
+        answeredId = ""
+        return answeredButton == 0 ? answeredText : null
+    }
+
+    // the button of openDialog(), once; -1 = none (yet)
+    public function Int64 decided(String id) {
+        if (answeredId != id) {
+            return -1
+        }
+        answeredId = ""
+        return answeredButton
+    }
+
+    private function void drawDialog() {
+        String[] lines = dialogText.isEmpty() ? [] : dialogText.split("\n")
+        Float32 w = 440.0
+        for (l in lines) {
+            Float32 n = font.measure(l) + 40.0
+            w = n > w ? n.clamp(0.0, width - 20.0) : w
+        }
+        Float32 h = 92.0 + lines.length().castTo(Float32) * 21.0 + (dialogField ? 38.0 : 0.0)
+        Rect r = Rect((width - w) / 2.0, (height - h) / 2.5, w, h)
+        win.fillRect(Rect(0.0, 0.0, width, height), Theme.SHADE)
+        win.fillRect(r, Theme.PANEL)
+        win.drawRect(r, Theme.BORDER)
+        win.drawText(font, dialogTitle, Vec2(r.x + 20.0, r.y + 14.0), Theme.TEXT)
+        Float32 y = r.y + 42.0
+        for (l in lines) {
+            win.drawText(font, l, Vec2(r.x + 20.0, y), Theme.DIM)
+            y += 21.0
+        }
+        Int64 result = -1
+        if (dialogField) {
+            Rect f = Rect(r.x + 20.0, y, w - 40.0, 28.0)
+            this.fill(f, Theme.FIELD)
+            this.frame(f, Theme.ACCENT)
+            this.useText(f)
+            dialogEdit.handle(this)
+            win.setClip(f)
+            this.drawEdit(dialogEdit, f)
+            win.clearClip()
+        }
+        Vec2 m = input.mousePosition()
+        Float32 x = r.x + w - 20.0
+        for (Int64 i = dialogButtons.length() - 1; i >= 0; i -= 1) {
+            Float32 n = font.measure(dialogButtons[i]) + 32.0
+            x -= n
+            Rect b = Rect(x, r.y + h - 40.0, n, 28.0)
+            win.fillRect(b, b.contains(m) ? Theme.HOVER : (i == 0 ? Theme.SELECTED : Theme.RAISED))
+            win.drawText(font, dialogButtons[i], Vec2(b.x + 16.0, b.y + 4.0), Theme.TEXT)
+            if (b.contains(m) and input.isMousePressed(MouseButton.LEFT)) {
+                result = i
+            }
+            x -= 8.0
+        }
+        if (input.isPressed(Key.ENTER) and dialogEdit.composing.isEmpty()) {
+            result = 0
+        } else if (input.isPressed(Key.ESCAPE)) {
+            result = dialogButtons.length() - 1
+        }
+        if (result >= 0) {
+            answeredId = dialogId
+            answeredButton = result
+            answeredText = dialogEdit.text
+            dialogId = ""
+        }
+    }
+}
+
+// The text of a field with its cursor.
+public class LineEdit {
+    public String text = ""
+    public Int64 cursor = 0
+    // the other end of the selection
+    public Int64 anchor = 0
+    // the unfinished syllable of an input method
+    public String composing = ""
+
+    public LineEdit() {}
+
+    public function void set(String value) {
+        text = value
+        cursor = value.length()
+        anchor = cursor
+        composing = ""
+    }
+
+    public function void selectAll() {
+        anchor = 0
+        cursor = text.length()
+    }
+
+    public function String selection() {
+        return text.substring(cursor < anchor ? cursor : anchor, cursor < anchor ? anchor : cursor)
+    }
+
+    public function void insert(String s) {
+        Int64 a = cursor < anchor ? cursor : anchor
+        Int64 b = cursor < anchor ? anchor : cursor
+        text = text.substring(0, a) + s + text.substring(b, text.length())
+        cursor = a + s.length()
+        anchor = cursor
+    }
+
+    private function void moveTo(Int64 at, Boolean keep) {
+        cursor = at.clamp(0, text.length())
+        if (not keep) {
+            anchor = cursor
+        }
+    }
+
+    public function void handle(Ui ui) {
+        Input input = ui.input
+        composing = input.composingText()
+        String typed = input.typedText()
+        if (not typed.isEmpty()) {
+            this.insert(typed)
+        }
+        if (not composing.isEmpty()) {
+            return
+        }
+        if (input.isTyped(Key.LEFT)) { this.moveTo(cursor - 1, ui.shift()) }
+        if (input.isTyped(Key.RIGHT)) { this.moveTo(cursor + 1, ui.shift()) }
+        if (input.isTyped(Key.HOME)) { this.moveTo(0, ui.shift()) }
+        if (input.isTyped(Key.END)) { this.moveTo(text.length(), ui.shift()) }
+        if (input.isTyped(Key.BACKSPACE)) {
+            if (cursor == anchor) {
+                anchor = (cursor - 1).clamp(0, text.length())
+            }
+            this.insert("")
+        }
+        if (input.isTyped(Key.DELETE)) {
+            if (cursor == anchor) {
+                anchor = (cursor + 1).clamp(0, text.length())
+            }
+            this.insert("")
+        }
+        if (ui.ctrl()) {
+            if (input.isPressed(Key.A)) { this.selectAll() }
+            if (input.isPressed(Key.C) or input.isPressed(Key.X)) {
+                ui.win.setClipboard(this.selection())
+                if (input.isPressed(Key.X)) { this.insert("") }
+            }
+            if (input.isTyped(Key.V)) { this.insert(ui.win.clipboard().replace("\n", " ")) }
+        }
+    }
+}

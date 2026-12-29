@@ -1,0 +1,14 @@
+{
+  "name": "플레이어",
+  "texture": "textures/player.png",
+  "frames": 4,
+  "frameTime": 0.12,
+  "directions": true,
+  "size": {
+    "x": 10,
+    "y": 8
+  },
+  "solid": true,
+  "health": 20,
+  "speed": 80
+}

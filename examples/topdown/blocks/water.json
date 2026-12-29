@@ -1,0 +1,5 @@
+{
+  "name": "물",
+  "texture": "textures/water.png",
+  "solid": true
+}

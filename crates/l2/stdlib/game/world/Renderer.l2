@@ -1,0 +1,261 @@
+@using sdk 1
+
+// game.world.Renderer: draws worlds (spec 14.19), for the running game and for the editor.
+
+using game.*
+using io.File
+using io.Path
+
+// The images of a project by their path, loaded on first use.
+public class Images {
+    private String root
+    private Dictionary[String, Texture] images = {}
+
+    public Images(String root) {
+        this.root = root
+    }
+
+    // the image; a pink square for one that is missing or broken
+    public function Texture get(&String path) {
+        if (not images.containsKey(path)) {
+            images[path.clone()] = this.load(path)
+        }
+        return images[path].clone()
+    }
+
+    // reads images again, for example after they were edited
+    public function void forget() {
+        images = {}
+    }
+
+    public function void forget(&String path) {
+        images.remove(path)
+    }
+
+    private function Texture load(&String path) {
+        String full = Path.join(root, path)
+        if (not path.isEmpty() and File.exists(full)) {
+            try {
+                Texture t = Texture.load(full)
+                t.setSmooth(false)
+                return t
+            } catch (IllegalStateException e) {
+                // shown as missing
+            }
+        }
+        UInt8[] px = UInt8.array()
+        for (Int64 i = 0; i < 256; i += 1) {
+            Boolean dark = (i % 16 / 4 + i / 64) % 2 == 0
+            px.addAll(dark ? [40, 20, 40, 255] : [230, 60, 200, 255])
+        }
+        Texture t = Texture.fromPixels(16, 16, px)
+        t.setSmooth(false)
+        return t
+    }
+}
+
+// Which part of the world is shown where on the screen.
+public struct Camera {
+    // the world position in the middle of `view`
+    public Vec2 center
+    public Float32 zoom = 3.0
+    // the area of the window
+    public Rect view
+
+    public function Vec2 toScreen(Vec2 p) {
+        return Vec2((p.x - center.x) * zoom + view.x + view.width / 2.0, (p.y - center.y) * zoom + view.y + view.height / 2.0)
+    }
+
+    public function Vec2 toWorld(Vec2 p) {
+        return Vec2((p.x - view.x - view.width / 2.0) / zoom + center.x, (p.y - view.y - view.height / 2.0) / zoom + center.y)
+    }
+
+    public function Rect rectToScreen(Rect r) {
+        Vec2 p = this.toScreen(Vec2(r.x, r.y))
+        return Rect(p.x, p.y, r.width * zoom, r.height * zoom)
+    }
+
+    // moves the center so that the view stays inside a world of this size
+    public function void keepInside(Float32 width, Float32 height) {
+        Float32 halfWidth = view.width / zoom / 2.0
+        Float32 halfHeight = view.height / zoom / 2.0
+        center.x = width <= halfWidth * 2.0 ? width / 2.0 : center.x.clamp(halfWidth, width - halfWidth)
+        center.y = height <= halfHeight * 2.0 ? height / 2.0 : center.y.clamp(halfHeight, height - halfHeight)
+    }
+}
+
+public class Renderer {
+    public Images images
+    public Int64 tileSize
+    // the blocks below and above the entities as one picture each
+    private Texture? below
+    private Texture? above
+    private Boolean stale = true
+
+    public Renderer(Images images, Int64 tileSize) {
+        this.images = images
+        this.tileSize = tileSize
+    }
+
+    // draws all blocks again
+    public function void refresh() {
+        stale = true
+    }
+
+    public function void drawBlocks(*Window win, &WorldDef map, &Definitions defs, Boolean over, Camera camera) {
+        if (stale or below == null) {
+            this.drawAll(win, map, defs)
+        }
+        Float32 t = tileSize.castTo(Float32)
+        // only what is in view: SDL's software renderer (used for the editor) forgets that a
+        // picture is transparent where the window cuts off an enlarged one
+        Vec2 a = camera.toWorld(Vec2(camera.view.x, camera.view.y))
+        Vec2 b = camera.toWorld(Vec2(camera.view.x + camera.view.width, camera.view.y + camera.view.height))
+        Float32 x0 = a.x.floor().clamp(0.0, map.width.castTo(Float32) * t)
+        Float32 y0 = a.y.floor().clamp(0.0, map.height.castTo(Float32) * t)
+        Float32 x1 = b.x.ceil().clamp(0.0, map.width.castTo(Float32) * t)
+        Float32 y1 = b.y.ceil().clamp(0.0, map.height.castTo(Float32) * t)
+        if (x1 > x0 and y1 > y0) {
+            Rect part = Rect(x0, y0, x1 - x0, y1 - y0)
+            win.draw(over ? above! : below!, part, camera.rectToScreen(part))
+        }
+    }
+
+    private function void drawAll(*Window win, &WorldDef map, &Definitions defs) {
+        Texture b = Texture.canvas(map.width * tileSize, map.height * tileSize)
+        Texture a = Texture.canvas(map.width * tileSize, map.height * tileSize)
+        b.setSmooth(false)
+        a.setSmooth(false)
+        for (over in [false, true]) {
+            win.drawInto(over ? a : b)
+            win.clear(Color(0, 0, 0, 0))
+            for (Int64 l = 0; l < map.layers.length(); l += 1) {
+                if (map.layers[l].above == over) {
+                    for (Int64 y = 0; y < map.height; y += 1) {
+                        for (Int64 x = 0; x < map.width; x += 1) {
+                            this.drawCell(win, map, defs, l, x, y)
+                        }
+                    }
+                }
+            }
+        }
+        win.drawIntoWindow()
+        below = b
+        above = a
+        stale = false
+    }
+
+    // draws one block again after it changed
+    public function void updateCell(*Window win, &WorldDef map, &Definitions defs, Int64 x, Int64 y) {
+        if (stale or below == null) {
+            return
+        }
+        Float32 t = tileSize.castTo(Float32)
+        for (over in [false, true]) {
+            win.drawInto(over ? above! : below!)
+            win.eraseRect(Rect(x.castTo(Float32) * t, y.castTo(Float32) * t, t, t))
+            for (Int64 l = 0; l < map.layers.length(); l += 1) {
+                if (map.layers[l].above == over) {
+                    this.drawCell(win, map, defs, l, x, y)
+                }
+            }
+        }
+        win.drawIntoWindow()
+    }
+
+    private function void drawCell(*Window win, &WorldDef map, &Definitions defs, Int64 layer, Int64 x, Int64 y) {
+        Int32 n = map.layers[layer].tiles[y * map.width + x]
+        if (n < 1 or n > map.palette.length()) {
+            return
+        }
+        Float32 t = tileSize.castTo(Float32)
+        this.drawBlock(win, defs, map.palette[n - 1], Rect(x.castTo(Float32) * t, y.castTo(Float32) * t, t, t))
+    }
+
+    // the picture of a block, item or entity type inside `target`
+    public function void drawBlock(*Window win, &Definitions defs, &String block, Rect target) {
+        Boolean known = defs.blocks.containsKey(block)
+        Texture image = images.get(known ? defs.blocks[block].texture.clone() : "")
+        Int64 frames = known ? defs.blocks[block].frames.clamp(1, 1000) : 1
+        win.draw(image, Rect(0.0, 0.0, (image.width() / frames).castTo(Float32), image.height().castTo(Float32)), target)
+    }
+
+    public function void drawItem(*Window win, &Definitions defs, &String item, Rect target) {
+        Texture image = images.get(defs.items.containsKey(item) ? defs.items[item].texture.clone() : "")
+        win.draw(image, Rect(0.0, 0.0, image.width().castTo(Float32), image.height().castTo(Float32)), target)
+    }
+
+    // the size of one picture of an entity type
+    public function Vec2 spriteSize(&Definitions defs, &String type) {
+        Boolean known = defs.entities.containsKey(type)
+        Texture image = images.get(known ? defs.entities[type].texture.clone() : "")
+        Int64 frames = known ? defs.entities[type].frames.clamp(1, 1000) : 1
+        Int64 rows = known and defs.entities[type].directions ? 4 : 1
+        return Vec2((image.width() / frames).castTo(Float32), (image.height() / rows).castTo(Float32))
+    }
+
+    // the area of an entity's picture in the world: it stands on the bottom of its box
+    public function Rect spriteArea(&Definitions defs, &String type, Vec2 position, Vec2 size) {
+        Vec2 s = this.spriteSize(defs, type)
+        return Rect(position.x - s.x / 2.0, position.y + size.y / 2.0 - s.y, s.x, s.y)
+    }
+
+    // picture number `frame` of an entity type inside `target`
+    public function void drawEntity(*Window win, &Definitions defs, &String type, Direction facing, Int64 frame, Rect target, Color tint) {
+        Boolean known = defs.entities.containsKey(type)
+        Texture image = images.get(known ? defs.entities[type].texture.clone() : "")
+        Vec2 s = this.spriteSize(defs, type)
+        Int64 frames = known ? defs.entities[type].frames.clamp(1, 1000) : 1
+        Int64 row = known and defs.entities[type].directions ? facing.value().castTo(Int64) : 0
+        Rect source = Rect((frame % frames).castTo(Float32) * s.x, row.castTo(Float32) * s.y, s.x, s.y)
+        win.draw(image, source, target, 0.0, tint)
+    }
+
+    // the whole world as it is now
+    public function void drawWorld(*Window win, *World world, Camera camera) {
+        for (cell in world.changedCells) {
+            this.updateCell(win, world.map, world.defs, cell % world.map.width, cell / world.map.width)
+        }
+        world.changedCells = []
+        this.drawBlocks(win, world.map, world.defs, false, camera)
+        Float32 bob = ((world.state.time * 3.0).sine() * 1.5).castTo(Float32)
+        for (d in world.state.items) {
+            Rect target = camera.rectToScreen(Rect(d.position.x - 6.0, d.position.y - 6.0 + bob, 12.0, 12.0))
+            if (target.intersects(camera.view)) {
+                this.drawItem(win, world.defs, d.item, target)
+            }
+        }
+        // entities further down stand in front
+        Int64[] order = Int64.array()
+        for (Int64 i = 0; i < world.state.entities.length(); i += 1) {
+            order.add(i)
+        }
+        order.sortBy((a, b) -> {
+            Float32 d = world.state.entities[a].box().y + world.state.entities[a].size.y - world.state.entities[b].box().y - world.state.entities[b].size.y
+            return d < 0.0 ? -1 : (d > 0.0 ? 1 : 0)
+        })
+        for (i in order) {
+            &Entity e = world.state.entities[i]
+            Float32 time = world.defs.entities.containsKey(e.type) ? world.defs.entities[e.type].frameTime : 0.15
+            Int64 frame = e.moving ? (e.age / time.clamp(0.01, 100.0)).castTo(Int64) : 0
+            Color tint = e.safeTime > 0.0 and (e.safeTime * 20.0).castTo(Int64) % 2 == 0 ? Color(255, 110, 110, 255) : Color.WHITE
+            Rect target = camera.rectToScreen(this.spriteArea(world.defs, e.type, e.position, e.size))
+            if (target.intersects(camera.view)) {
+                this.drawEntity(win, world.defs, e.type, e.facing, frame, target, tint)
+            }
+        }
+        this.drawBlocks(win, world.map, world.defs, true, camera)
+        for (i in order) {
+            &Entity e = world.state.entities[i]
+            if (world.settings.showHealth and e.health < e.maxHealth and e.maxHealth > 0 and e.id != world.state.player) {
+                Rect area = this.spriteArea(world.defs, e.type, e.position, e.size)
+                Rect bar = camera.rectToScreen(Rect(e.position.x - 8.0, area.y - 4.0, 16.0, 2.0))
+                win.fillRect(bar, Color(20, 20, 20, 200))
+                win.fillRect(Rect(bar.x, bar.y, bar.width * (e.health.castTo(Float32) / e.maxHealth.castTo(Float32)).clamp(0.0, 1.0), bar.height), Color(90, 200, 90, 255))
+            }
+            if (world.settings.showBoxes) {
+                win.drawRect(camera.rectToScreen(e.box()), Color.YELLOW)
+            }
+        }
+    }
+}

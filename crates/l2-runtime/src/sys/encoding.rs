@@ -18,6 +18,17 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
             let upper = a.bool(1);
             a.with_bytes(0, h, |b, _| Ok(Value::str(to_hex(b, upper))))?
         }
+        bytesFind => {
+            let part = a.bytes(1, h)?;
+            let from = a.int(2).max(0) as usize;
+            a.with_bytes(0, h, |all, _| {
+                let at = match part.first() {
+                    None => (from <= all.len()).then_some(from),
+                    Some(first) => (from..(all.len() + 1).saturating_sub(part.len())).find(|&i| all[i] == *first && all[i..].starts_with(&part)),
+                };
+                Ok(Value::i64(at.map_or(-1, |i| i as i64)))
+            })?
+        }
         bytesFromHex => match from_hex(&a.str(0)) {
             Some(b) => Value::bytes(b),
             None => return Err(h.throw(ExcKind::IllegalArgument, "invalid hexadecimal text".into())),

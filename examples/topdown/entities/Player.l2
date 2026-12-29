@@ -1,0 +1,29 @@
+@using sdk 1
+
+// 플레이어: 이동과 공격. 상호작용(E)과 아이템 사용(F)은 엔진이 처리한다.
+
+using game.*
+using game.world.*
+
+public class Player extends EntityScript {
+    @Override
+    public function void update(*World world, *Entity self, Float32 dt) {
+        Vec2 way = world.moveInput()
+        if (way.length() > 0.0) {
+            self.face(way)
+            world.move(self, way * (self.speed * dt))
+        }
+        if (world.isPressed(Key.SPACE)) {
+            this.attack(world, self)
+        }
+    }
+
+    // 앞에 있는 적을 때린다. 검이 있으면 더 세다.
+    private function void attack(*World world, *Entity self) {
+        Vec2 hit = self.position + self.ahead() * 14.0
+        Int64 damage = self.countItem("sword") > 0 ? 3 : 1
+        for (id in world.entitiesIn(Rect(hit.x - 9.0, hit.y - 9.0, 18.0, 18.0))) {
+            world.damage(id, damage, self.id)
+        }
+    }
+}

@@ -1,0 +1,13 @@
+started true
+[1, 4] {"seen": false} 5.0
+Vec2(x=74.0, y=40.0) hp 9
+blob 1 -4 by true
+blob 1 -4 by true
+phase calm
+coins 2
+[] calm true [2]
+["얻었습니다: Coin x1"] [ItemStack(item="coin", count=3, props={})]
+b Vec2(x=24.0, y=24.0) 2 true true
+started false
+[] calm
+3 []

@@ -1,0 +1,5 @@
+{
+  "name": "열린 상자",
+  "texture": "textures/chest_open.png",
+  "solid": true
+}

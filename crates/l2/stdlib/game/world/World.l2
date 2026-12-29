@@ -1,0 +1,478 @@
+@using sdk 1
+
+// game.world.World: the running world, given to every script (spec 14.19).
+//
+// While a script runs, its own entity (`self`) is not in the world: world.has(self.id) is false
+// and world.entity(self.id) fails. damage() and remove() work for it all the same, because they
+// take effect after the script.
+
+using stdio as stdio
+using game.*
+using math.Random
+
+public class Definitions {
+    public Dictionary[String, EntityDef] entities = {}
+    public Dictionary[String, ItemDef] items = {}
+    public Dictionary[String, BlockDef] blocks = {}
+    public Definitions() {}
+}
+
+// The keys, from the window or from the editor.
+public class Controls {
+    private Boolean[] down = Boolean.array(512, true)
+    private Boolean[] pressed = Boolean.array(512, true)
+    public Vec2 mouse = Vec2(0.0, 0.0)
+    public Boolean mouseDown = false
+    public Boolean mousePressed = false
+    public Controls() {}
+
+    public function Boolean isDown(Key key) {
+        return down[key.value()]
+    }
+
+    public function Boolean isPressed(Key key) {
+        return pressed[key.value()]
+    }
+
+    public function void set(Int64 key, Boolean on) {
+        if (key >= 0 and key < 512) {
+            if (on and not down[key]) {
+                pressed[key] = true
+            }
+            down[key] = on
+        }
+    }
+
+    public function void setMouse(Boolean on) {
+        if (on and not mouseDown) {
+            mousePressed = true
+        }
+        mouseDown = on
+    }
+
+    // forgets what was pressed in this frame
+    public function void endFrame() {
+        pressed.fill(false)
+        mousePressed = false
+    }
+
+    public function void release() {
+        down.fill(false)
+        mouseDown = false
+        this.endFrame()
+    }
+}
+
+public enum WorldEventType { DAMAGE, REMOVE, PHASE, SCRIPT, SPAWNED, PICKED_UP }
+
+// What a script asked for and what happens after it.
+public class WorldEvent {
+    public WorldEventType type = WorldEventType.DAMAGE
+    public Int64 id = 0
+    public Int64 by = 0
+    public Int64 amount = 0
+    public String text = ""
+    public WorldEvent(WorldEventType type, Int64 id, Int64 by, Int64 amount, String text) {
+        this.type = type
+        this.id = id
+        this.by = by
+        this.amount = amount
+        this.text = text
+    }
+}
+
+public class World {
+    // the world's blocks, with the changes made while playing
+    public WorldDef map
+    public WorldState state = new WorldState()
+    public GameState game = new GameState()
+    public SettingState settings = new SettingState()
+    public Definitions defs
+    public Controls controls = new Controls()
+    // for the engine
+    public WorldEvent[] events = []
+    public String[] messages = []
+    public String? travelWorld
+    public Vec2? travelPosition
+    public Int64[] changedCells = []
+    private Boolean[] solidCells = []
+    private Random dice = new Random()
+
+    public World(WorldDef map, Definitions defs) {
+        this.map = map
+        this.defs = defs
+        this.updateSolid()
+    }
+
+    // ------------------------------------------------------------------ entities
+    public function Boolean has(Int64 id) {
+        return state.entities.any((e) -> e.id == id)
+    }
+
+    // the entity with this id, to read and change; IllegalArgumentException when there is none
+    public function *Entity entity(Int64 id) {
+        Int64 i = this.indexOf(id)
+        if (i < 0) {
+            throw IllegalArgumentException(f"there is no entity {id} in the world (is it the script's own?)")
+        }
+        return *this.state.entities[i]
+    }
+
+    private function Int64 indexOf(Int64 id) {
+        return state.entities.findIndex((e) -> e.id == id)
+    }
+
+    public function Boolean hasPlayer() {
+        return this.has(state.player)
+    }
+
+    public function Int64 playerId() {
+        return state.player
+    }
+
+    public function *Entity player() {
+        return this.entity(state.player)
+    }
+
+    // where the player is; where it starts when there is none
+    public function Vec2 playerPosition() {
+        Int64 i = this.indexOf(state.player)
+        return i < 0 ? map.playerStart : state.entities[i].position
+    }
+
+    // the ids of all entities of a type; "" = all
+    public function Int64[] find(&String type) {
+        Int64[] out = Int64.array()
+        for (e in state.entities) {
+            if (type.isEmpty() or e.type == type) {
+                out.add(e.id)
+            }
+        }
+        return out
+    }
+
+    // the id of the closest entity of a type within `range` pixels; 0 = none
+    public function Int64 nearest(&String type, Vec2 position, Float32 range) {
+        Int64 best = 0
+        Float32 distance = range
+        for (e in state.entities) {
+            if (e.type == type) {
+                Float32 d = e.position.distanceTo(position)
+                if (d <= distance) {
+                    best = e.id
+                    distance = d
+                }
+            }
+        }
+        return best
+    }
+
+    // the ids of the entities whose box touches the area
+    public function Int64[] entitiesIn(Rect area) {
+        Int64[] out = Int64.array()
+        for (e in state.entities) {
+            if (e.box().intersects(area)) {
+                out.add(e.id)
+            }
+        }
+        return out
+    }
+
+    // a new entity of a type; returns its id
+    public function Int64 spawn(&String type, Vec2 position) {
+        if (not defs.entities.containsKey(type)) {
+            throw IllegalArgumentException(f"there is no entity type \"{type}\"")
+        }
+        &EntityDef d = defs.entities[type]
+        Entity e = new Entity()
+        e.type = type.clone()
+        e.name = d.name.isEmpty() ? type.clone() : d.name.clone()
+        e.position = position
+        e.size = d.size
+        e.health = d.health
+        e.maxHealth = d.health
+        e.invulnerable = d.invulnerable
+        e.solid = d.solid
+        e.speed = d.speed
+        e.items = d.items.clone()
+        e.props = d.props.clone()
+        e.id = this.takeId()
+        Int64 id = e.id
+        state.entities.add(e)
+        events.add(new WorldEvent(WorldEventType.SPAWNED, id, 0, 0, ""))
+        return id
+    }
+
+    public function Int64 takeId() {
+        state.nextId += 1
+        return state.nextId - 1
+    }
+
+    // the entity disappears, without dying
+    public function void remove(Int64 id) {
+        events.add(new WorldEvent(WorldEventType.REMOVE, id, 0, 0, ""))
+    }
+
+    // hurts an entity in the name of the entity `by` (0 = nobody); the scripts' damaged() and
+    // died() follow. Nothing happens while it is invulnerable or was hurt just before.
+    public function void damage(Int64 id, Int64 amount, Int64 by) {
+        events.add(new WorldEvent(WorldEventType.DAMAGE, id, by, amount, ""))
+    }
+
+    // ------------------------------------------------------------------ movement
+    // moves by `step` pixels as far as solid blocks and entities allow; false when something
+    // was in the way
+    public function Boolean move(*Entity e, Vec2 step) {
+        if (step.x == 0.0 and step.y == 0.0) {
+            return true
+        }
+        e.moving = true
+        Float32 longest = step.x.abs() > step.y.abs() ? step.x.abs() : step.y.abs()
+        Int64 parts = (longest / 6.0).ceil().castTo(Int64).clamp(1, 1000)
+        Boolean free = true
+        for (Int64 i = 0; i < parts; i += 1) {
+            Vec2 before = e.position
+            e.position.x += step.x / parts.castTo(Float32)
+            if (e.solid and this.isBlocked(e, before)) {
+                e.position.x = before.x
+                free = false
+            }
+            Float32 x = e.position.x
+            e.position.y += step.y / parts.castTo(Float32)
+            if (e.solid and this.isBlocked(e, Vec2(x, before.y))) {
+                e.position.y = before.y
+                free = false
+            }
+        }
+        return free
+    }
+
+    // moves up to `distance` pixels straight to a place and looks there
+    public function Boolean moveTowards(*Entity e, Vec2 target, Float32 distance) {
+        Vec2 way = target - e.position
+        Float32 length = way.length()
+        if (length < 0.5) {
+            return true
+        }
+        e.face(way)
+        return this.move(e, length <= distance ? way : way * (distance / length))
+    }
+
+    // whether the box of `e` is inside something solid that it was not in at `before`
+    private function Boolean isBlocked(&Entity e, Vec2 before) {
+        Rect box = e.box()
+        if (this.isAreaSolid(box)) {
+            return true
+        }
+        Rect old = Rect(before.x - e.size.x / 2.0, before.y - e.size.y / 2.0, e.size.x, e.size.y)
+        for (o in state.entities) {
+            if (o.solid and o.id != e.id) {
+                Rect b = o.box()
+                if (b.intersects(box) and not b.intersects(old)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public function Boolean isAreaSolid(Rect area) {
+        Int64 x0 = this.cell(area.x)
+        Int64 y0 = this.cell(area.y)
+        Int64 x1 = this.cell(area.x + area.width - 0.01)
+        Int64 y1 = this.cell(area.y + area.height - 0.01)
+        for (Int64 y = y0; y <= y1; y += 1) {
+            for (Int64 x = x0; x <= x1; x += 1) {
+                if (this.isSolid(x, y)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // ------------------------------------------------------------------ blocks
+    public Int64 tileSize = 16
+
+    // the block column or row of a position in pixels
+    public function Int64 cell(Float32 pixels) {
+        return (pixels / tileSize.castTo(Float32)).floor().castTo(Int64)
+    }
+
+    // the middle of a block in pixels
+    public function Vec2 cellCenter(Int64 x, Int64 y) {
+        Float32 t = tileSize.castTo(Float32)
+        return Vec2((x.castTo(Float32) + 0.5) * t, (y.castTo(Float32) + 0.5) * t)
+    }
+
+    public function Boolean isSolid(Int64 x, Int64 y) {
+        return not map.contains(x, y) or solidCells[y * map.width + x]
+    }
+
+    // the topmost block that is not above the entities; "" = none
+    public function String block(Int64 x, Int64 y) {
+        for (Int64 l = map.layers.length() - 1; l >= 0; l -= 1) {
+            if (not map.layers[l].above) {
+                String b = map.blockAt(l, x, y)
+                if (not b.isEmpty()) {
+                    return b
+                }
+            }
+        }
+        return ""
+    }
+
+    // changes the block of a layer (0 = ground, 1 = decor, ...); "" removes it
+    public function void setBlock(Int64 layer, Int64 x, Int64 y, &String block) {
+        if (not block.isEmpty() and not defs.blocks.containsKey(block)) {
+            throw IllegalArgumentException(f"there is no block \"{block}\"")
+        }
+        if (not map.contains(x, y)) {
+            return
+        }
+        map.setBlock(layer, x, y, block)
+        state.changes = state.changes.filter((c) -> c.layer != layer or c.x != x or c.y != y)
+        BlockChange c = new BlockChange()
+        c.layer = layer
+        c.x = x
+        c.y = y
+        c.block = block.clone()
+        state.changes.add(c)
+        solidCells[y * map.width + x] = this.computeSolid(x, y)
+        changedCells.add(y * map.width + x)
+    }
+
+    private function Boolean computeSolid(Int64 x, Int64 y) {
+        UInt8 c = map.collision[y * map.width + x]
+        if (c != 0) {
+            return c == 1
+        }
+        for (Int64 l = 0; l < map.layers.length(); l += 1) {
+            if (not map.layers[l].above) {
+                String b = map.blockAt(l, x, y)
+                if (not b.isEmpty() and defs.blocks.containsKey(b) and defs.blocks[b].solid) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public function void updateSolid() {
+        solidCells = Boolean.array()
+        for (Int64 y = 0; y < map.height; y += 1) {
+            for (Int64 x = 0; x < map.width; x += 1) {
+                solidCells.add(this.computeSolid(x, y))
+            }
+        }
+    }
+
+    // the items and values of a single block, to read and change; made when it had none
+    public function *BlockData blockData(Int64 x, Int64 y) {
+        Int64 i = state.blocks.findIndex((b) -> b.x == x and b.y == y)
+        if (i < 0) {
+            state.blocks.add(new BlockData(x, y))
+            i = state.blocks.length() - 1
+        }
+        return *this.state.blocks[i]
+    }
+
+    // ------------------------------------------------------------------ items
+    // lays items on the ground; returns their id
+    public function Int64 dropItem(&String item, Int64 count, Vec2 position) {
+        if (not defs.items.containsKey(item)) {
+            throw IllegalArgumentException(f"there is no item \"{item}\"")
+        }
+        DroppedItem d = new DroppedItem()
+        d.id = this.takeId()
+        d.item = item.clone()
+        d.count = count
+        d.position = position
+        Int64 id = d.id
+        state.items.add(d)
+        return id
+    }
+
+    // the name to show for an item
+    public function String itemName(&String item) {
+        if (defs.items.containsKey(item) and not defs.items[item].name.isEmpty()) {
+            return defs.items[item].name.clone()
+        }
+        return item.clone()
+    }
+
+    // ------------------------------------------------------------------ story
+    // shows a message; several are shown one after the other
+    public function void say(&String text) {
+        messages.add(text.clone())
+    }
+
+    public function Boolean isSaying() {
+        return not messages.isEmpty()
+    }
+
+    public function Boolean flag(&String name) {
+        return game.flags.containsKey(name) and game.flags[name]
+    }
+
+    public function void setFlag(&String name, Boolean on) {
+        game.flags[name.clone()] = on
+    }
+
+    public function String phase() {
+        return state.phase.name.clone()
+    }
+
+    // starts a new phase; its time and values begin again
+    public function void setPhase(&String name) {
+        PhaseState p = new PhaseState()
+        p.name = name.clone()
+        state.phase = p
+        events.add(new WorldEvent(WorldEventType.PHASE, 0, 0, 0, name.clone()))
+    }
+
+    // brings the player to a place in another world, or in this one
+    public function void travel(&String world, Vec2 position) {
+        travelWorld = world.clone()
+        travelPosition = position
+    }
+
+    // runs WorldScript.action() with this name
+    public function void runAction(&String name) {
+        events.add(new WorldEvent(WorldEventType.SCRIPT, 0, 0, 0, name.clone()))
+    }
+
+    // ------------------------------------------------------------------ input and helpers
+    public function Boolean isDown(Key key) {
+        return controls.isDown(key)
+    }
+
+    public function Boolean isPressed(Key key) {
+        return controls.isPressed(key)
+    }
+
+    // the direction of the arrow keys or W A S D, of length 0 or 1
+    public function Vec2 moveInput() {
+        Vec2 v = Vec2(0.0, 0.0)
+        if (controls.isDown(Key.LEFT) or controls.isDown(Key.A)) { v.x -= 1.0 }
+        if (controls.isDown(Key.RIGHT) or controls.isDown(Key.D)) { v.x += 1.0 }
+        if (controls.isDown(Key.UP) or controls.isDown(Key.W)) { v.y -= 1.0 }
+        if (controls.isDown(Key.DOWN) or controls.isDown(Key.S)) { v.y += 1.0 }
+        return v.normalized()
+    }
+
+    // seconds since the world was entered for the first time
+    public function Float64 time() {
+        return state.time
+    }
+
+    // 0 (inclusive) to 1 (exclusive)
+    public function Float32 random() {
+        return dice.nextFloat().castTo(Float32)
+    }
+
+    // prints a line; the editor shows it in its console
+    public function void log(&String text) {
+        stdio.println(text)
+    }
+}

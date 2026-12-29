@@ -1,0 +1,99 @@
+@using sdk 1
+
+// game.world.Scripts: the behavior of entities, items, blocks and worlds (spec 14.19). A script
+// extends one of these classes and overrides what it needs; all methods do nothing by default.
+//
+// One script object serves all entities of its type, so keep values of a single entity in
+// `self.props`, not in fields. Other entities are named by their id: `world.entity(id)`.
+
+using game.*
+
+// entities/Slime.l2:
+//
+//     public class Slime extends EntityScript {
+//         @Override
+//         public function void update(*World world, *Entity self, Float32 dt) {
+//             world.moveTowards(self, world.playerPosition(), self.speed * dt)
+//         }
+//     }
+public class EntityScript {
+    public EntityScript() {}
+
+    // changes the definition when the game starts, e.g. `def.texture = "textures/slime.png"`
+    public function void define(*EntityDef def) {}
+
+    // the entity appeared in the world
+    public function void spawned(*World world, *Entity self) {}
+
+    // once per frame; `dt` = seconds since the last one
+    public function void update(*World world, *Entity self, Float32 dt) {}
+
+    // the player (`by`) used the interact key in front of it; returns whether something happened
+    public function Boolean interact(*World world, *Entity self, Int64 by) {
+        return false
+    }
+
+    // in every frame in which it touches the entity `other`
+    public function void touch(*World world, *Entity self, Int64 other) {}
+
+    // it lost health; `by` = 0 when no entity did it
+    public function void damaged(*World world, *Entity self, Int64 amount, Int64 by) {}
+
+    // its health is used up; it is removed afterwards unless it has health again
+    public function void died(*World world, *Entity self, Int64 by) {}
+}
+
+public class ItemScript {
+    public ItemScript() {}
+
+    public function void define(*ItemDef def) {}
+
+    // `user` used the item in its hand; returns whether something happened (then a consumable
+    // item is used up)
+    public function Boolean use(*World world, *Entity user, *ItemStack stack) {
+        return false
+    }
+
+    // `user` used the interact key on the entity `target` with this item in its hand
+    public function Boolean useOn(*World world, *Entity user, *ItemStack stack, Int64 target) {
+        return false
+    }
+
+    // `user` used the interact key on a block with this item in its hand
+    public function Boolean useOnBlock(*World world, *Entity user, *ItemStack stack, Int64 x, Int64 y) {
+        return false
+    }
+
+    public function void pickedUp(*World world, *Entity user, Int64 count) {}
+}
+
+public class BlockScript {
+    public BlockScript() {}
+
+    public function void define(*BlockDef def) {}
+
+    // `by` used the interact key on the block; returns whether something happened. Otherwise a
+    // container gives its items away.
+    public function Boolean interact(*World world, Int64 x, Int64 y, *Entity by) {
+        return false
+    }
+
+    // `by` stepped onto the block
+    public function void stepped(*World world, Int64 x, Int64 y, *Entity by) {}
+}
+
+public class WorldScript {
+    public WorldScript() {}
+
+    // the player entered the world; `first` = for the first time
+    public function void started(*World world, Boolean first) {}
+
+    public function void update(*World world, Float32 dt) {}
+
+    public function void entityDied(*World world, &Entity entity, Int64 by) {}
+
+    public function void phaseChanged(*World world, &String phase) {}
+
+    // the trigger action SCRIPT with this `name`
+    public function void action(*World world, &String name) {}
+}

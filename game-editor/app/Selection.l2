@@ -1,0 +1,73 @@
+@using sdk 1
+
+// app.Selection: what is chosen in the editor: a definition, a world, or something in a world.
+
+public class Selection {
+    // "" | "project" | "entities" | "items" | "blocks" | "worlds" (definitions; `id`)
+    // "placement" | "drop" | "trigger" (`world`, number `n`) | "cell" (`world`, `x`, `y`)
+    // "stack" (item `index` of `holder`) | "start" (`world`) | "file" (`path`)
+    public String kind = ""
+    public String id = ""
+    public String world = ""
+    public Int64 n = 0
+    public Int64 x = 0
+    public Int64 y = 0
+    public Int64 index = 0
+    public Selection? holder
+    public String path = ""
+
+    public Selection() {}
+
+    public static function Selection definition(String kind, String id) {
+        Selection s = new Selection()
+        s.kind = kind
+        s.id = id
+        return s
+    }
+
+    public static function Selection inWorld(String kind, String world, Int64 n) {
+        Selection s = new Selection()
+        s.kind = kind
+        s.world = world
+        s.n = n
+        return s
+    }
+
+    public static function Selection cell(String world, Int64 x, Int64 y) {
+        Selection s = new Selection()
+        s.kind = "cell"
+        s.world = world
+        s.x = x
+        s.y = y
+        return s
+    }
+
+    public static function Selection stack(Selection holder, Int64 index) {
+        Selection s = new Selection()
+        s.kind = "stack"
+        s.world = holder.world
+        s.holder = holder
+        s.index = index
+        return s
+    }
+
+    public static function Selection file(String path) {
+        Selection s = new Selection()
+        s.kind = "file"
+        s.path = path
+        return s
+    }
+
+    public function Boolean isDefinition() {
+        return kind == "entities" or kind == "items" or kind == "blocks" or kind == "worlds"
+    }
+
+    // names it uniquely
+    public function String key() {
+        return f"{kind}/{id}/{world}/{n}/{x},{y}/{path}" + (holder == null ? "" : f"/{index}@{holder!.key()}")
+    }
+
+    public function Boolean same(Selection o) {
+        return this.key() == o.key()
+    }
+}

@@ -185,6 +185,11 @@ public class Bytes {
         data.add(value)
     }
 
+    // where `part` begins, or -1
+    public function Int64 indexOf(&Bytes part) {
+        return intr.bytesFind(data, part.data, 0)
+    }
+
     public function Int64 indexOf(UInt8 value) {
         return data.indexOf(value)
     }

@@ -1,0 +1,899 @@
+@using sdk 1
+
+// game.world.Game: loads a game project and runs it (spec 14.19). The project's main.l2 names
+// the scripts; the editor writes that file.
+//
+//     function void main(String[] args) {
+//         Game game = new Game()
+//         game.entity("slime", new Slime())
+//         game.run(args)
+//     }
+//
+// Arguments: --world <name> starts in that world, --map <file> reads that world from another
+// file, --at <x> <y> puts the player there. --describe prints the definitions, and --editor
+// makes the program draw for the editor instead of a window.
+
+using stdio as stdio
+using data.Json as Json
+using game.*
+using io.*
+using system.System
+
+// What the editor shows and changes while the game runs.
+public class LiveState {
+    public json[encode, decode] WorldState world = new WorldState()
+    public json[encode, decode] GameState game = new GameState()
+    public json[encode, decode] SettingState settings = new SettingState()
+    public LiveState() {}
+}
+
+public class DefinitionList {
+    public json[encode, decode] Dictionary[String, EntityDef] entities = {}
+    public json[encode, decode] Dictionary[String, ItemDef] items = {}
+    public json[encode, decode] Dictionary[String, BlockDef] blocks = {}
+    public DefinitionList() {}
+}
+
+public class Game {
+    public ProjectDef project = new ProjectDef()
+    public String root = "."
+    private Definitions defs = new Definitions()
+    private Dictionary[String, EntityScript] entityScripts = {}
+    private Dictionary[String, ItemScript] itemScripts = {}
+    private Dictionary[String, BlockScript] blockScripts = {}
+    private Dictionary[String, WorldScript] worldScripts = {}
+    private World world
+    private Renderer? renderer
+    private Font? font
+    private Camera camera
+    private Int64 lastCell = -1
+    // the triggers whose area the player is in
+    private Int64[] inside = []
+    private String mapFile = ""
+    private String mapWorld = ""
+
+    public Game() {
+        this.world = new World(WorldDef.create("", 1, 1), new Definitions())
+        this.camera = Camera(Vec2(0.0, 0.0), 3.0, Rect(0.0, 0.0, 1.0, 1.0))
+    }
+
+    // ------------------------------------------------------------------ scripts
+    public function void entity(&String type, EntityScript script) {
+        entityScripts[type.clone()] = script
+    }
+
+    public function void item(&String type, ItemScript script) {
+        itemScripts[type.clone()] = script
+    }
+
+    public function void block(&String type, BlockScript script) {
+        blockScripts[type.clone()] = script
+    }
+
+    public function void world(&String name, WorldScript script) {
+        worldScripts[name.clone()] = script
+    }
+
+    // ------------------------------------------------------------------ loading
+    // reads the project's files and lets the scripts change the definitions
+    public function void load(String directory) {
+        root = directory
+        project = Json.decode[ProjectDef](File.readText(Path.join(root, "project.json")))
+        defs = new Definitions()
+        for (name in Game.names(root, "entities")) {
+            EntityDef d = Json.decode[EntityDef](Game.read(root, "entities", name))
+            d.id = name.clone()
+            defs.entities[name.clone()] = d
+        }
+        for (name in Game.names(root, "items")) {
+            ItemDef d = Json.decode[ItemDef](Game.read(root, "items", name))
+            d.id = name.clone()
+            defs.items[name.clone()] = d
+        }
+        for (name in Game.names(root, "blocks")) {
+            BlockDef d = Json.decode[BlockDef](Game.read(root, "blocks", name))
+            d.id = name.clone()
+            defs.blocks[name.clone()] = d
+        }
+        for (name, script in entityScripts.kv()) {
+            EntityDef d = defs.entities.containsKey(name) ? defs.entities[name].clone() : new EntityDef()
+            d.id = name.clone()
+            script.define(*d)
+            defs.entities[name.clone()] = d
+        }
+        for (name, script in itemScripts.kv()) {
+            ItemDef d = defs.items.containsKey(name) ? defs.items[name].clone() : new ItemDef()
+            d.id = name.clone()
+            script.define(*d)
+            defs.items[name.clone()] = d
+        }
+        for (name, script in blockScripts.kv()) {
+            BlockDef d = defs.blocks.containsKey(name) ? defs.blocks[name].clone() : new BlockDef()
+            d.id = name.clone()
+            script.define(*d)
+            defs.blocks[name.clone()] = d
+        }
+    }
+
+    // the names of the .json files of a project directory, sorted
+    public static function String[] names(&String root, &String kind) {
+        String dir = Path.join(root, kind)
+        String[] out = []
+        if (Directory.exists(dir)) {
+            for (f in Directory.list(dir)) {
+                if (f.endsWith(".json")) {
+                    out.add(f.substring(0, f.length() - 5))
+                }
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    private static function String read(&String root, &String kind, &String name) {
+        return File.readText(Path.join(root, kind, name + ".json"))
+    }
+
+    private function WorldDef loadMap(&String name) {
+        String file = name == mapWorld and not mapFile.isEmpty() ? mapFile.clone() : Path.join(root, "worlds", name + ".json")
+        if (not File.exists(file)) {
+            throw IllegalArgumentException(f"there is no world \"{name}\"")
+        }
+        WorldDef map = Json.decode[WorldDef](File.readText(file))
+        map.id = name.clone()
+        map.repair()
+        return map
+    }
+
+    // ------------------------------------------------------------------ worlds
+    // enters a world; the player comes along with its items and health
+    public function void enter(&String name, Vec2? position) {
+        WorldDef map = this.loadMap(name)
+        Entity? traveller = null
+        GameState saved = world.game.clone()
+        SettingState settings = world.settings.clone()
+        if (not world.map.id.isEmpty()) {
+            Int64 at = world.state.entities.findIndex((e) -> e.id == world.state.player)
+            if (at >= 0) {
+                traveller = world.state.entities.remove(at)
+            }
+            saved.worlds[world.map.id.clone()] = world.state.clone()
+        }
+        World next = new World(map, defs.clone())
+        next.tileSize = project.tileSize
+        next.updateSolid()
+        next.settings = settings
+        Boolean first = not saved.worlds.containsKey(name)
+        if (first) {
+            this.populate(*next)
+        } else {
+            next.state = saved.worlds[name].clone()
+            saved.worlds.remove(name)
+            this.applyChanges(*next)
+        }
+        next.game = saved
+        Vec2 start = position ?? next.map.playerStart
+        if (traveller != null) {
+            Entity p = traveller!
+            p.id = next.takeId()
+            p.position = start
+            next.state.player = p.id
+            next.state.entities.add(p)
+        } else if (not project.player.isEmpty() and defs.entities.containsKey(project.player)) {
+            next.state.player = next.spawn(project.player, start)
+        }
+        this.show(next)
+        if (worldScripts.containsKey(name)) {
+            worldScripts[name].started(*world, first)
+        }
+        this.settle()
+        this.fire(TriggerEvent.START, "", 0)
+    }
+
+    private function void show(World next) {
+        world = next
+        lastCell = -1
+        inside = []
+        if (renderer != null) {
+            renderer!.refresh()
+        }
+    }
+
+    private function void applyChanges(*World w) {
+        for (c in w.state.changes) {
+            w.map.setBlock(c.layer, c.x, c.y, c.block)
+        }
+        w.updateSolid()
+    }
+
+    // the entities, items and blocks of the world's file
+    private function void populate(*World w) {
+        w.state.world = w.map.id.clone()
+        w.state.nextId = w.map.nextId
+        w.state.props = w.map.props.clone()
+        w.state.blocks = w.map.blocks.clone()
+        w.state.phase.name = w.map.startPhase.clone()
+        Placement[] placed = w.map.entities.clone()
+        for (p in placed) {
+            if (not defs.entities.containsKey(p.entity)) {
+                stdio.println(f"warning: {w.map.id}: there is no entity type \"{p.entity}\"")
+                continue
+            }
+            Int64 temporary = w.spawn(p.entity, p.position)
+            for (Int64 i = 0; i < w.events.length(); i += 1) {
+                if (w.events[i].id == temporary) {
+                    w.events[i].id = p.id
+                }
+            }
+            *Entity e = w.entity(temporary)
+            e.id = p.id
+            e.facing = p.facing
+            if (p.name != null) {
+                e.name = p.name!.clone()
+            }
+            if (p.health != null) {
+                e.health = p.health!
+                e.maxHealth = p.health!
+            }
+            if (not p.items.isEmpty()) {
+                e.items = p.items.clone()
+            }
+            for (k, v in p.props.kv()) {
+                e.props[k.clone()] = v.clone()
+            }
+        }
+        for (i in w.map.items.clone()) {
+            DroppedItem d = new DroppedItem()
+            d.id = i.id
+            d.item = i.item.clone()
+            d.count = i.count
+            d.position = i.position
+            w.state.items.add(d)
+        }
+    }
+
+    // ------------------------------------------------------------------ one step
+    public function void step(Float32 dt) {
+        if (world.isSaying()) {
+            if (world.isPressed(Key.E) or world.isPressed(Key.SPACE) or world.isPressed(Key.ENTER) or world.controls.mousePressed) {
+                world.messages.remove(0)
+            }
+            return
+        }
+        Float64 seconds = dt
+        world.state.time += seconds
+        world.state.phase.time += seconds
+        world.game.playTime += seconds
+        for (id in world.find("")) {
+            this.updateEntity(id, dt)
+        }
+        this.touchAll()
+        this.playerActions()
+        this.updateItems(dt)
+        if (worldScripts.containsKey(world.map.id)) {
+            worldScripts[world.map.id].update(*world, dt)
+        }
+        this.settle()
+        this.areaTriggers()
+        if (world.travelWorld != null) {
+            String name = world.travelWorld!.clone()
+            Vec2? at = world.travelPosition
+            world.travelWorld = null
+            if (name.isEmpty() or name == world.map.id) {
+                if (world.hasPlayer() and at != null) {
+                    world.player().position = at!
+                }
+            } else {
+                this.enter(name, at)
+            }
+        }
+    }
+
+    // takes an entity out of the world while its script runs, so that the script can change both
+    private function Int64 indexOf(Int64 id) {
+        return world.state.entities.findIndex((e) -> e.id == id)
+    }
+
+    private function void putBack(Int64 index, Entity e) {
+        world.state.entities.insert(index, e)
+    }
+
+    private function void updateEntity(Int64 id, Float32 dt) {
+        Int64 i = this.indexOf(id)
+        if (i < 0) {
+            return
+        }
+        Entity e = world.state.entities.remove(i)
+        e.moving = false
+        e.age += dt
+        if (e.safeTime > 0.0) {
+            e.safeTime -= dt
+        }
+        if (e.lifetime >= 0.0) {
+            e.lifetime -= dt
+            if (e.lifetime < 0.0) {
+                return
+            }
+        }
+        if (entityScripts.containsKey(e.type)) {
+            entityScripts[e.type].update(*world, *e, dt)
+        }
+        this.putBack(i, e)
+        this.settle()
+    }
+
+    private function void touchAll() {
+        for (id in world.find("")) {
+            Int64 i = this.indexOf(id)
+            if (i < 0 or not entityScripts.containsKey(world.state.entities[i].type)) {
+                continue
+            }
+            Rect b = world.state.entities[i].box()
+            // solid entities stop next to each other
+            for (other in world.entitiesIn(Rect(b.x - 1.0, b.y - 1.0, b.width + 2.0, b.height + 2.0))) {
+                Int64 at = this.indexOf(id)
+                if (other != id and at >= 0 and world.has(other)) {
+                    Entity e = world.state.entities.remove(at)
+                    entityScripts[e.type].touch(*world, *e, other)
+                    this.putBack(at, e)
+                    this.settle()
+                }
+            }
+        }
+    }
+
+    private function void updateItems(Float32 dt) {
+        for (Int64 i = world.state.items.length() - 1; i >= 0; i -= 1) {
+            if (world.state.items[i].lifetime >= 0.0) {
+                world.state.items[i].lifetime -= dt
+                if (world.state.items[i].lifetime < 0.0) {
+                    world.state.items.remove(i)
+                    continue
+                }
+            }
+            if (world.hasPlayer()) {
+                Vec2 p = world.state.items[i].position
+                Rect b = world.player().box()
+                if (Rect(p.x - 7.0, p.y - 7.0, 14.0, 14.0).intersects(b)) {
+                    DroppedItem d = world.state.items.remove(i)
+                    world.player().addItem(d.item, d.count)
+                    world.events.add(new WorldEvent(WorldEventType.PICKED_UP, world.state.player, 0, d.count, d.item.clone()))
+                }
+            }
+        }
+    }
+
+    // the number keys choose an item, F or Q uses it, E interacts
+    private function void playerActions() {
+        Int64 i = this.indexOf(world.state.player)
+        if (i < 0) {
+            return
+        }
+        Entity p = world.state.entities.remove(i)
+        for (Int64 k = 0; k < 9; k += 1) {
+            if (world.controls.isPressed(Key.fromValue(Key.DIGIT_1.value() + k.castTo(Int32))!)) {
+                p.selected = k
+            }
+        }
+        Boolean interactArea = false
+        if (world.isPressed(Key.F) or world.isPressed(Key.Q)) {
+            this.useItem(*p)
+        } else if (world.isPressed(Key.E)) {
+            interactArea = not this.interact(*p)
+        }
+        Int64 x = world.cell(p.position.x)
+        Int64 y = world.cell(p.position.y)
+        if (world.map.contains(x, y) and y * world.map.width + x != lastCell) {
+            lastCell = y * world.map.width + x
+            String b = world.block(x, y)
+            if (blockScripts.containsKey(b)) {
+                blockScripts[b].stepped(*world, x, y, *p)
+            }
+        }
+        this.putBack(i, p)
+        this.settle()
+        if (interactArea) {
+            this.fire(TriggerEvent.INTERACT, "", 0)
+        }
+    }
+
+    private function void useItem(*Entity p) {
+        if (p.selected < 0 or p.selected >= p.items.length()) {
+            return
+        }
+        ItemStack s = p.items[p.selected].clone()
+        if (itemScripts.containsKey(s.item) and itemScripts[s.item].use(*world, p, *s)) {
+            this.afterUse(p, s)
+        }
+    }
+
+    // stores a used item back and uses one up
+    private function void afterUse(*Entity p, ItemStack s) {
+        Int64 at = p.items.findIndex((o) -> o.item == s.item)
+        if (at < 0) {
+            return
+        }
+        Boolean consumed = defs.items.containsKey(s.item) and defs.items[s.item].consumable
+        s.count = p.items[at].count - (consumed ? 1 : 0)
+        if (s.count <= 0) {
+            p.items.remove(at)
+        } else {
+            p.items[at] = s
+        }
+    }
+
+    // whether an entity or block in front of the player did something
+    private function Boolean interact(*Entity p) {
+        Vec2 a = p.ahead()
+        Rect b = p.box()
+        Rect reach = Rect(b.x + a.x * 10.0 - 2.0, b.y + a.y * 10.0 - 2.0, b.width + 4.0, b.height + 4.0)
+        String held = p.selected >= 0 and p.selected < p.items.length() ? p.items[p.selected].item.clone() : ""
+        for (id in world.entitiesIn(reach)) {
+            if (itemScripts.containsKey(held)) {
+                ItemStack s = p.items[p.selected].clone()
+                if (itemScripts[held].useOn(*world, p, *s, id)) {
+                    this.afterUse(p, s)
+                    return true
+                }
+            }
+            Int64 i = this.indexOf(id)
+            if (i >= 0 and entityScripts.containsKey(world.state.entities[i].type)) {
+                Entity e = world.state.entities.remove(i)
+                // the player has to be in the world, so that world.entity(by) works
+                Int64 home = world.state.entities.length()
+                world.state.entities.add(p.clone())
+                Boolean done = entityScripts[e.type].interact(*world, *e, p.id)
+                Int64 back = this.indexOf(p.id)
+                if (back >= 0) {
+                    Entity changed = world.state.entities.remove(back)
+                    Game.copyInto(p, changed)
+                }
+                this.putBack(i, e)
+                if (done) {
+                    return true
+                }
+            }
+        }
+        Int64 x = world.cell(p.position.x + a.x * (p.size.x / 2.0 + 8.0))
+        Int64 y = world.cell(p.position.y + a.y * (p.size.y / 2.0 + 8.0))
+        String block = world.block(x, y)
+        if (block.isEmpty()) {
+            return false
+        }
+        if (itemScripts.containsKey(held)) {
+            ItemStack s = p.items[p.selected].clone()
+            if (itemScripts[held].useOnBlock(*world, p, *s, x, y)) {
+                this.afterUse(p, s)
+                return true
+            }
+        }
+        if (blockScripts.containsKey(block) and blockScripts[block].interact(*world, x, y, p)) {
+            return true
+        }
+        if (defs.blocks.containsKey(block) and defs.blocks[block].container) {
+            return this.emptyContainer(x, y, p)
+        }
+        return false
+    }
+
+    private static function void copyInto(*Entity p, Entity from) {
+        p.position = from.position
+        p.facing = from.facing
+        p.health = from.health
+        p.maxHealth = from.maxHealth
+        p.invulnerable = from.invulnerable
+        p.solid = from.solid
+        p.speed = from.speed
+        p.state = from.state.clone()
+        p.safeTime = from.safeTime
+        p.name = from.name.clone()
+        p.selected = from.selected
+        p.items = from.items.clone()
+        p.props = from.props.clone()
+    }
+
+    private function Boolean emptyContainer(Int64 x, Int64 y, *Entity p) {
+        ItemStack[] items = world.blockData(x, y).items.clone()
+        if (items.isEmpty()) {
+            world.say("비어 있습니다.")
+            return true
+        }
+        String[] names = []
+        for (s in items) {
+            p.addItem(s.item, s.count)
+            names.add(f"{world.itemName(s.item)} x{s.count}")
+        }
+        world.blockData(x, y).items = []
+        world.say("얻었습니다: " + names.join(", "))
+        return true
+    }
+
+    // ------------------------------------------------------------------ what scripts asked for
+    // carries out the events until none are left
+    private function void settle() {
+        for (Int64 n = 0; n < 1000 and not world.events.isEmpty(); n += 1) {
+            WorldEvent e = world.events.remove(0)
+            switch (e.type) {
+                case WorldEventType.DAMAGE:
+                    this.hurt(e.id, e.amount, e.by)
+                case WorldEventType.REMOVE:
+                    Int64 i = this.indexOf(e.id)
+                    if (i >= 0) {
+                        world.state.entities.remove(i)
+                    }
+                case WorldEventType.SPAWNED:
+                    Int64 i = this.indexOf(e.id)
+                    if (i >= 0 and entityScripts.containsKey(world.state.entities[i].type)) {
+                        Entity s = world.state.entities.remove(i)
+                        entityScripts[s.type].spawned(*world, *s)
+                        this.putBack(i, s)
+                    }
+                case WorldEventType.PICKED_UP:
+                    Int64 i = this.indexOf(e.id)
+                    if (i >= 0 and itemScripts.containsKey(e.text)) {
+                        Entity s = world.state.entities.remove(i)
+                        itemScripts[e.text].pickedUp(*world, *s, e.amount)
+                        this.putBack(i, s)
+                    }
+                case WorldEventType.PHASE:
+                    if (worldScripts.containsKey(world.map.id)) {
+                        worldScripts[world.map.id].phaseChanged(*world, e.text)
+                    }
+                    this.fire(TriggerEvent.PHASE, e.text, 0)
+                case WorldEventType.SCRIPT:
+                    if (worldScripts.containsKey(world.map.id)) {
+                        worldScripts[world.map.id].action(*world, e.text)
+                    }
+            }
+        }
+        world.events.clear()
+    }
+
+    private function void hurt(Int64 id, Int64 amount, Int64 by) {
+        Int64 i = this.indexOf(id)
+        if (i < 0 or world.state.entities[i].invulnerable or world.state.entities[i].safeTime > 0.0) {
+            return
+        }
+        Entity e = world.state.entities.remove(i)
+        e.health = (e.health - amount).clamp(0, e.maxHealth)
+        e.safeTime = 0.4
+        Boolean scripted = entityScripts.containsKey(e.type)
+        if (scripted) {
+            entityScripts[e.type].damaged(*world, *e, amount, by)
+        }
+        if (e.health > 0) {
+            this.putBack(i, e)
+            return
+        }
+        if (scripted) {
+            entityScripts[e.type].died(*world, *e, by)
+        }
+        if (e.health > 0) {
+            this.putBack(i, e)
+            return
+        }
+        if (e.id == world.state.player) {
+            // the player begins again at the start of the world
+            e.health = e.maxHealth
+            e.position = world.map.playerStart
+            this.putBack(i, e)
+            world.say("쓰러졌습니다. 처음 위치에서 다시 시작합니다.")
+            return
+        }
+        if (worldScripts.containsKey(world.map.id)) {
+            worldScripts[world.map.id].entityDied(*world, e, by)
+        }
+        this.fire(TriggerEvent.ENTITY_DIED, e.type, e.id)
+    }
+
+    // ------------------------------------------------------------------ triggers
+    private function void areaTriggers() {
+        if (not world.hasPlayer()) {
+            return
+        }
+        Vec2 p = world.playerPosition()
+        Int64[] now = Int64.array()
+        for (t in world.map.triggers) {
+            if (t.area.contains(p)) {
+                now.add(t.id)
+            }
+        }
+        if (now == inside) {
+            return
+        }
+        Int64[] before = inside.clone()
+        inside = now.clone()
+        for (t in world.map.triggers.clone()) {
+            Boolean was = before.contains(t.id)
+            Boolean isIn = now.contains(t.id)
+            if ((t.event == TriggerEvent.ENTER and isIn and not was) or (t.event == TriggerEvent.LEAVE and was and not isIn)) {
+                this.runTrigger(t)
+            }
+        }
+    }
+
+    private function void fire(TriggerEvent event, &String name, Int64 id) {
+        for (t in world.map.triggers.clone()) {
+            if (t.event != event) {
+                continue
+            }
+            Boolean fits = true
+            if (event == TriggerEvent.INTERACT) {
+                fits = t.area.contains(world.playerPosition())
+            } else if (event == TriggerEvent.PHASE) {
+                fits = t.name.isEmpty() or t.name == name
+            } else if (event == TriggerEvent.ENTITY_DIED) {
+                fits = (t.target == 0 or t.target == id) and (t.name.isEmpty() or t.name == name)
+            }
+            if (fits) {
+                this.runTrigger(t)
+            }
+        }
+    }
+
+    private function Boolean holds(&Condition c) {
+        switch (c.type) {
+            case ConditionType.FLAG_ON:
+                return world.flag(c.name)
+            case ConditionType.FLAG_OFF:
+                return not world.flag(c.name)
+            case ConditionType.HAS_ITEM:
+                return world.hasPlayer() and world.player().countItem(c.name) >= c.count
+            default:
+                return world.phase() == c.name
+        }
+    }
+
+    private function void runTrigger(&Trigger t) {
+        if (t.once and world.state.fired.contains(t.id)) {
+            return
+        }
+        for (c in t.conditions) {
+            if (not this.holds(c)) {
+                return
+            }
+        }
+        if (t.once) {
+            world.state.fired.add(t.id)
+        }
+        for (a in t.actions) {
+            try {
+                this.perform(a)
+            } catch (IllegalArgumentException e) {
+                stdio.println(f"warning: trigger {t.id} \"{t.label}\" of {world.map.id}: {e.getMessage()}")
+            }
+        }
+        this.settle()
+    }
+
+    private function void perform(&Action a) {
+        Int64 target = a.target == 0 ? world.state.player : a.target
+        switch (a.type) {
+            case ActionType.SAY:
+                world.say(a.text)
+            case ActionType.SET_FLAG:
+                world.setFlag(a.name, true)
+            case ActionType.CLEAR_FLAG:
+                world.setFlag(a.name, false)
+            case ActionType.TRAVEL:
+                world.travel(a.name, a.position)
+            case ActionType.SPAWN:
+                world.spawn(a.name, a.position)
+            case ActionType.REMOVE:
+                world.remove(a.target)
+            case ActionType.GIVE:
+                world.entity(target).addItem(a.name, a.count)
+            case ActionType.TAKE:
+                world.entity(target).takeItem(a.name, a.count)
+            case ActionType.SET_BLOCK:
+                world.setBlock(1, world.cell(a.position.x), world.cell(a.position.y), a.name)
+            case ActionType.SET_PHASE:
+                world.setPhase(a.name)
+            case ActionType.DAMAGE:
+                world.damage(target, a.count, 0)
+            case ActionType.SCRIPT:
+                world.runAction(a.name)
+        }
+    }
+
+    // ------------------------------------------------------------------ saved games
+    public function void save(&String path) {
+        SaveState s = new SaveState()
+        s.game = world.game.clone()
+        s.world = world.state.clone()
+        File.writeText(path, s.toJson())
+    }
+
+    public function void restore(&String path) {
+        SaveState s = Json.decode[SaveState](File.readText(path))
+        this.useState(s.world.clone(), s.game.clone())
+    }
+
+    private function void useState(WorldState state, GameState game) {
+        SettingState settings = world.settings.clone()
+        World next = new World(this.loadMap(state.world), defs.clone())
+        next.tileSize = project.tileSize
+        next.state = state
+        next.game = game
+        next.settings = settings
+        this.applyChanges(*next)
+        this.show(next)
+        // areas the player stands in were entered before
+        if (world.hasPlayer()) {
+            Vec2 p = world.playerPosition()
+            for (t in world.map.triggers) {
+                if (t.area.contains(p)) {
+                    inside.add(t.id)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ drawing
+    public function void draw(*Window win, Rect view) {
+        if (renderer == null) {
+            renderer = new Renderer(new Images(root.clone()), project.tileSize)
+            font = Font.system(16.0)
+        }
+        camera.view = view
+        camera.zoom = project.zoom.castTo(Float32)
+        camera.center = world.playerPosition()
+        Float32 t = project.tileSize.castTo(Float32)
+        camera.keepInside(world.map.width.castTo(Float32) * t, world.map.height.castTo(Float32) * t)
+        // whole pixels, so that blocks do not shimmer
+        camera.center = Vec2((camera.center.x * camera.zoom).round() / camera.zoom, (camera.center.y * camera.zoom).round() / camera.zoom)
+        win.clear(world.map.background)
+        renderer!.drawWorld(win, *world, camera)
+        this.drawInterface(win, view)
+    }
+
+    private function void drawInterface(*Window win, Rect view) {
+        &Font f = font!
+        if (world.hasPlayer()) {
+            Int64 health = world.player().health
+            Int64 most = world.player().maxHealth
+            win.fillRect(Rect(view.x + 12.0, view.y + 12.0, 164.0, 22.0), Color(0, 0, 0, 150))
+            win.fillRect(Rect(view.x + 14.0, view.y + 14.0, 160.0 * (health.castTo(Float32) / most.clamp(1, 1000000).castTo(Float32)).clamp(0.0, 1.0), 18.0), Color(196, 62, 62, 255))
+            win.drawText(f, f"{health} / {most}", Vec2(view.x + 20.0, view.y + 11.0), Color.WHITE)
+            ItemStack[] items = world.player().items.clone()
+            Int64 selected = world.player().selected
+            Float32 left = view.x + view.width / 2.0 - 9.0 * 22.0
+            Float32 top = view.y + view.height - 52.0
+            for (Int64 i = 0; i < 9; i += 1) {
+                Rect slot = Rect(left + i.castTo(Float32) * 44.0, top, 40.0, 40.0)
+                win.fillRect(slot, Color(0, 0, 0, 150))
+                win.drawRect(slot, i == selected ? Color.YELLOW : Color(120, 120, 130, 200))
+                if (i < items.length()) {
+                    renderer!.drawItem(win, world.defs, items[i].item, Rect(slot.x + 4.0, slot.y + 4.0, 32.0, 32.0))
+                    if (items[i].count > 1) {
+                        win.drawText(f"{items[i].count}", Vec2(slot.x + 26.0, slot.y + 28.0), 1.0, Color.WHITE)
+                    }
+                }
+            }
+        }
+        if (world.isSaying()) {
+            Rect box = Rect(view.x + 24.0, view.y + view.height - 132.0, view.width - 48.0, 108.0)
+            win.fillRect(box, Color(16, 18, 26, 235))
+            win.drawRect(box, Color(200, 200, 210, 255))
+            Float32 y = box.y + 12.0
+            for (line in Game.wrap(f, world.messages[0], box.width - 32.0)) {
+                win.drawText(f, line, Vec2(box.x + 16.0, y), Color.WHITE)
+                y += 24.0
+            }
+            win.drawText(f, "[E]", Vec2(box.x + box.width - 40.0, box.y + box.height - 28.0), Color.GRAY)
+        }
+    }
+
+    // splits a text into lines that are at most `width` pixels wide
+    public static function String[] wrap(&Font f, &String text, Float32 width) {
+        String[] lines = []
+        for (paragraph in text.split("\n")) {
+            String line = ""
+            for (word in paragraph.split(" ")) {
+                String longer = line.isEmpty() ? word.clone() : line + " " + word
+                if (f.measure(longer) > width and not line.isEmpty()) {
+                    lines.add(line)
+                    line = word.clone()
+                } else {
+                    line = longer
+                }
+            }
+            lines.add(line)
+        }
+        return lines
+    }
+
+    // ------------------------------------------------------------------ running
+    public function void run(String[] args) {
+        String start = ""
+        Boolean editor = false
+        Boolean describe = false
+        Vec2? at = null
+        for (Int64 i = 0; i < args.length(); i += 1) {
+            if (args[i] == "--world" and i + 1 < args.length()) {
+                start = args[i + 1].clone()
+            } else if (args[i] == "--map" and i + 1 < args.length()) {
+                mapFile = args[i + 1].clone()
+            } else if (args[i] == "--at" and i + 2 < args.length()) {
+                at = Vec2(args[i + 1].parse(Float64).castTo(Float32), args[i + 2].parse(Float64).castTo(Float32))
+            } else if (args[i] == "--editor") {
+                editor = true
+            } else if (args[i] == "--describe") {
+                describe = true
+            }
+        }
+        this.load(System.currentDirectory())
+        if (describe) {
+            DefinitionList all = new DefinitionList()
+            all.entities = defs.entities.clone()
+            all.items = defs.items.clone()
+            all.blocks = defs.blocks.clone()
+            EditorLink.send("D", all.toJson().encode())
+            return
+        }
+        if (start.isEmpty()) {
+            start = project.startWorld.clone()
+        }
+        mapWorld = start.clone()
+        if (editor) {
+            new EditorLink().run(this.me(), start, at)
+            return
+        }
+        Window win = new Window(project.name, project.windowWidth, project.windowHeight, true)
+        this.enter(start, at)
+        for (; win.isOpen();) {
+            Float32 dt = win.beginFrame()
+            for (key in Key.values()) {
+                world.controls.set(key.value().castTo(Int64), win.input().isDown(key))
+            }
+            world.controls.setMouse(win.input().isMouseDown(MouseButton.LEFT))
+            world.controls.mouse = camera.toWorld(win.input().mousePosition())
+            this.step(dt.clamp(0.0, 0.05))
+            if (world.isPressed(Key.F5)) {
+                this.save("save.json")
+                world.say("저장했습니다.")
+            }
+            if (world.isPressed(Key.F9) and File.exists("save.json")) {
+                this.restore("save.json")
+            }
+            if (world.isPressed(Key.F11)) {
+                win.setFullscreen(not win.isFullscreen())
+            }
+            world.controls.endFrame()
+            this.draw(*win, Rect(0.0, 0.0, win.width().castTo(Float32), win.height().castTo(Float32)))
+            win.endFrame()
+        }
+    }
+
+    // ------------------------------------------------------------------ for the editor
+    private function *Game me() {
+        return this
+    }
+
+    public function *World current() {
+        return *this.world
+    }
+
+    public function Camera view() {
+        return camera
+    }
+
+    public function LiveState live() {
+        LiveState s = new LiveState()
+        s.world = world.state.clone()
+        s.game = world.game.clone()
+        s.settings = world.settings.clone()
+        return s
+    }
+
+    public function void setLive(LiveState s) {
+        Boolean sameBlocks = s.world.changes == world.state.changes
+        if (s.world.world != world.state.world or not sameBlocks) {
+            this.useState(s.world.clone(), s.game.clone())
+        } else {
+            world.state = s.world.clone()
+            world.game = s.game.clone()
+        }
+        world.settings = s.settings.clone()
+    }
+}

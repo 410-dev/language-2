@@ -938,6 +938,15 @@ impl<'a> Checker<'a> {
                 H::Convert(i) | H::Unwrap(i) => rooted(i, this),
                 H::Call(_, args) | H::CallVirtual(_, args) => args.first().map(|a| rooted(a, this)).unwrap_or(false) && matches!(e.ty, Type::Ref(..)),
                 H::Builtin(Builtin::ArrAt | Builtin::ArrFirst | Builtin::ArrLast | Builtin::DictGet, args) => rooted(&args[0], this),
+                H::RefMut(p) => place_rooted(p, this),
+                _ => false,
+            }
+        }
+        /// `*this.field` and `*this.items[i]`
+        fn place_rooted(p: &Place, this: Option<LocalId>) -> bool {
+            match p {
+                Place::Field(o, _) => rooted(o, this),
+                Place::Elem(o, _) => place_rooted(o, this),
                 _ => false,
             }
         }

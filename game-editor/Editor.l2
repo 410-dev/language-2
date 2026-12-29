@@ -1,0 +1,42 @@
+@using sdk 1
+@compiler(MemoryManagement=manual)
+@runtime bytecode interpreter compiler
+
+// The game editor. Run: language-2 run --backend bytecode game-editor/Editor.l2 <project directory>
+// An empty directory becomes a new project.
+
+using stdio as stdio
+using game.*
+using io.*
+using app.*
+
+function void main(String[] args) {
+    String root = args.isEmpty() or args[0].startsWith("--") ? "." : args[0]
+    if (not Path.isDirectory(root)) {
+        stdio.println(f"there is no directory {root}")
+        return
+    }
+    Replay? replay = null
+    for (Int64 i = 0; i + 1 < args.length(); i += 1) {
+        if (args[i] == "--replay") { replay = new Replay(args[i + 1]) }
+    }
+    Window win = new Window("게임 에디터", 1360, 860, true)
+    win.setMinimumSize(900, 600)
+    App app = new App(win, Path.normalize(Path.absolute(root)))
+    for (;;) {
+        if (not app.ui.busy and replay == null) {
+            win.waitForInput(120)
+        }
+        Float32 dt = win.beginFrame()
+        if (not win.isOpen()) {
+            if (app.mayClose()) { break }
+            win.keepOpen()
+        }
+        if (replay != null and not replay!.feed(win.input())) { break }
+        app.update(dt)
+        if (replay != null) { replay!.picture(win) }
+        win.endFrame()
+        if (app.isClosing()) { break }
+    }
+    app.play.stop()
+}

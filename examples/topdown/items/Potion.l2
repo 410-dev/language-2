@@ -1,0 +1,18 @@
+@using sdk 1
+
+// 물약: 체력을 회복한다. 체력이 가득하면 쓰지 않는다.
+
+using game.*
+using game.world.*
+
+public class Potion extends ItemScript {
+    @Override
+    public function Boolean use(*World world, *Entity user, *ItemStack stack) {
+        if (user.health >= user.maxHealth) {
+            world.say("체력이 이미 가득합니다.")
+            return false
+        }
+        user.heal(8)
+        return true
+    }
+}

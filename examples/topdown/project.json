@@ -1,0 +1,9 @@
+{
+  "name": "작은 모험",
+  "startWorld": "village",
+  "player": "player",
+  "tileSize": 16,
+  "zoom": 3,
+  "windowWidth": 960,
+  "windowHeight": 600
+}

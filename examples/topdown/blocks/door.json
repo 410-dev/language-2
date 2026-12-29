@@ -1,0 +1,5 @@
+{
+  "name": "잠긴 문",
+  "texture": "textures/door.png",
+  "solid": true
+}

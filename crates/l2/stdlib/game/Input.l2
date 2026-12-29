@@ -11,9 +11,16 @@ public class Input {
     private Boolean[] keys = Boolean.array(512, true)
     private Boolean[] pressed = Boolean.array(512, true)
     private Boolean[] released = Boolean.array(512, true)
+    private Boolean[] typedKeys = Boolean.array(512, true)
     private Boolean[] buttons = Boolean.array(256, true)
     private Boolean[] clicked = Boolean.array(256, true)
+    private Boolean[] unclicked = Boolean.array(256, true)
+    private Int64 clicks = 0
     private Vec2 mouse = Vec2(0.0, 0.0)
+    private Vec2 mouseBefore = Vec2(0.0, 0.0)
+    private String text = ""
+    private String composing = ""
+    private Boolean active = false
     private Float32 scrolled = 0.0
     private Pointer[sdl.SDL_Gamepad]? pad
 
@@ -29,6 +36,26 @@ public class Input {
         return released[key.value()]
     }
 
+    // like isPressed, and again while the key is held (for editing text)
+    public function Boolean isTyped(Key key) {
+        return typedKeys[key.value()]
+    }
+
+    // the characters entered in this frame, after Window.startTextInput()
+    public function String typedText() {
+        return text.clone()
+    }
+
+    // the unfinished syllable or word of an input method (Korean, Japanese, Chinese)
+    public function String composingText() {
+        return composing.clone()
+    }
+
+    // whether any key, button or text event arrived in this frame, or the mouse moved
+    public function Boolean hasEvents() {
+        return active
+    }
+
     public function Vec2 mousePosition() {
         return mouse
     }
@@ -39,6 +66,20 @@ public class Input {
 
     public function Boolean isMousePressed(MouseButton button) {
         return clicked[button.value()]
+    }
+
+    public function Boolean isMouseReleased(MouseButton button) {
+        return unclicked[button.value()]
+    }
+
+    // 2 in the frame of a double click, 3 for a triple click
+    public function Int64 clickCount() {
+        return clicks
+    }
+
+    // how far the mouse moved since the last frame
+    public function Vec2 mouseMovement() {
+        return mouse - mouseBefore
     }
 
     // wheel steps in this frame; positive = away from the user
@@ -68,7 +109,13 @@ public class Input {
         pressed.fill(false)
         released.fill(false)
         clicked.fill(false)
+        unclicked.fill(false)
+        typedKeys.fill(false)
+        clicks = 0
         scrolled = 0.0
+        text = ""
+        mouseBefore = mouse
+        active = false
         if (pad != null and not sdl.SDL_GamepadConnected(pad!)) {
             sdl.SDL_CloseGamepad(pad!)
             pad = null
@@ -91,9 +138,13 @@ public class Input {
 
     public function void handle(&sdl.SDL_Event e) {
         Int64 n = e.kind.castTo(Int64)
+        active = true
         if (n == 0x300 or n == 0x301) {                    // key down / up
             Boolean down = n == 0x300
             Boolean repeated = e.rest[5] != 0
+            if (e.a >= 0 and e.a < 512 and down) {
+                typedKeys[e.a] = true
+            }
             if (e.a >= 0 and e.a < 512 and not repeated) {
                 keys[e.a] = down
                 if (down) {
@@ -109,13 +160,27 @@ public class Input {
             buttons[button] = n == 0x401
             if (n == 0x401) {
                 clicked[button] = true
+                clicks = (e.a >> 16) && 255
+            } else {
+                unclicked[button] = true
             }
             mouse = Vec2(floatOf(e.b), floatOf(restInt(e, 0)))
         } else if (n == 0x403) {                           // wheel: x, y
             scrolled += floatOf(e.b)
+        } else if (n == 0x303) {                           // text input: const char*
+            text += textOf(e)
+            composing = ""
+        } else if (n == 0x302) {                           // text editing: const char*, start, length
+            composing = textOf(e)
         } else if (n == 0x653) {                           // gamepad added
             openGamepad()
         }
+    }
+
+    private static function String textOf(&sdl.SDL_Event e) {
+        Int64 low = e.a.castTo(Int64) && 0xFFFFFFFF
+        Int64 address = e.b.castTo(Int64) * 4294967296 + low
+        return address == 0 ? "" : Pointer[UInt8](address).readString()
     }
 
     private static function Float32 floatOf(Int32 bits) {

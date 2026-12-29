@@ -1,0 +1,21 @@
+@using sdk 1
+
+// 상자: 안의 아이템을 모두 꺼내고 열린 모습으로 바뀐다.
+
+using game.*
+using game.world.*
+
+public class Chest extends BlockScript {
+    @Override
+    public function Boolean interact(*World world, Int64 x, Int64 y, *Entity by) {
+        String[] names = []
+        for (stack in world.blockData(x, y).items.clone()) {
+            by.addItem(stack.item, stack.count)
+            names.add(f"{world.itemName(stack.item)} x{stack.count}")
+        }
+        world.blockData(x, y).items = []
+        world.setBlock(1, x, y, "chest_open")
+        world.say(names.isEmpty() ? "상자가 비어 있습니다." : "상자에서 얻었습니다: " + names.join(", "))
+        return true
+    }
+}

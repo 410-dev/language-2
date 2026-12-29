@@ -1,0 +1,29 @@
+@using sdk 1
+
+// 동굴: 보스전 단계(phase)에 따라 달라진다.
+
+using game.*
+using game.world.*
+
+public class Cave extends WorldScript {
+    @Override
+    public function void phaseChanged(*World world, &String phase) {
+        if (phase == "boss") {
+            world.say("왕 슬라임이 나타났습니다!")
+            world.state.phase.values["nextSlime"] = 6.0
+        }
+    }
+
+    // 보스전 동안 6초마다 작은 슬라임이 나타난다 (최대 5마리)
+    @Override
+    public function void update(*World world, Float32 dt) {
+        if (world.phase() != "boss") {
+            return
+        }
+        Float64 next = world.state.phase.values["nextSlime"].castTo(Float64)
+        if (world.state.phase.time >= next and world.find("slime").length() < 5) {
+            world.spawn("slime", world.cellCenter(23, 4))
+            world.state.phase.values["nextSlime"] = world.state.phase.time + 6.0
+        }
+    }
+}

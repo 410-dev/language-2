@@ -662,7 +662,7 @@ stdio.println(s)          // OK
 
 ### 9.5 참조 반환 규칙 (라이프타임 표기 없음)
 - 참조는 함수 밖으로 반환하거나 필드에 저장할 수 없다.
-- 유일한 예외: 메서드가 `this`에서 빌린 참조를 반환하는 것은 허용한다. 반환된 참조는 해당 객체에서 빌린 것으로 간주된다.
+- 유일한 예외: 메서드가 `this`에서 빌린 참조를 반환하는 것은 허용한다. 반환된 참조는 해당 객체에서 빌린 것으로 간주된다. 배열이나 Dictionary의 원소도 같다 (`return *this.items[i]`, 결과 타입 `*Item`).
 
 ```
 // 허용
@@ -1302,6 +1302,17 @@ new PlatformTask().windows(() -> { ... }).mac(() -> { ... }).linux(() -> { ... }
 - `Platform`: `systemName`, `family`(`"windows"` / `"unix"`), `architecture`, `isWindows()`, `isMac()`, `isLinux()`, `isUnix()`, `shell(...)`.
 - `Threads`와 `Thread`는 14.16에 있다. `Threads.main.exit(code)`와 `kill(code)`는 모든 스레드를 끝낸다.
 
+**Process**: 함께 실행되는 프로그램. `wait()` 말고는 아무것도 기다리지 않는다.
+```
+Process p = Process.start(["sort"])          // start(명령, 작업 폴더)
+p.write("b\na\n")   p.closeInput()
+Bytes now = p.read()                         // 지금까지 나온 표준 출력, 없으면 빈 Bytes
+p.isAlive()   p.hasOutput()   p.wait()   p.kill()
+```
+- `readError()`, `hasErrorOutput()`은 표준 오류에 대한 것이다. 마지막 `Process` 객체가 해제되면 프로그램도 끝난다. `detach()`하면 계속 실행된다.
+- 이 프로그램 자신의 표준 입출력을 바이트로: `System.writeOutput(&Bytes)`, `System.takeInput()`(기다리지 않는다), `System.inputEnded()`.
+- `System.program()`은 `run`으로 실행한 소스 파일의 경로(컴파일된 프로그램은 null), `System.executable()`은 실행 파일의 경로다.
+
 ### 14.7 `time`: 시간과 날짜
 ```
 using time.*
@@ -1574,8 +1585,43 @@ function void main() {
 - **Input**: `isDown`/`isPressed`/`isReleased(Key)`, `mousePosition()`, `isMouseDown`/`isMousePressed(MouseButton)`, `wheel()`, `hasGamepad()`, `gamepadAxis(GamepadAxis)`, `isGamepadDown(GamepadButton)`. `Pressed`와 `Released`는 눌리거나 떼어진 그 프레임에서만 참이다.
 - **Texture**: `load(path)`(PNG, BMP), `fromPixels(width, height, rgba)`, `width()`, `height()`, `setSmooth(b)`. `clone()`은 같은 그림을 가리킨다.
 - **Font**: `load(path, size)`(TrueType, OpenType), `render(text)`. **Sound**: `load(path)`(WAV), `play()`(장치가 없으면 `false`), `stop()`, `setVolume(v)`.
+- **창(도구용)**: `new Window(title, w, h, true)`는 크기를 바꿀 수 있는 창, `Window.hidden(w, h)`는 보이지 않는 창이다. `readPixels()`, `setClip(rect)`/`clearClip()`, `setCursor(Cursor)`, `clipboard()`/`setClipboard(text)`, `startTextInput(area)`/`stopTextInput()`, `waitForInput(ms)`, `keepOpen()`, `setSize`, `setMinimumSize`.
+- **글자 입력**: `startTextInput` 뒤에 `input.typedText()`(이 프레임에 입력된 글자)와 `composingText()`(조합 중인 한글 등)를 쓴다. `isTyped(Key)`는 누르고 있으면 반복된다. `isMouseReleased`, `clickCount()`, `mouseMovement()`.
+- **그림에 그리기**: `Texture.canvas(w, h)`를 만들고 `drawInto(canvas)`와 `drawIntoWindow()` 사이에 그린다. `pixels()`, `update(rgba)`, `save(path)`.
+- **시스템 글꼴**: `Font.system(size)`(한글 포함), `Font.monospace(size)`, `withSize(size)`, `measure(text)`, `Font.load(path, size, fallback)`.
 - **Vec2**, **Rect**, **Color**: 구조체. JSON으로 저장하고 읽을 수 있다 (10.8). 창과 입력은 메인 스레드에서만 쓴다.
 - 3D용 벡터·행렬 타입은 없다. 행렬 계산은 `math.linear`(14.4)를 쓴다.
+
+### 14.19 `game.world`: 탑다운 게임 엔진
+JSON 파일로 기술한 월드를 읽어 실행한다. 게임 에디터(`game-editor/`)가 같은 파일을 만든다.
+```
+project.json                              이름, 시작 월드, 플레이어, 블록 크기
+entities/slime.json   entities/Slime.l2   EntityDef,  class Slime extends EntityScript
+items/potion.json     items/Potion.l2     ItemDef,    class Potion extends ItemScript
+blocks/chest.json     blocks/Chest.l2     BlockDef,   class Chest extends BlockScript
+worlds/village.json   worlds/Village.l2   WorldDef,   class Village extends WorldScript
+textures/*.png        main.l2             스크립트를 등록하는 엔트리 파일 (에디터가 만든다)
+```
+```
+public class Slime extends EntityScript {
+    @Override
+    public function void define(*EntityDef def) { def.texture = "textures/slime.png" }
+    @Override
+    public function void update(*World world, *Entity self, Float32 dt) {
+        world.moveTowards(self, world.playerPosition(), self.speed * dt)
+    }
+}
+```
+- **정의와 상태**: `*Def`는 파일에서 읽어 실행 중에 바뀌지 않는다. 바뀌는 값은 `Entity`, `WorldState`(엔티티, 떨어진 아이템, 바뀐 블록, 실행된 트리거), `PhaseState`, `GameState`(플래그, 다녀온 월드), `SettingState`다. 월드를 떠나면 `WorldState`가 `GameState.worlds`에 남고, 돌아오면 그대로 이어진다.
+- **스크립트**: 필요한 메서드만 재정의한다. 객체 하나가 그 종류의 모든 엔티티에 쓰이므로 엔티티마다 다른 값은 `self.props`에 둔다.
+  - `EntityScript`: `define`, `spawned`, `update`, `interact`, `touch`, `damaged`, `died`
+  - `ItemScript`: `define`, `use`, `useOn`, `useOnBlock`, `pickedUp`
+  - `BlockScript`: `define`, `interact`, `stepped`
+  - `WorldScript`: `started`, `update`, `entityDied`, `phaseChanged`, `action`
+- **World**: 다른 엔티티는 ID로 다룬다. `entity(id)`(`*Entity`), `has`, `find(type)`, `nearest`, `entitiesIn(rect)`, `player()`, `spawn`, `remove`, `damage(id, amount, by)`, `move(self, step)`, `moveTowards`, `block`, `setBlock`, `blockData`, `isSolid`, `dropItem`, `say`, `flag`/`setFlag`, `phase`/`setPhase`, `travel`, `isDown`/`isPressed`, `moveInput()`, `random()`, `log`.
+- 스크립트가 도는 동안 `self`는 월드에서 빠져 있어 `world.has(self.id)`는 `false`다. `damage`와 `remove`는 스크립트가 끝난 뒤 적용되므로 `self`에도 쓸 수 있다.
+- **트리거**: 이벤트(`ENTER`, `LEAVE`, `INTERACT`, `START`, `ENTITY_DIED`, `PHASE`)가 일어나고 조건이 모두 맞으면 동작들을 실행한다. 복잡한 일은 동작 `SCRIPT`로 `WorldScript.action(name)`을 부른다.
+- **실행**: `language-2 run main.l2`(프로젝트 폴더에서). 방향키·WASD 이동, E 상호작용, 숫자 키로 고르고 F 사용, F5 저장, F9 불러오기, F11 전체 화면. `--world`, `--at x y`로 시작 위치를 정한다.
 
 ---
 

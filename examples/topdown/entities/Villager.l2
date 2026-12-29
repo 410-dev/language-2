@@ -1,0 +1,21 @@
+@using sdk 1
+
+// 마을 사람: 말을 걸면 props.lines의 대사를 차례로 말한다.
+
+using game.*
+using game.world.*
+
+public class Villager extends EntityScript {
+    @Override
+    public function Boolean interact(*World world, *Entity self, Int64 by) {
+        self.face(world.entity(by).position - self.position)
+        if (world.flag("boss_defeated")) {
+            world.say(f"{self.name}: 자네가 동굴을 되찾아 주었군! 고맙네.")
+            return true
+        }
+        for (line in self.props["lines"].clone().castTo(DTVariable[])) {
+            world.say(f"{self.name}: {line}")
+        }
+        return true
+    }
+}

@@ -1,0 +1,407 @@
+@using sdk 1
+
+// app.PixelView: draws and changes the pixels of an image.
+
+using game.*
+using io.*
+using app.*
+
+public enum PixelTool { PEN, ERASER, PICK, FILL, LINE, BOX, MOVE }
+
+public class PixelState {
+    public UInt8[] pixels = UInt8.array()
+    public Int64 width = 0
+    public Int64 height = 0
+    public PixelState() {}
+}
+
+public class PixelView {
+    public String path = ""
+    public Int64 width = 16
+    public Int64 height = 16
+    public UInt8[] pixels = UInt8.array()
+    public PixelTool tool = PixelTool.PEN
+    public Color color = Color(0, 0, 0, 255)
+    public Int64 brush = 1
+    // pictures side by side, for the grid and the preview
+    public Int64 frames = 1
+    public Float32 zoom = 20.0
+    private Vec2 offset = Vec2(0.0, 0.0)
+    private Boolean centered = false
+    private Texture? image
+    private Boolean stale = true
+    private PixelState[] past = []
+    private PixelState[] future = []
+    private Boolean dirty = false
+    private Boolean drawing = false
+    private Boolean panning = false
+    private Int64 fromX = 0
+    private Int64 fromY = 0
+    private Int64 lastX = 0
+    private Int64 lastY = 0
+
+    public PixelView() {}
+
+    public function void open(String file) {
+        Texture t = Texture.load(file)
+        path = file
+        width = t.width()
+        height = t.height()
+        pixels = t.pixels()
+        // a sheet of square pictures side by side is taken as frames
+        frames = width > height and width % height == 0 ? width / height : 1
+        past = []
+        future = []
+        dirty = false
+        stale = true
+        image = null
+        centered = false
+    }
+
+    public function void save() {
+        Texture.fromPixels(width, height, pixels).save(path)
+        dirty = false
+    }
+
+    public function Boolean isDirty() {
+        return dirty
+    }
+
+    // ------------------------------------------------------------------ undo
+    private function PixelState state() {
+        PixelState s = new PixelState()
+        s.pixels = pixels
+        s.width = width
+        s.height = height
+        return s
+    }
+
+    public function void before() {
+        past.add(this.state())
+        if (past.length() > 100) { past.remove(0) }
+        future = []
+        dirty = true
+        stale = true
+    }
+
+    public function void undo(Boolean back) {
+        if (back ? past.isEmpty() : future.isEmpty()) {
+            return
+        }
+        PixelState s = back ? past.pop() : future.pop()
+        if (back) { future.add(this.state()) } else { past.add(this.state()) }
+        pixels = s.pixels
+        if (width != s.width or height != s.height) { image = null }
+        width = s.width
+        height = s.height
+        dirty = true
+        stale = true
+    }
+
+    public function Boolean canUndo(Boolean back) {
+        return back ? not past.isEmpty() : not future.isEmpty()
+    }
+
+    // ------------------------------------------------------------------ pixels
+    public function Color at(Int64 x, Int64 y) {
+        Int64 i = (y * width + x) * 4
+        return Color(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3])
+    }
+
+    private function Boolean contains(Int64 x, Int64 y) {
+        return x >= 0 and y >= 0 and x < width and y < height
+    }
+
+    private function void set(Int64 x, Int64 y, Color c) {
+        if (this.contains(x, y)) {
+            Int64 i = (y * width + x) * 4
+            pixels[i] = c.red
+            pixels[i + 1] = c.green
+            pixels[i + 2] = c.blue
+            pixels[i + 3] = c.alpha
+            stale = true
+        }
+    }
+
+    private function void dab(Int64 x, Int64 y, Color c) {
+        Int64 o = (brush - 1) / 2
+        for (Int64 j = 0; j < brush; j += 1) {
+            for (Int64 i = 0; i < brush; i += 1) { this.set(x - o + i, y - o + j, c) }
+        }
+    }
+
+    private function void line(Int64 x0, Int64 y0, Int64 x1, Int64 y1, Color c) {
+        Int64 dx = (x1 - x0).abs()
+        Int64 dy = (y1 - y0).abs()
+        Int64 n = dx > dy ? dx : dy
+        for (Int64 i = 0; i <= n; i += 1) {
+            Float64 t = n == 0 ? 0.0 : i.castTo(Float64) / n.castTo(Float64)
+            this.dab((x0.castTo(Float64) + (x1 - x0).castTo(Float64) * t).round().castTo(Int64), (y0.castTo(Float64) + (y1 - y0).castTo(Float64) * t).round().castTo(Int64), c)
+        }
+    }
+
+    private function void flood(Int64 x, Int64 y, Color c) {
+        Color old = this.at(x, y)
+        if (old == c) {
+            return
+        }
+        Int64[] open = [y * width + x]
+        this.set(x, y, c)
+        for (; not open.isEmpty();) {
+            Int64 p = open.pop()
+            for (Int64 i = 0; i < 4; i += 1) {
+                Int64 nx = p % width + (i == 0 ? 1 : (i == 1 ? -1 : 0))
+                Int64 ny = p / width + (i == 2 ? 1 : (i == 3 ? -1 : 0))
+                if (this.contains(nx, ny) and this.at(nx, ny) == old) {
+                    this.set(nx, ny, c)
+                    open.add(ny * width + nx)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the whole image
+    // mirrors every frame by itself, so that an animation keeps its order
+    public function void flip(Boolean sideways) {
+        this.before()
+        UInt8[] old = pixels
+        Int64 w = width / frames.clamp(1, width)
+        for (Int64 y = 0; y < height; y += 1) {
+            for (Int64 x = 0; x < width; x += 1) {
+                Int64 f = x / w * w
+                Int64 sx = sideways and f + w <= width ? f + w - 1 - (x - f) : x
+                Int64 from = ((sideways ? y : height - 1 - y) * width + sx) * 4
+                Int64 to = (y * width + x) * 4
+                for (Int64 k = 0; k < 4; k += 1) { pixels[to + k] = old[from + k] }
+            }
+        }
+    }
+
+    // moves everything; what leaves one side comes in at the other
+    public function void shift(Int64 dx, Int64 dy) {
+        this.before()
+        this.shiftFrom(pixels, dx, dy)
+    }
+
+    private function void shiftFrom(UInt8[] old, Int64 dx, Int64 dy) {
+        for (Int64 y = 0; y < height; y += 1) {
+            for (Int64 x = 0; x < width; x += 1) {
+                Int64 from = (((y - dy) % height + height) % height * width + ((x - dx) % width + width) % width) * 4
+                Int64 to = (y * width + x) * 4
+                for (Int64 k = 0; k < 4; k += 1) { pixels[to + k] = old[from + k] }
+            }
+        }
+        stale = true
+    }
+
+    public function void turn() {
+        this.before()
+        UInt8[] old = pixels
+        UInt8[] out = UInt8.array(width * height * 4)
+        for (Int64 y = 0; y < height; y += 1) {
+            for (Int64 x = 0; x < width; x += 1) {
+                Int64 to = (x * height + height - 1 - y) * 4
+                for (Int64 k = 0; k < 4; k += 1) { out[to + k] = old[(y * width + x) * 4 + k] }
+            }
+        }
+        pixels = out
+        Int64 w = width
+        width = height
+        height = w
+        image = null
+    }
+
+    public function void resize(Int64 w, Int64 h) {
+        this.before()
+        UInt8[] old = pixels
+        UInt8[] out = UInt8.array(w * h * 4)
+        for (Int64 y = 0; y < h and y < height; y += 1) {
+            for (Int64 x = 0; x < w and x < width; x += 1) {
+                for (Int64 k = 0; k < 4; k += 1) { out[(y * w + x) * 4 + k] = old[(y * width + x) * 4 + k] }
+            }
+        }
+        pixels = out
+        width = w
+        height = h
+        image = null
+    }
+
+    // the colors in the image, the most frequent first
+    public function Color[] colors() {
+        Dictionary[String, Int64] counts = {}
+        Color[] all = Color.array()
+        Int64[] n = Int64.array()
+        Int64 step = (width * height / 20000).clamp(1, 1000)
+        for (Int64 i = 0; i < width * height; i += step) {
+            Color c = Color(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2], pixels[i * 4 + 3])
+            if (c.alpha == 0) { continue }
+            String k = f"{c.red},{c.green},{c.blue},{c.alpha}"
+            if (counts.containsKey(k)) {
+                n[counts[k]] += 1
+            } else {
+                counts[k] = all.length()
+                all.add(c)
+                n.add(1)
+            }
+        }
+        Int64[] order = Int64.array()
+        for (Int64 i = 0; i < all.length(); i += 1) { order.add(i) }
+        order.sortBy((a, b) -> n[b] - n[a])
+        Color[] out = Color.array()
+        for (i in order) {
+            if (out.length() < 48) { out.add(all[i]) }
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update(Ui ui, Rect area) {
+        ui.fill(area, Theme.BACK)
+        Float32 w = width.castTo(Float32)
+        Float32 h = height.castTo(Float32)
+        if (not centered) {
+            centered = true
+            Float32 a = ((area.width - 60.0) / w).floor()
+            Float32 b = ((area.height - 60.0) / h).floor()
+            zoom = (a < b ? a : b).clamp(1.0, 40.0)
+            offset = Vec2(((area.width - w * zoom) / 2.0).floor(), ((area.height - h * zoom) / 2.0).floor())
+        }
+        this.navigate(ui, area)
+        Vec2 o = Vec2(area.x + offset.x, area.y + offset.y)
+        Rect all = Rect(o.x, o.y, w * zoom, h * zoom)
+        ui.clip(area)
+        this.checks(ui, all, area)
+        this.show(ui, Rect(0.0, 0.0, w, h), all)
+        if (zoom >= 8.0) {
+            for (Int64 x = 1; x < width; x += 1) { ui.fill(Rect(o.x + x.castTo(Float32) * zoom, all.y, 1.0, all.height), Color(0, 0, 0, 34)) }
+            for (Int64 y = 1; y < height; y += 1) { ui.fill(Rect(all.x, o.y + y.castTo(Float32) * zoom, all.width, 1.0), Color(0, 0, 0, 34)) }
+        }
+        for (Int64 f = 1; f < frames; f += 1) {
+            ui.fill(Rect(o.x + (f * width / frames).castTo(Float32) * zoom, all.y - 6.0, 1.0, all.height + 12.0), Theme.ACCENT)
+        }
+        ui.frame(Rect(all.x - 1.0, all.y - 1.0, all.width + 2.0, all.height + 2.0), Theme.BORDER)
+        this.useTool(ui, area, o)
+        ui.unclip()
+    }
+
+    // draws a part of the image
+    public function void show(Ui ui, Rect source, Rect target) {
+        if (image == null) {
+            image = Texture.fromPixels(width, height, pixels)
+            image!.setSmooth(false)
+            stale = false
+        }
+        if (stale) {
+            image!.update(pixels)
+            stale = false
+        }
+        ui.win.draw(image!, source, target)
+    }
+
+    // the usual pattern behind transparent places
+    public function void checks(Ui ui, Rect r, Rect area) {
+        ui.fill(r, Color(92, 94, 100, 255))
+        Rect[] light = Rect.array()
+        Float32 n = 10.0
+        for (Float32 y = 0.0; y < r.height; y += n) {
+            for (Float32 x = ((y / n).castTo(Int64) % 2).castTo(Float32) * n; x < r.width; x += n * 2.0) {
+                Rect q = Rect(r.x + x, r.y + y, r.width - x < n ? r.width - x : n, r.height - y < n ? r.height - y : n)
+                if (q.intersects(area)) { light.add(q) }
+            }
+        }
+        ui.win.fillRects(light, Color(118, 120, 127, 255))
+    }
+
+    private function void navigate(Ui ui, Rect area) {
+        Boolean over = ui.hovers(area)
+        if (over and ui.wheel != 0.0) {
+            Vec2 m = ui.mouse - Vec2(area.x, area.y)
+            Float32 before = zoom
+            zoom = (ui.wheel > 0.0 ? zoom * 1.25 + 0.5 : zoom / 1.25 - 0.4).round().clamp(1.0, 64.0)
+            offset = m - (m - offset) * (zoom / before)
+        }
+        if (over and (ui.middleDown or (ui.input.isDown(Key.SPACE) and ui.pressed) or (tool == PixelTool.MOVE and ui.input.isDown(Key.LEFT_ALT) and ui.pressed))) { panning = true }
+        if (not ui.down and not ui.middleDown) { panning = false }
+        if (panning) {
+            offset = offset + ui.input.mouseMovement()
+            ui.setCursor(Cursor.MOVE)
+        }
+    }
+
+    private UInt8[] moving = UInt8.array()
+
+    private function void useTool(Ui ui, Rect area, Vec2 o) {
+        Int64 x = ((ui.mouse.x - o.x) / zoom).floor().castTo(Int64)
+        Int64 y = ((ui.mouse.y - o.y) / zoom).floor().castTo(Int64)
+        Boolean over = ui.hovers(area) and not panning
+        Boolean inside = this.contains(x, y)
+        Color c = tool == PixelTool.ERASER ? Color(0, 0, 0, 0) : color
+        if (over and inside) {
+            Float32 n = tool == PixelTool.PEN or tool == PixelTool.ERASER ? brush.castTo(Float32) : 1.0
+            Float32 b = ((brush - 1) / 2).castTo(Float32)
+            Rect q = Rect(o.x + (x.castTo(Float32) - (n > 1.0 ? b : 0.0)) * zoom, o.y + (y.castTo(Float32) - (n > 1.0 ? b : 0.0)) * zoom, n * zoom, n * zoom)
+            ui.frame(q, Color.WHITE)
+            ui.frame(Rect(q.x - 1.0, q.y - 1.0, q.width + 2.0, q.height + 2.0), Color(0, 0, 0, 200))
+            Color p = this.at(x, y)
+            ui.smallText(f"{x}, {y}   {p.red} {p.green} {p.blue} {p.alpha}", area.x + 10.0, area.y + area.height - 22.0, Theme.TEXT)
+        }
+        // the right button always copies a color
+        if (over and inside and (ui.rightPressed or (tool == PixelTool.PICK and ui.pressed))) {
+            color = this.at(x, y)
+            if (tool == PixelTool.PICK) { tool = PixelTool.PEN }
+            ui.pressed = false
+            return
+        }
+        if (over and ui.pressed) {
+            switch (tool) {
+                case PixelTool.FILL:
+                    if (inside) {
+                        this.before()
+                        this.flood(x, y, c)
+                    }
+                case PixelTool.PICK:
+                    return
+                default:
+                    this.before()
+                    drawing = true
+                    fromX = x
+                    fromY = y
+                    lastX = x
+                    lastY = y
+                    moving = pixels
+            }
+        }
+        if (not drawing) {
+            return
+        }
+        switch (tool) {
+            case PixelTool.PEN:
+                this.line(lastX, lastY, x, y, c)
+            case PixelTool.ERASER:
+                this.line(lastX, lastY, x, y, c)
+            case PixelTool.LINE:
+                pixels = moving
+                stale = true
+                this.line(fromX, fromY, x, y, c)
+            case PixelTool.BOX:
+                pixels = moving
+                stale = true
+                Int64 x0 = fromX < x ? fromX : x
+                Int64 x1 = fromX < x ? x : fromX
+                Int64 y0 = fromY < y ? fromY : y
+                Int64 y1 = fromY < y ? y : fromY
+                for (Int64 j = y0; j <= y1; j += 1) {
+                    for (Int64 i = x0; i <= x1; i += 1) {
+                        if (ui.shift() or j == y0 or j == y1 or i == x0 or i == x1) { this.set(i, j, c) }
+                    }
+                }
+            case PixelTool.MOVE:
+                if (x != lastX or y != lastY) { this.shiftFrom(moving, x - fromX, y - fromY) }
+            default:
+                break
+        }
+        lastX = x
+        lastY = y
+        if (not ui.down) { drawing = false }
+    }
+}

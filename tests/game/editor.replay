@@ -1,0 +1,30 @@
+wait 5
+sleep 300
+wait 5
+double 284 705
+wait 3
+click 376 705
+wait 3
+click 1240 264
+wait 2
+text 11
+wait 4
+key ENTER
+wait 3
+click 57 235
+wait 2
+press 700 400
+move 800 400
+wait 2
+release 800 400
+wait 3
+down LEFT_CTRL
+key S
+up LEFT_CTRL
+wait 5
+key F5
+sleep 500
+wait 20
+key F5
+wait 3
+quit

@@ -1,0 +1,14 @@
+// error: cannot use 'w' while it is borrowed by 'o'
+@using sdk 1
+class Ent { public Int64 hp = 1
+ public Ent() {} }
+class World { public Ent[] ents = []
+ public World() {}
+ public function *Ent ent(Int64 i) { return *this.ents[i] } }
+function void main() {
+    World w = new World()
+    w.ents.add(new Ent())
+    *Ent o = w.ent(0)
+    w.ents.clear()
+    o.hp = 3
+}

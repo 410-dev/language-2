@@ -1,0 +1,49 @@
+@using sdk 1
+
+// 슬라임: 플레이어가 보이면 쫓아가고, 닿으면 피해를 준다.
+
+using game.*
+using game.world.*
+
+public class Slime extends EntityScript {
+    @Override
+    public function void define(*EntityDef def) {
+        // 텍스처는 slime.json 대신 이렇게 코드에서 등록할 수도 있다
+        def.texture = "textures/slime.png"
+    }
+
+    @Override
+    public function void update(*World world, *Entity self, Float32 dt) {
+        Vec2 target = world.playerPosition()
+        Float32 sight = self.props["sight"].castTo(Int64).castTo(Float32)
+        if (self.distanceTo(target) < sight) {
+            self.state = "chase"
+            world.moveTowards(self, target, self.speed * dt)
+        } else {
+            self.state = "idle"
+        }
+    }
+
+    @Override
+    public function void touch(*World world, *Entity self, Int64 other) {
+        if (other == world.playerId()) {
+            world.damage(other, self.props["damage"].castTo(Int64), self.id)
+        }
+    }
+
+    @Override
+    public function void damaged(*World world, *Entity self, Int64 amount, Int64 by) {
+        // 맞은 방향으로 밀려난다
+        if (world.has(by)) {
+            Vec2 away = (self.position - world.entity(by).position).normalized()
+            world.move(self, away * 14.0)
+        }
+    }
+
+    @Override
+    public function void died(*World world, *Entity self, Int64 by) {
+        if (world.random() < 0.5) {
+            world.dropItem("potion", 1, self.position)
+        }
+    }
+}

@@ -58,6 +58,8 @@ sys_ops! {
     strEncode = "SS>Y",
     bytesDecode = "YS>S",
     bytesToHex = "YB>S",
+    // position of the second bytes in the first, from an index on; -1 = none
+    bytesFind = "YYI>I",
     bytesFromHex = "S>Y",
     bytesToBase64 = "YB>S",
     bytesFromBase64 = "S>Y",
@@ -104,6 +106,17 @@ sys_ops! {
     procWait = "H>(ISS)",
     procIsDone = "H>B",
     procKill = "H>V",
+    // a process that runs along: input is sent and output taken without waiting
+    procStart = "As>H",
+    procSend = "HY>V",
+    procTake = "HI>Y",
+    procHasOutput = "HI>B",
+    procDetach = "H>V",
+    procCloseInput = "H>V",
+    // this program's own standard streams as bytes
+    sysWriteOutput = "Y>V",
+    sysTakeInput = ">Y",
+    sysInputEnded = ">B",
 
     // ---------------- files and paths
     fsReadBytes = "S>Y",
@@ -273,8 +286,9 @@ sys_ops! {
     ffiFree = "I>V",
 
     // ---------------- fonts: font file bytes; text and size to width, height, RGBA pixels
-    fontNew = "Y>H",
+    fontNew = "YD>H",
     fontRender = "HSF>(IIY)",
+    fontMeasure = "HSF>F",
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -344,7 +358,7 @@ pub enum Resource {
     Atomic(Arc<std::sync::atomic::AtomicI64>),
     Shared(Arc<shared::SharedState>),
     Weak(Arc<shared::SharedState>),
-    Font(Box<fontdue::Font>),
+    Font(Box<crate::font::FontData>),
 }
 
 pub(crate) fn handle(kind: &'static str, r: Resource) -> Value {
@@ -489,8 +503,8 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
     let a = Args(args);
     use SysOp::*;
     match op {
-        strEncode | bytesDecode | bytesToHex | bytesFromHex | bytesToBase64 | bytesFromBase64 | numToBytes | numFromBytes | jsonStringify | jsonParse | compare => encoding::call(op, &a, h),
-        sysSleep | sysExit | sysEnv | sysSetEnv | sysRemoveEnv | sysEnvAll | sysInfo | sysCpuCount | sysPid | sysCwd | sysSetCwd | procSpawn | procWait | procIsDone | procKill => proc::call(op, &a, h),
+        strEncode | bytesDecode | bytesToHex | bytesFind | bytesFromHex | bytesToBase64 | bytesFromBase64 | numToBytes | numFromBytes | jsonStringify | jsonParse | compare => encoding::call(op, &a, h),
+        sysSleep | sysExit | sysEnv | sysSetEnv | sysRemoveEnv | sysEnvAll | sysInfo | sysCpuCount | sysPid | sysCwd | sysSetCwd | procSpawn | procWait | procIsDone | procKill | procStart | procSend | procTake | procHasOutput | procDetach | procCloseInput | sysWriteOutput | sysTakeInput | sysInputEnded => proc::call(op, &a, h),
         fsReadBytes | fsReadText | fsWriteBytes | fsWriteText | fsExists | fsIsFile | fsIsDir | fsSize | fsModified | fsDelete | fsDeleteDir | fsMakeDir | fsList | fsCopy | fsMove | fsTempDir | fsHomeDir | pathJoin | pathParent
         | pathFileName | pathStem | pathExtension | pathAbsolute | pathNormalize | pathSeparator | fileOpen | fileRead | fileReadLine | fileWrite | fileSeek | filePosition | fileLength | fileFlush => fs::call(op, &a, h),
         close => {
@@ -527,7 +541,7 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
         timeNowMillis | timeMonotonicNanos | timeFields | timeFromFields | timeAddCalendar | timeFormat | timeParse | durationString | tzLocalName | tzAvailable | tzValid | tzOffset | tzOffsetOf | tzAbbreviation => time::call(op, &a, h),
         sharedNew | sharedTake | sharedPut | sharedRelease | weakNew | weakUpgrade => shared::call(op, &a, h),
         ffiRead | ffiWrite | ffiSize | ffiReadString | ffiReadBytes | ffiWriteBytes | ffiAlloc | ffiFree => crate::ffi::memory(op, &a, h),
-        fontNew | fontRender => crate::font::call(op, &a, h),
+        fontNew | fontRender | fontMeasure => crate::font::call(op, &a, h),
         _ => crypto::call(op, &a, h),
     }
 }

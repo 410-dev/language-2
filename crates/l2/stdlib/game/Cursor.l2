@@ -1,0 +1,5 @@
+@using sdk 1
+
+// game.Cursor: the shapes of the mouse pointer, for Window.setCursor() (spec 14.18).
+
+public enum Cursor { ARROW, TEXT, WAIT, CROSSHAIR, PROGRESS, RESIZE_DOWN, RESIZE_UP, RESIZE_HORIZONTAL, RESIZE_VERTICAL, MOVE, FORBIDDEN, HAND }

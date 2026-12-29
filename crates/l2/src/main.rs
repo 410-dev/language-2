@@ -213,6 +213,8 @@ fn main() -> ExitCode {
             }
         }
         "run" => {
+            // for System.program(); set before any thread starts
+            std::env::set_var("L2_PROGRAM", std::path::absolute(&file).unwrap_or_else(|_| path.clone()));
             let backend = match o.backend.as_str() {
                 "interpreter" | "interp" | "i" => Backend::Interpreter,
                 "bytecode" | "vm" | "b" => Backend::Bytecode,

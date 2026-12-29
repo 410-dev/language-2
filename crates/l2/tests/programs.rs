@@ -137,3 +137,63 @@ fn game_library() {
     }
     assert!(pictures.windows(2).all(|p| p[0] == p[1]), "the backends draw different pictures");
 }
+
+/// Plays a scripted game with the `game.world` engine (spec 14.19), without a window.
+#[test]
+fn game_world() {
+    let dir = root().join("game");
+    let want = std::fs::read_to_string(dir.join("world.out")).unwrap().replace("\r\n", "\n");
+    for backend in ["interpreter", "bytecode", "compiler"] {
+        if backend == "compiler" && !native_available() {
+            continue;
+        }
+        let project = std::env::temp_dir().join(format!("l2-world-{}-{}", backend, std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        let out = Command::new(bin()).args(["run", "--backend", backend, "world.l2"]).arg(&project).current_dir(&dir).output().unwrap();
+        let _ = std::fs::remove_dir_all(&project);
+        assert!(out.status.success(), "[{}] {}", backend, String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "[{}]", backend);
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Uses the game editor with recorded input on a copy of the example game: changes a value,
+/// paints blocks, saves, and plays. Skipped where SDL 3 or a font is missing.
+#[test]
+fn game_editor() {
+    let repo = root().join("..");
+    let project = std::env::temp_dir().join(format!("l2-editor-{}", std::process::id()));
+    copy_dir(&repo.join("examples/topdown"), &project);
+    let out = Command::new(bin())
+        .args(["run", "--backend", "bytecode"])
+        .arg(repo.join("game-editor/Editor.l2"))
+        .arg(&project)
+        .arg("--replay")
+        .arg(root().join("game/editor.replay"))
+        .env("SDL_VIDEODRIVER", "dummy")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let read = |f: &str| std::fs::read_to_string(project.join(f)).unwrap();
+    let (slime, village, before) = (read("entities/slime.json"), read("worlds/village.json"), std::fs::read_to_string(repo.join("examples/topdown/worlds/village.json")).unwrap());
+    let _ = std::fs::remove_dir_all(&project);
+    if stderr.contains("SDL3'") || stderr.contains("no usable font") {
+        eprintln!("skipping the game editor test: SDL 3.4 or a font was not found");
+        return;
+    }
+    assert!(out.status.success(), "{}", stderr);
+    assert!(slime.contains("\"health\": 11"), "{}", slime);
+    let tile = |w: &str| w.matches(",6").count();
+    assert!(tile(&village) > tile(&before), "no trees were painted");
+}

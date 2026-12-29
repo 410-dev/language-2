@@ -1,0 +1,15 @@
+{
+  "name": "슬라임",
+  "frames": 2,
+  "frameTime": 0.25,
+  "size": {
+    "x": 12,
+    "y": 8
+  },
+  "health": 6,
+  "speed": 28,
+  "props": {
+    "damage": 2,
+    "sight": 90
+  }
+}

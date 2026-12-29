@@ -1,0 +1,26 @@
+@using sdk 1
+
+// 에디터가 만든 파일입니다. 직접 고치지 마세요: 스크립트를 추가하면 다시 만들어집니다.
+
+using game.world.*
+using blocks.Chest as block_Chest
+using blocks.Door as block_Door
+using entities.Player as entity_Player
+using entities.Slime as entity_Slime
+using entities.Villager as entity_Villager
+using items.Key as item_Key
+using items.Potion as item_Potion
+using worlds.Cave as world_Cave
+
+function void main(String[] args) {
+    Game game = new Game()
+    game.block("chest", new block_Chest())
+    game.block("door", new block_Door())
+    game.entity("player", new entity_Player())
+    game.entity("slime", new entity_Slime())
+    game.entity("villager", new entity_Villager())
+    game.item("key", new item_Key())
+    game.item("potion", new item_Potion())
+    game.world("cave", new world_Cave())
+    game.run(args)
+}

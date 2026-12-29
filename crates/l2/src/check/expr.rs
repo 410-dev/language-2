@@ -229,7 +229,15 @@ impl<'a> Checker<'a> {
                 return self.coerce(d, to, span);
             }
         }
-        if let Type::Ref(true, _) = to {
+        if let Type::Ref(true, inner) = to {
+            // manual code hands its pointer to an ownership library (spec 9.8)
+            if self.manual() && e.ty.deref() == &**inner && matches!(e.ty, Type::Class(_)) && self.value_class(inner).is_none() {
+                let tmp = self.temp(e.ty.clone(), span);
+                self.cur().locals[tmp as usize].cell = true;
+                let keep = hir::Stmt { kind: StmtKind::Let(tmp, Some(e)), span };
+                let r = HExpr::new(H::RefMut(Box::new(Place::Local(tmp))), to.clone(), span);
+                return HExpr::new(H::Seq(vec![keep], Box::new(r)), to.clone(), span);
+            }
             let (f, t) = (self.tname(&e.ty), self.tname(to));
             self.err(span, format!("expected a mutable reference {}, found {} (pass it with '*x')", t, f));
             return e;

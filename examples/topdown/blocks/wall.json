@@ -1,0 +1,5 @@
+{
+  "name": "벽",
+  "texture": "textures/wall.png",
+  "solid": true
+}

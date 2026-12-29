@@ -16,6 +16,8 @@ public class TextureData implements Droppable {
     // made on the first use by a window
     public Pointer[sdl.SDL_Texture]? image
     public Int64 renderer = 0
+    // whether windows can draw into it (Texture.canvas)
+    public Boolean canvas = false
 
     public TextureData(Pointer[sdl.SDL_Surface] surface) {
         this.surface = surface
@@ -47,7 +49,20 @@ public class Texture {
         if (s == null) {
             throw sdl.failure(f"cannot load image {path}")
         }
-        return new Texture(new TextureData(s))
+        // every image has the same pixel format, so that its pixels can be read and changed
+        Pointer[sdl.SDL_Surface]? converted = sdl.SDL_ConvertSurface(s, 0x16762004)
+        sdl.SDL_DestroySurface(s)
+        if (converted == null) {
+            throw sdl.failure(f"cannot read the pixels of {path}")
+        }
+        return new Texture(new TextureData(converted))
+    }
+
+    // an empty transparent image to draw into with Window.drawInto()
+    public static function Texture canvas(Int64 width, Int64 height) {
+        Texture t = Texture.fromPixels(width, height, UInt8.array(width * height * 4))
+        t.data.edit((*TextureData d) -> { d.canvas = true })
+        return t
     }
 
     // `rgba` holds width * height pixels of 4 bytes: red, green, blue, alpha
@@ -59,16 +74,57 @@ public class Texture {
         if (s == null) {
             throw sdl.failure("cannot create an image")
         }
-        sdl.SDL_Surface info = s.read()
-        Int64 row = width * 4
+        writePixels(s, rgba)
+        return new Texture(new TextureData(s))
+    }
+
+    private static function void writePixels(Pointer[sdl.SDL_Surface] surface, &UInt8[] rgba) {
+        sdl.SDL_Surface info = surface.read()
+        Int64 row = info.width.castTo(Int64) * 4
         if (info.pitch == row) {
             info.pixels!.writeBytes(rgba)
         } else {
-            for (Int64 y = 0; y < height; y += 1) {
+            for (Int64 y = 0; y < info.height; y += 1) {
                 info.pixels!.offset(y * info.pitch).writeBytes(rgba.slice(y * row, (y + 1) * row))
             }
         }
-        return new Texture(new TextureData(s))
+    }
+
+    // replaces all pixels; `rgba` as in fromPixels()
+    public function void update(&UInt8[] rgba) {
+        if (rgba.length() != data.width * data.height * 4) {
+            throw IllegalArgumentException(f"a {data.width} x {data.height} image needs {data.width * data.height * 4} bytes, got {rgba.length()}")
+        }
+        writePixels(data.surface, rgba)
+        if (data.image != null) {
+            sdl.SDL_Surface info = data.surface.read()
+            sdl.SDL_UpdateTexture(data.image!, null, info.pixels!, info.pitch)
+        }
+    }
+
+    // the pixels as in fromPixels(). What was drawn into a canvas is not included.
+    public function UInt8[] pixels() {
+        return pixelsOf(data.surface)
+    }
+
+    public static function UInt8[] pixelsOf(Pointer[sdl.SDL_Surface] surface) {
+        sdl.SDL_Surface info = surface.read()
+        Int64 row = info.width.castTo(Int64) * 4
+        if (info.pitch == row) {
+            return info.pixels!.readBytes(row * info.height)
+        }
+        UInt8[] all = UInt8.array()
+        for (Int64 y = 0; y < info.height; y += 1) {
+            all.addAll(info.pixels!.offset(y * info.pitch).readBytes(row))
+        }
+        return all
+    }
+
+    // writes the image to a PNG file
+    public function void save(&String path) {
+        if (not sdl.SDL_SavePNG(data.surface, path)) {
+            throw sdl.failure(f"cannot write {path}")
+        }
     }
 
     public function Int64 width() {
@@ -96,11 +152,14 @@ public class Texture {
                 if (d.image != null) {
                     sdl.SDL_DestroyTexture(d.image!)
                 }
-                d.image = sdl.SDL_CreateTextureFromSurface(renderer, d.surface)
+                sdl.SDL_Surface info = d.surface.read()
+                d.image = sdl.SDL_CreateTexture(renderer, 0x16762004, d.canvas ? 2 : 0, info.width, info.height)
                 d.renderer = renderer.toAddress()
                 if (d.image == null) {
                     throw sdl.failure("cannot create a texture")
                 }
+                sdl.SDL_UpdateTexture(d.image!, null, info.pixels!, info.pitch)
+                sdl.SDL_SetTextureBlendMode(d.image!, 1)
                 sdl.SDL_SetTextureScaleMode(d.image!, d.smooth ? 1 : 0)
             })
         }

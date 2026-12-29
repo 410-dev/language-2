@@ -1,0 +1,293 @@
+@using sdk 1
+
+// game.world.Defs: what the files of a game project describe (spec 14.19). These values do not
+// change while the game runs; what changes is in game.world.States.
+//
+//     project.json                 ProjectDef
+//     entities/slime.json          EntityDef, with its behavior in entities/Slime.l2
+//     items/potion.json            ItemDef,   items/Potion.l2
+//     blocks/chest.json            BlockDef,  blocks/Chest.l2
+//     worlds/village.json          WorldDef,  worlds/Village.l2
+
+using game.*
+
+public class ProjectDef {
+    public json[encode, decode] String name = "Game"
+    // the world a new game starts in, and the entity the player controls
+    public json[encode, decode] String startWorld = ""
+    public json[encode, decode] String player = "player"
+    // the size of a block in pixels, and how much larger it is shown
+    public json[encode, decode] Int64 tileSize = 16
+    public json[encode, decode] Int64 zoom = 3
+    public json[encode, decode] Int64 windowWidth = 960
+    public json[encode, decode] Int64 windowHeight = 600
+    public ProjectDef() {}
+}
+
+public class ItemStack {
+    public json[encode, decode] String item = ""
+    public json[encode, decode] Int64 count = 1
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public ItemStack() {}
+    public ItemStack(String item, Int64 count) {
+        this.item = item
+        this.count = count
+    }
+}
+
+public class EntityDef {
+    public String id = ""
+    public json[encode, decode] String name = ""
+    // an image of the project, e.g. "textures/slime.png": `frames` pictures side by side, and
+    // with `directions` one row each for down, left, right and up
+    public json[encode, decode] String texture = ""
+    public json[encode, decode] Int64 frames = 1
+    public json[encode, decode] Float32 frameTime = 0.15
+    public json[encode, decode] Boolean directions = false
+    // the box that collides, in pixels
+    public json[encode, decode] Vec2 size = Vec2(12.0, 10.0)
+    public json[encode, decode] Boolean solid = true
+    public json[encode, decode] Int64 health = 10
+    public json[encode, decode] Boolean invulnerable = false
+    // pixels per second
+    public json[encode, decode] Float32 speed = 40.0
+    // carried from the start
+    public json[encode, decode] ItemStack[] items = []
+    // your own values; every entity starts with a copy of them
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public EntityDef() {}
+}
+
+public class ItemDef {
+    public String id = ""
+    public json[encode, decode] String name = ""
+    public json[encode, decode] String texture = ""
+    public json[encode, decode] Int64 maxStack = 99
+    // one is used up when the item's script used it
+    public json[encode, decode] Boolean consumable = false
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public ItemDef() {}
+}
+
+public class BlockDef {
+    public String id = ""
+    public json[encode, decode] String name = ""
+    public json[encode, decode] String texture = ""
+    public json[encode, decode] Int64 frames = 1
+    public json[encode, decode] Boolean solid = false
+    // holds items, which interacting takes out
+    public json[encode, decode] Boolean container = false
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public BlockDef() {}
+}
+
+// ---------------------------------------------------------------------- worlds
+public class Layer {
+    public json[encode, decode] String name = ""
+    // drawn over the entities (roofs, tree tops)
+    public json[encode, decode] Boolean above = false
+    // one number per block, row by row: 0 = empty, n = palette[n - 1]
+    public json[encode, decode] Int32[] tiles = []
+    public Layer() {}
+}
+
+// what a single block of a world holds, for example the contents of a chest
+public class BlockData {
+    public json[encode, decode] Int64 x = 0
+    public json[encode, decode] Int64 y = 0
+    public json[encode, decode] ItemStack[] items = []
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public BlockData() {}
+    public BlockData(Int64 x, Int64 y) {
+        this.x = x
+        this.y = y
+    }
+}
+
+public class Placement {
+    public json[encode, decode] Int64 id = 0
+    public json[encode, decode] String entity = ""
+    // the middle of the entity's box in pixels
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    public json[encode, decode] Direction facing = Direction.DOWN
+    // instead of the values of the definition
+    public json[encode, decode] String? name = null
+    public json[encode, decode] Int64? health = null
+    public json[encode, decode] ItemStack[] items = []
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public Placement() {}
+}
+
+public class ItemPlacement {
+    public json[encode, decode] Int64 id = 0
+    public json[encode, decode] String item = ""
+    public json[encode, decode] Int64 count = 1
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    public ItemPlacement() {}
+}
+
+public enum Direction { DOWN, LEFT, RIGHT, UP }
+
+// ---------------------------------------------------------------------- triggers
+public enum TriggerEvent {
+    // the player walks into the area, out of it, or uses the interact key in it
+    ENTER, LEAVE, INTERACT,
+    // the world was entered
+    START,
+    // the entity `target` (0: any) died; the phase became `name`
+    ENTITY_DIED, PHASE
+}
+
+public enum ConditionType { FLAG_ON, FLAG_OFF, HAS_ITEM, PHASE_IS }
+
+public class Condition {
+    public json[encode, decode] ConditionType type = ConditionType.FLAG_ON
+    // the flag, item or phase
+    public json[encode, decode] String name = ""
+    public json[encode, decode] Int64 count = 1
+    public Condition() {}
+}
+
+public enum ActionType { SAY, SET_FLAG, CLEAR_FLAG, TRAVEL, SPAWN, REMOVE, GIVE, TAKE, SET_BLOCK, SET_PHASE, DAMAGE, SCRIPT }
+
+public class Action {
+    public json[encode, decode] ActionType type = ActionType.SAY
+    public json[encode, decode] String text = ""
+    // the flag, world, entity, item, block, phase or script action
+    public json[encode, decode] String name = ""
+    // the id of an entity of the world; 0 = the player
+    public json[encode, decode] Int64 target = 0
+    public json[encode, decode] Int64 count = 1
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    public Action() {}
+}
+
+public class Trigger {
+    public json[encode, decode] Int64 id = 0
+    public json[encode, decode] String label = ""
+    public json[encode, decode] Rect area = Rect(0.0, 0.0, 16.0, 16.0)
+    public json[encode, decode] TriggerEvent event = TriggerEvent.ENTER
+    public json[encode, decode] String name = ""
+    public json[encode, decode] Int64 target = 0
+    public json[encode, decode] Boolean once = true
+    // all of them must hold
+    public json[encode, decode] Condition[] conditions = []
+    public json[encode, decode] Action[] actions = []
+    public Trigger() {}
+}
+
+public class WorldDef {
+    public String id = ""
+    public json[encode, decode] Int64 version = 1
+    public json[encode, decode] String name = ""
+    public json[encode, decode] Int64 width = 40
+    public json[encode, decode] Int64 height = 25
+    public json[encode, decode] Color background = Color(24, 26, 34, 255)
+    public json[encode, decode] Vec2 playerStart = Vec2(100.0, 100.0)
+    public json[encode, decode] String startPhase = ""
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    // the next id for an entity, item or trigger; ids are never used twice
+    public json[encode, decode] Int64 nextId = 1
+    public json[encode, decode] Placement[] entities = []
+    public json[encode, decode] ItemPlacement[] items = []
+    public json[encode, decode] Trigger[] triggers = []
+    public json[encode, decode] BlockData[] blocks = []
+    public json[encode, decode] String[] palette = []
+    public json[encode, decode] Layer[] layers = []
+    // per block: 0 = as its blocks say, 1 = always solid, 2 = never solid
+    public json[encode, decode] UInt8[] collision = []
+
+    public WorldDef() {}
+
+    // an empty world with the layers ground, decor and roof
+    public static function WorldDef create(String id, Int64 width, Int64 height) {
+        WorldDef w = new WorldDef()
+        w.name = id.clone()
+        w.id = id
+        w.width = width
+        w.height = height
+        for (name in ["ground", "decor", "roof"]) {
+            Layer l = new Layer()
+            l.name = name.clone()
+            l.above = name == "roof"
+            w.layers.add(l)
+        }
+        w.repair()
+        return w
+    }
+
+    // makes the arrays as long as the size of the world needs
+    public function void repair() {
+        Int64 n = width * height
+        for (Int64 i = 0; i < layers.length(); i += 1) {
+            for (; layers[i].tiles.length() < n;) {
+                layers[i].tiles.add(0)
+            }
+        }
+        for (; collision.length() < n;) {
+            collision.add(0)
+        }
+    }
+
+    // changes the size and keeps the blocks where they are
+    public function void resize(Int64 newWidth, Int64 newHeight) {
+        for (Int64 i = 0; i < layers.length(); i += 1) {
+            Int32[] tiles = Int32.array()
+            for (Int64 y = 0; y < newHeight; y += 1) {
+                for (Int64 x = 0; x < newWidth; x += 1) {
+                    tiles.add(x < width and y < height ? layers[i].tiles[y * width + x] : 0)
+                }
+            }
+            layers[i].tiles = tiles
+        }
+        UInt8[] solid = UInt8.array()
+        for (Int64 y = 0; y < newHeight; y += 1) {
+            for (Int64 x = 0; x < newWidth; x += 1) {
+                solid.add(x < width and y < height ? collision[y * width + x] : 0)
+            }
+        }
+        collision = solid
+        blocks = blocks.filter((b) -> b.x < newWidth and b.y < newHeight)
+        width = newWidth
+        height = newHeight
+    }
+
+    public function Boolean contains(Int64 x, Int64 y) {
+        return x >= 0 and y >= 0 and x < width and y < height
+    }
+
+    // the block of a layer; "" = empty
+    public function String blockAt(Int64 layer, Int64 x, Int64 y) {
+        if (not this.contains(x, y) or layer < 0 or layer >= layers.length()) {
+            return ""
+        }
+        Int64 n = layers[layer].tiles[y * width + x]
+        return n < 1 or n > palette.length() ? "" : palette[n - 1].clone()
+    }
+
+    public function void setBlock(Int64 layer, Int64 x, Int64 y, &String block) {
+        if (not this.contains(x, y) or layer < 0 or layer >= layers.length()) {
+            return
+        }
+        Int32 n = 0
+        if (not block.isEmpty()) {
+            Int64 at = palette.indexOf(block)
+            if (at < 0) {
+                palette.add(block.clone())
+                at = palette.length() - 1
+            }
+            n = (at + 1).castTo(Int32)
+        }
+        layers[layer].tiles[y * width + x] = n
+    }
+
+    // the position of the data of a block in `blocks`, or -1
+    public function Int64 dataAt(Int64 x, Int64 y) {
+        return blocks.findIndex((b) -> b.x == x and b.y == y)
+    }
+
+    public function Int64 takeId() {
+        nextId += 1
+        return nextId - 1
+    }
+}
