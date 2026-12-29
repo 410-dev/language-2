@@ -1,0 +1,3 @@
+// error: abstract class 'A' cannot be instantiated
+public abstract class A { public abstract function void f() }
+function void main() { A a = new A() }

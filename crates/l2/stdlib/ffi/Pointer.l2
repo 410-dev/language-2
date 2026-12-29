@@ -1,0 +1,64 @@
+@using sdk 1
+
+// ffi.Pointer: an address in C memory (spec 17). Nothing checks that the memory is valid: a wrong
+// address or type crashes the program or corrupts it.
+
+using intrinsics as intr
+
+public struct Pointer[T] {
+    private Int64 address
+
+    // `address` 0 is a NULL pointer
+    public Pointer(Int64 address) {
+        this.address = address
+    }
+
+    // zeroed memory for `count` values; release it with free()
+    public static function Pointer[T] allocate(Int64 count) {
+        return new Pointer[T](intr.ffiAlloc(count * intr.ffiSize(intr.layout[T]())))
+    }
+
+    public function void free() {
+        intr.ffiFree(address)
+    }
+
+    public function Int64 toAddress() {
+        return address
+    }
+
+    // the size of T in C memory, in bytes
+    public static function Int64 elementSize() {
+        return intr.ffiSize(intr.layout[T]())
+    }
+
+    public function T read() {
+        return intr.ffiRead(address, intr.layout[T]()).castTo(T)
+    }
+
+    public function void write(T value) {
+        intr.ffiWrite(address, intr.layout[T](), value)
+    }
+
+    // the address `count` values of T further on
+    public function Pointer[T] offset(Int64 count) {
+        return new Pointer[T](address + count * intr.ffiSize(intr.layout[T]()))
+    }
+
+    // the text up to the terminating NUL byte
+    public function String readString() {
+        return intr.ffiReadString(address)
+    }
+
+    public function UInt8[] readBytes(Int64 count) {
+        return intr.ffiReadBytes(address, count)
+    }
+
+    public function void writeBytes(&UInt8[] bytes) {
+        intr.ffiWriteBytes(address, bytes)
+    }
+
+    @Override
+    public function String toString() {
+        return f"0x{address:x}"
+    }
+}

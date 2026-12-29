@@ -1,0 +1,42 @@
+@using sdk 1
+@compiler(MemoryManagement=manual)
+// Value types and shared nodes with manual memory management (spec 9.7, 10.9).
+using stdio as stdio
+using system.*
+
+public struct Vec2 { public Int32 x, public Int32 y }
+
+public enum Kind { A, B }
+
+public class Node {
+    public String name
+    public Vec2 at = Vec2(1, 2)
+    public Node? next
+
+    public Node(String name) {
+        this.name = name
+    }
+}
+
+function void main() {
+    Vec2 a = Vec2(1, 2)
+    Vec2 b = a
+    b.x = 9
+    stdio.println(f"{a} {b}")
+    Node n = new Node("n")
+    Node alias = n
+    alias.at.x = 50
+    Vec2 copy = n.at
+    copy.y = 60
+    stdio.println(f"{n.at} {copy}")
+    Node m = new Node("m")
+    n.next = m
+    m.next = n
+    Dictionary[Kind, Vec2] d = {Kind.A: a}
+    d[Kind.A].x = 3
+    stdio.println(f"{d} {a}")
+    Shared[Vec2] s = new Shared[Vec2](a)
+    s.edit((v) -> { v.x = 11 })
+    stdio.println(s)
+    free(m)
+}

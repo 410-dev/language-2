@@ -513,3 +513,32 @@ fn rename_symbols() {
     let (l, c) = pos(&new_app, "Shapes.count", 0, 0);
     assert!(ide::prepare_rename(&app, &new_app, &ws, l, c).is_err());
 }
+
+#[test]
+fn value_types() {
+    let src = "@using sdk 1\nusing system.Shared\n// where to go\npublic enum Way { UP, DOWN }\npublic struct Spot {\n    public Int32 x\n    public Way way\n}\nfunction void main() {\n    Way w = Way.DOWN\n    Spot s = Spot(1, w)\n    Shared[Spot] shared = new Shared[Spot](s)\n    Int32 n = shared.x\n    //MARK\n}\n";
+    let clean = src.replace("    //MARK\n", "");
+    let a = analyze(&clean);
+    assert!(a.diags.is_empty(), "{:?}", a.diags);
+    let h = |needle: &str, nth: usize, off: u32| {
+        let (l, c) = pos(&clean, needle, nth, off);
+        ide::hover(&a, l, c).map(|h| h.markdown).unwrap_or_default()
+    };
+    let way = h("Way w", 0, 0);
+    assert!(way.contains("public enum Way") && way.contains("where to go"), "{}", way);
+    assert!(h("Spot s", 0, 0).contains("public struct Spot"), "{}", h("Spot s", 0, 0));
+    assert!(h("shared.x", 0, 7).contains("Int32 x"), "{}", h("shared.x", 0, 7));
+    let (l, c) = pos(&clean, "Way.DOWN", 0, 4);
+    let (_, dl, _, _) = ide::definition(&a, l, c).expect("definition of an enum value");
+    assert_eq!(dl, 4);
+    let complete = |code: &str| {
+        let text = src.replace("//MARK", code);
+        let (l, c) = pos(&text, code, 0, code.len() as u32);
+        let items = ide::complete(&main_path(), &text, &Workspace::default(), l, c).unwrap().items;
+        labels(&items).iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    let way = complete("Way.");
+    assert!(way.contains(&"UP".to_string()) && way.contains(&"values".to_string()), "{:?}", way);
+    let spot = complete("s.");
+    assert!(spot.contains(&"way".to_string()), "{:?}", spot);
+}

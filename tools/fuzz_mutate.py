@@ -7,7 +7,8 @@ os.makedirs(work, exist_ok=True)
 random.seed(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
 runs = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 native = len(sys.argv) > 3 and sys.argv[3] == "native"
-files = glob.glob(os.path.join(root, "tests", "programs", "*.l2"))
+# mutated C calls could do anything, so programs with extern blocks are left out
+files = [f for f in glob.glob(os.path.join(root, "tests", "programs", "*.l2")) if 'extern "C"' not in open(f, encoding="utf-8").read()]
 tokens = ["(", ")", "{", "}", "[", "]", ",", "=", "+", "*", "&", "?", "!", "null", "x", "Int64", "String",
           "return", "this", "\n", "f\"{", "\"", "->", "move", "super", "case", ":", "1", "0.5", "<", ">>",
           "-", "2", "0", "Int8", "UInt8", "% 3", "* 1000000", "** 2", ".clone()", "break", "continue"]

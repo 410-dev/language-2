@@ -1,0 +1,114 @@
+@using sdk 1
+
+// game.Texture: an image that can be drawn (spec 14.18). Clones refer to the same image, which is
+// released with its last Texture.
+
+using ffi.*
+using io.File
+using system.Shared
+using game.sdl.Sdl as sdl
+
+public class TextureData implements Droppable {
+    public Pointer[sdl.SDL_Surface] surface
+    public Int64 width
+    public Int64 height
+    public Boolean smooth = true
+    // made on the first use by a window
+    public Pointer[sdl.SDL_Texture]? image
+    public Int64 renderer = 0
+
+    public TextureData(Pointer[sdl.SDL_Surface] surface) {
+        this.surface = surface
+        sdl.SDL_Surface s = surface.read()
+        this.width = s.width
+        this.height = s.height
+    }
+
+    @Override
+    public function void drop() {
+        if (image != null) {
+            sdl.SDL_DestroyTexture(image!)
+        }
+        sdl.SDL_DestroySurface(surface)
+    }
+}
+
+public class Texture {
+    private Shared[TextureData] data
+
+    private Texture(TextureData data) {
+        this.data = new Shared[TextureData](data)
+    }
+
+    // a PNG or BMP file
+    public static function Texture load(&String path) {
+        File.size(path)                 // FileNotFoundException for a missing file
+        Pointer[sdl.SDL_Surface]? s = sdl.SDL_LoadSurface(path)
+        if (s == null) {
+            throw sdl.failure(f"cannot load image {path}")
+        }
+        return new Texture(new TextureData(s))
+    }
+
+    // `rgba` holds width * height pixels of 4 bytes: red, green, blue, alpha
+    public static function Texture fromPixels(Int64 width, Int64 height, &UInt8[] rgba) {
+        if (width < 1 or height < 1 or rgba.length() != width * height * 4) {
+            throw IllegalArgumentException(f"a {width} x {height} image needs {width * height * 4} bytes, got {rgba.length()}")
+        }
+        Pointer[sdl.SDL_Surface]? s = sdl.SDL_CreateSurface(width.castTo(Int32), height.castTo(Int32), 0x16762004)
+        if (s == null) {
+            throw sdl.failure("cannot create an image")
+        }
+        sdl.SDL_Surface info = s.read()
+        Int64 row = width * 4
+        if (info.pitch == row) {
+            info.pixels!.writeBytes(rgba)
+        } else {
+            for (Int64 y = 0; y < height; y += 1) {
+                info.pixels!.offset(y * info.pitch).writeBytes(rgba.slice(y * row, (y + 1) * row))
+            }
+        }
+        return new Texture(new TextureData(s))
+    }
+
+    public function Int64 width() {
+        return data.width
+    }
+
+    public function Int64 height() {
+        return data.height
+    }
+
+    // false keeps hard pixel edges when scaled (pixel art)
+    public function void setSmooth(Boolean smooth) {
+        data.edit((*TextureData d) -> {
+            d.smooth = smooth
+            if (d.image != null) {
+                sdl.SDL_SetTextureScaleMode(d.image!, smooth ? 1 : 0)
+            }
+        })
+    }
+
+    // the image on the graphics card (for Window, not for games)
+    public function Pointer[sdl.SDL_Texture] imageFor(Pointer[sdl.SDL_Renderer] renderer) {
+        if (data.image == null or data.renderer != renderer.toAddress()) {
+            data.edit((*TextureData d) -> {
+                if (d.image != null) {
+                    sdl.SDL_DestroyTexture(d.image!)
+                }
+                d.image = sdl.SDL_CreateTextureFromSurface(renderer, d.surface)
+                d.renderer = renderer.toAddress()
+                if (d.image == null) {
+                    throw sdl.failure("cannot create a texture")
+                }
+                sdl.SDL_SetTextureScaleMode(d.image!, d.smooth ? 1 : 0)
+            })
+        }
+        return data.image!
+    }
+
+    @Override
+    public function String toString() {
+        return f"Texture({width()} x {height()})"
+    }
+}

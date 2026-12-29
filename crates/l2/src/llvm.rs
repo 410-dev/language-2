@@ -283,6 +283,14 @@ declare void @l2_set_field(ptr, i32, ptr)
 declare void @l2_set_field_int(ptr, i32, i8, i64)
 declare void @l2_set_field_f64(ptr, i32, i8, double)
 declare void @l2_set_field_bool(ptr, i32, i1 zeroext)
+declare i64 @l2_arr_len(ptr)
+declare ptr @l2_arr_get(ptr, i64)
+declare i64 @l2_arr_get_int(ptr, i64)
+declare double @l2_arr_get_f64(ptr, i64)
+declare zeroext i1 @l2_arr_get_bool(ptr, i64)
+declare void @l2_arr_set_int(ptr, i64, i8, i64)
+declare void @l2_arr_set_f64(ptr, i64, i8, double)
+declare void @l2_arr_set_bool(ptr, i64, i1 zeroext)
 declare ptr @l2_make_tuple(ptr, i32)
 declare ptr @l2_make_array(ptr, i32)
 declare ptr @l2_tuple_get(ptr, i32)
@@ -330,6 +338,17 @@ fn esc_bytes(b: &[u8]) -> String {
         }
     }
     s
+}
+
+/// Expressions that cannot change any variable while they are evaluated.
+fn is_plain(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Lit(_) | ExprKind::Local(_) => true,
+        ExprKind::Field(a, _) | ExprKind::Unary(_, a) | ExprKind::Convert(a) | ExprKind::Cast(a, _) | ExprKind::Unwrap(a) => is_plain(a),
+        ExprKind::Arith(_, a, b, _) => is_plain(a) && is_plain(b),
+        ExprKind::Builtin(Builtin::ArrAt | Builtin::ArrLength, args) => args.iter().all(is_plain),
+        _ => false,
+    }
 }
 
 fn float_lit(v: f64, r: Repr) -> String {
@@ -382,7 +401,7 @@ impl<'p> ModGen<'p> {
     fn class_table(&mut self) -> String {
         let p = self.p;
         let mut out = String::new();
-        out.push_str("%ClassDesc = type { i32, ptr, i32, ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr, i32, ptr, ptr }\n");
+        out.push_str("%ClassDesc = type { i32, ptr, i32, ptr, ptr, i32, ptr, ptr, ptr, ptr, ptr, i32, ptr, ptr, ptr }\n");
         let mut entries = Vec::new();
         for (i, c) in p.classes.iter().enumerate() {
             let name = self.cstr(&c.name);
@@ -405,7 +424,7 @@ impl<'p> ModGen<'p> {
             };
             let f = |x: Option<FuncId>| x.map(|f| format!("@f.{}", f)).unwrap_or("null".into());
             entries.push(format!(
-                "%ClassDesc {{ i32 {}, ptr {}, i32 {}, ptr {}, ptr {}, i32 {}, ptr {}, ptr {}, ptr {}, ptr {}, ptr {}, i32 {}, ptr {}, ptr {} }}",
+                "%ClassDesc {{ i32 {}, ptr {}, i32 {}, ptr {}, ptr {}, i32 {}, ptr {}, ptr {}, ptr {}, ptr {}, ptr {}, i32 {}, ptr {}, ptr {}, ptr {} }}",
                 c.parent.map(|x| x as i64).unwrap_or(-1),
                 name,
                 nf,
@@ -419,7 +438,8 @@ impl<'p> ModGen<'p> {
                 ifs,
                 c.ifaces.len(),
                 f(c.to_json_fn),
-                f(c.from_json_fn)
+                f(c.from_json_fn),
+                f(c.hash_fn)
             ));
         }
         let _ = writeln!(out, "@l2.classes = private constant [{} x %ClassDesc] [\n  {}\n]", entries.len(), entries.join(",\n  "));
@@ -1270,6 +1290,81 @@ impl<'m, 'p, 'h> FnGen<'m, 'p, 'h> {
     }
 
     /// Pushes owned boxes for `xs` into a stack array; returns (array, boxes).
+    /// `a[i]` and `a.length()` without boxing the index or a primitive element.
+    fn array_read(&mut self, b: Builtin, args: &'h [Expr], ty: &Type) -> V {
+        let av = self.expr(&args[0]);
+        // the index is evaluated while the array is only borrowed from its variable
+        let av = if args.len() > 1 && !is_plain(&args[1]) { self.own(av) } else { av };
+        if b == Builtin::ArrLength {
+            let n = self.call_val(Repr::I64, "l2_arr_len", &[av.typed()]);
+            self.release(&av);
+            self.check();
+            return V::new(Repr::I64, n, false);
+        }
+        let i = self.expr(&args[1]);
+        let a = [av.typed(), i.typed()];
+        let elem = match args[0].ty.deref() {
+            Type::Array(e) => repr(e),
+            _ => Repr::Ptr,
+        };
+        let res = match elem {
+            Repr::I1 => V::new(elem, self.call_val(Repr::I1, "l2_arr_get_bool", &a), false),
+            Repr::F32 | Repr::F64 => {
+                let d = self.call_val(Repr::F64, "l2_arr_get_f64", &a);
+                if elem == Repr::F32 {
+                    let t = self.t();
+                    self.line(&format!("{} = fptrunc double {} to float", t, d));
+                    V::new(elem, t, false)
+                } else {
+                    V::new(elem, d, false)
+                }
+            }
+            Repr::Ptr | Repr::Void => V::new(Repr::Ptr, self.call_val(Repr::Ptr, "l2_arr_get", &a), true),
+            _ => {
+                let x = self.call_val(Repr::I64, "l2_arr_get_int", &a);
+                let t = self.itrunc(&x, elem);
+                V::new(elem, t, false)
+            }
+        };
+        self.release(&av);
+        self.check();
+        if res.r == Repr::Ptr {
+            return self.from_box(res, ty);
+        }
+        res
+    }
+
+    fn is_unboxed_element(&self, t: &Type) -> bool {
+        matches!(t, Type::Bool | Type::Int(_) | Type::Float(_))
+    }
+
+    /// `a[i] = v` for a primitive element.
+    fn array_write(&mut self, place: &'h Place, args: &'h [Expr]) -> V {
+        let i = self.expr(&args[0]);
+        let v = self.expr(&args[1]);
+        let target = match place {
+            Place::Local(l) if !self.is_cell(*l) => self.load_slot(*l),
+            p => self.place_ref(p),
+        };
+        let head = [target.typed(), i.typed()].join(", ");
+        match v.r {
+            Repr::I1 => self.line(&format!("call void @l2_arr_set_bool({}, i1 zeroext {})", head, v.v)),
+            Repr::F32 | Repr::F64 => {
+                let d = self.fext(&v);
+                let k = float_kind(&args[1].ty).code();
+                self.line(&format!("call void @l2_arr_set_f64({}, i8 {}, double {})", head, k, d));
+            }
+            _ => {
+                let t = int_kind(&args[1].ty);
+                let w = self.iext64(&v, t.signed());
+                self.line(&format!("call void @l2_arr_set_int({}, i8 {}, i64 {})", head, t.code(), w));
+            }
+        }
+        self.release(&target);
+        self.check();
+        V::void()
+    }
+
     fn box_array(&mut self, xs: &'h [Expr]) -> (String, Vec<V>) {
         let mut boxes = Vec::new();
         for x in xs {
@@ -1705,6 +1800,7 @@ impl<'m, 'p, 'h> FnGen<'m, 'p, 'h> {
                 self.check();
                 V::new(Repr::Ptr, obj, true)
             }
+            ExprKind::Builtin(b @ (Builtin::ArrAt | Builtin::ArrLength), args) if matches!(args[0].ty.deref(), Type::Array(_)) => self.array_read(*b, args, &e.ty),
             ExprKind::Builtin(b, args) => {
                 let (arr, boxes) = self.box_array(args);
                 let res = self.call_val(Repr::Ptr, "l2_builtin", &[format!("i16 {}", *b as u16), format!("ptr {}", arr), format!("i32 {}", boxes.len())]);
@@ -1715,6 +1811,7 @@ impl<'m, 'p, 'h> FnGen<'m, 'p, 'h> {
                 let ty = e.ty.clone();
                 self.from_box(V::new(Repr::Ptr, res, true), &ty)
             }
+            ExprKind::BuiltinMut(Builtin::ArrSet, place, args) if self.is_unboxed_element(&args[1].ty) => self.array_write(place, args),
             ExprKind::BuiltinMut(b, place, args) => {
                 let (arr, boxes) = self.box_array(args);
                 let id = *b as u16;

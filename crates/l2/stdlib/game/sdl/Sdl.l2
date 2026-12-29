@@ -1,0 +1,101 @@
+@using sdk 1
+
+// game.sdl.Sdl: the SDL 3 functions the game library is built on (spec 14.18). Needs the SDL 3
+// library (3.4 or newer) on the system or next to the program.
+
+using ffi.*
+using game.Rect
+
+@link("SDL3")
+extern "C" {
+    struct SDL_Window
+    struct SDL_Renderer
+    struct SDL_Texture
+    struct SDL_AudioStream
+    struct SDL_Gamepad
+
+    struct SDL_Surface {
+        UInt32 flags
+        UInt32 format
+        Int32 width
+        Int32 height
+        Int32 pitch
+        Pointer[UInt8]? pixels
+        Int32 references
+        Pointer[UInt8]? reserved
+    }
+
+    // the common start of the SDL_Event union; the meaning of the rest depends on `kind`
+    struct SDL_Event {
+        UInt32 kind
+        UInt32 reserved
+        UInt64 timestamp
+        UInt32 windowId
+        UInt32 device
+        Int32 a
+        Int32 b
+        UInt8[96] rest
+    }
+
+    struct SDL_AudioSpec { UInt32 format, Int32 channels, Int32 frequency }
+
+    function Boolean SDL_InitSubSystem(UInt32 flags)
+    function String SDL_GetError()
+    function void SDL_free(Pointer[UInt8]? memory)
+    function Boolean SDL_PollEvent(*SDL_Event event)
+
+    function Pointer[SDL_Window]? SDL_CreateWindow(&String title, Int32 width, Int32 height, UInt64 flags)
+    function void SDL_DestroyWindow(Pointer[SDL_Window] window)
+    function Boolean SDL_SetWindowTitle(Pointer[SDL_Window] window, &String title)
+    function Boolean SDL_SetWindowFullscreen(Pointer[SDL_Window] window, Boolean fullscreen)
+
+    function Pointer[SDL_Renderer]? SDL_CreateRenderer(Pointer[SDL_Window] window, String? name)
+    function void SDL_DestroyRenderer(Pointer[SDL_Renderer] renderer)
+    function Boolean SDL_SetRenderVSync(Pointer[SDL_Renderer] renderer, Int32 interval)
+    function Boolean SDL_GetRenderOutputSize(Pointer[SDL_Renderer] renderer, *Int32 width, *Int32 height)
+    function Boolean SDL_SetRenderDrawBlendMode(Pointer[SDL_Renderer] renderer, UInt32 mode)
+    function Boolean SDL_SetRenderDrawColor(Pointer[SDL_Renderer] renderer, UInt8 red, UInt8 green, UInt8 blue, UInt8 alpha)
+    function Boolean SDL_SetRenderScale(Pointer[SDL_Renderer] renderer, Float32 x, Float32 y)
+    function Boolean SDL_RenderClear(Pointer[SDL_Renderer] renderer)
+    function Boolean SDL_RenderPresent(Pointer[SDL_Renderer] renderer)
+    function Boolean SDL_RenderLine(Pointer[SDL_Renderer] renderer, Float32 x1, Float32 y1, Float32 x2, Float32 y2)
+    function Boolean SDL_RenderRect(Pointer[SDL_Renderer] renderer, &Rect rect)
+    function Boolean SDL_RenderFillRect(Pointer[SDL_Renderer] renderer, &Rect rect)
+    function Boolean SDL_RenderFillRects(Pointer[SDL_Renderer] renderer, &Rect[] rects, Int32 count)
+    function Boolean SDL_RenderTextureRotated(Pointer[SDL_Renderer] renderer, Pointer[SDL_Texture] texture, &Rect source, &Rect target, Float64 degrees, Pointer[UInt8]? center, UInt32 flip)
+    function Boolean SDL_RenderDebugText(Pointer[SDL_Renderer] renderer, Float32 x, Float32 y, &String text)
+    function Pointer[SDL_Surface]? SDL_RenderReadPixels(Pointer[SDL_Renderer] renderer, Pointer[UInt8]? area)
+
+    function Pointer[SDL_Texture]? SDL_CreateTextureFromSurface(Pointer[SDL_Renderer] renderer, Pointer[SDL_Surface] surface)
+    function void SDL_DestroyTexture(Pointer[SDL_Texture] texture)
+    function Boolean SDL_SetTextureColorMod(Pointer[SDL_Texture] texture, UInt8 red, UInt8 green, UInt8 blue)
+    function Boolean SDL_SetTextureAlphaMod(Pointer[SDL_Texture] texture, UInt8 alpha)
+    function Boolean SDL_SetTextureScaleMode(Pointer[SDL_Texture] texture, Int32 mode)
+
+    function Pointer[SDL_Surface]? SDL_LoadSurface(&String path)
+    function Pointer[SDL_Surface]? SDL_CreateSurface(Int32 width, Int32 height, UInt32 format)
+    function void SDL_DestroySurface(Pointer[SDL_Surface] surface)
+    function Boolean SDL_SavePNG(Pointer[SDL_Surface] surface, &String path)
+
+    function Boolean SDL_LoadWAV(&String path, *SDL_AudioSpec spec, *Pointer[UInt8]? data, *UInt32 length)
+    function Pointer[SDL_AudioStream]? SDL_OpenAudioDeviceStream(UInt32 device, &SDL_AudioSpec spec, Pointer[UInt8]? callback, Pointer[UInt8]? data)
+    function Boolean SDL_ResumeAudioStreamDevice(Pointer[SDL_AudioStream] stream)
+    function Boolean SDL_PutAudioStreamData(Pointer[SDL_AudioStream] stream, Pointer[UInt8] data, Int32 length)
+    function Boolean SDL_FlushAudioStream(Pointer[SDL_AudioStream] stream)
+    function Boolean SDL_ClearAudioStream(Pointer[SDL_AudioStream] stream)
+    function Int32 SDL_GetAudioStreamAvailable(Pointer[SDL_AudioStream] stream)
+    function Boolean SDL_SetAudioStreamGain(Pointer[SDL_AudioStream] stream, Float32 gain)
+    function void SDL_DestroyAudioStream(Pointer[SDL_AudioStream] stream)
+
+    function Pointer[UInt32]? SDL_GetGamepads(*Int32 count)
+    function Pointer[SDL_Gamepad]? SDL_OpenGamepad(UInt32 id)
+    function void SDL_CloseGamepad(Pointer[SDL_Gamepad] gamepad)
+    function Boolean SDL_GamepadConnected(Pointer[SDL_Gamepad] gamepad)
+    function Int16 SDL_GetGamepadAxis(Pointer[SDL_Gamepad] gamepad, Int32 axis)
+    function Boolean SDL_GetGamepadButton(Pointer[SDL_Gamepad] gamepad, Int32 button)
+}
+
+// The exception for a failed SDL call.
+function IllegalStateException failure(String what) {
+    return IllegalStateException(f"{what}: {SDL_GetError()}")
+}

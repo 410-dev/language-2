@@ -58,6 +58,8 @@ impl<'a> Checker<'a> {
                 None => Vec::new(),
             },
             JobKind::Ctor(cd) => self.ctor_body(job.class.unwrap(), cd, span),
+            JobKind::Extern(desc) => self.extern_body(&desc, &params, &sig.ret, span),
+            JobKind::StructCtor(zero) => self.struct_ctor_body(job.class.unwrap(), zero, &params, span),
             JobKind::Getter(idx) => {
                 let this = self.this_expr(span).unwrap();
                 let c = job.class.unwrap();
@@ -197,14 +199,21 @@ impl<'a> Checker<'a> {
                     let x = self.expr(init, Some(&ty));
                     let x = self.coerce(x, &ty, init.span);
                     let x = self.consume(x);
+                    let x = self.fix_length(c, idx, x);
+                    out.push(st(StmtKind::Assign(Place::Field(Box::new(this.clone()), idx), x), f.span));
+                } else if f.fixed.is_some() {
+                    let idx = self.field_index(c, &f.name).unwrap();
+                    let x = self.zero_field(c, idx, f.span);
                     out.push(st(StmtKind::Assign(Place::Field(Box::new(this.clone()), idx), x), f.span));
                 }
             }
         }
+        self.cur().narrow.push(HashMap::new());
         for s in rest {
             let v = self.stmt(s);
             out.extend(v);
         }
+        self.cur().narrow.pop();
         out
     }
 
@@ -307,10 +316,18 @@ impl<'a> Checker<'a> {
                         pre.push(st(StmtKind::Let(id, Some(v)), span));
                     }
                     None => {
-                        let t = self.temp(vty, span);
+                        let t = self.temp(vty.clone(), span);
                         pre.push(st(StmtKind::Let(t, Some(v)), span));
                     }
                 }
+                // `case E.A:` on an enum compares with the value (spec 7.3)
+                let subject = match &pre[0].kind {
+                    StmtKind::Let(id, _) => self.local_read(*id, span),
+                    _ => unreachable!(),
+                };
+                let variants = self.enum_variants(vty.deref());
+                let mut covered: Vec<GlobalId> = Vec::new();
+                let mut boolean_cases = false;
                 self.cur().switches += 1;
                 let mut hc = Vec::new();
                 let mut defaults = 0;
@@ -318,7 +335,20 @@ impl<'a> Checker<'a> {
                     let cond = match &c.cond {
                         Some(e) => {
                             let x = self.expr(e, Some(&Type::Bool));
-                            Some(self.cond(x))
+                            if variants.is_some() && x.ty == *vty.deref() {
+                                if let H::Global(g) = &x.kind {
+                                    if covered.contains(g) {
+                                        self.err(e.span, "this enum value already has a case");
+                                    }
+                                    covered.push(*g);
+                                } else {
+                                    boolean_cases = true;
+                                }
+                                Some(HExpr::new(H::Cmp(CmpOp::Eq, Box::new(subject.clone()), Box::new(x)), Type::Bool, e.span))
+                            } else {
+                                boolean_cases = true;
+                                Some(self.cond(x))
+                            }
                         }
                         None => {
                             defaults += 1;
@@ -339,6 +369,15 @@ impl<'a> Checker<'a> {
                     hc.push(Case { cond, body: vec![st(StmtKind::Block { body, drops: owned }, c.span)], fallthrough: c.fallthrough });
                 }
                 self.cur().switches -= 1;
+                if let (Some(vs), 0, false) = (&variants, defaults, boolean_cases) {
+                    let missing: Vec<String> = vs.iter().filter(|v| !covered.contains(&v.1)).map(|v| v.0.clone()).collect();
+                    if !missing.is_empty() {
+                        self.err(span, format!("switch does not cover {} (add the missing cases or a default)", missing.join(", ")));
+                    } else if let Some(last) = hc.last_mut() {
+                        // every value has a case: the last one needs no test
+                        last.cond = None;
+                    }
+                }
                 let owned = self.pop_scope();
                 pre.push(st(StmtKind::Switch { cases: hc }, span));
                 vec![st(StmtKind::Block { body: pre, drops: owned }, span)]
@@ -587,6 +626,7 @@ impl<'a> Checker<'a> {
                 }
                 let v = self.coerce(value, &ty, span);
                 let v = self.consume(v);
+                let v = self.fix_length_at(&place, v);
                 vec![st(StmtKind::Assign(place, v), span)]
             }
             None => {
@@ -646,6 +686,7 @@ impl<'a> Checker<'a> {
             }
         }
         let v = self.consume(v);
+        let v = self.fix_length_at(&place, v);
         if matches!(place, Place::Field(..) | Place::Global(_)) && borrows_locals(&v, &self.cur_ref().borrowing_lambdas) {
             self.err(span, "a lambda that borrows local variables cannot be stored in a field; declare it with 'move' (spec 8.5)");
         }

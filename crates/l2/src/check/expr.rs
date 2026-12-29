@@ -73,6 +73,9 @@ impl<'a> Checker<'a> {
         if copied && ty.is_copy() {
             self.warn(span, format!("'copied' has no effect on copy type {} and is removed", self.tname(&ty)));
         }
+        if copied && self.shared_target(&ty).is_some() {
+            self.err(span, "a Shared variable cannot be 'copied' (that would clone the whole value); use .copyReference()");
+        }
         let copied = copied && !ty.is_copy();
         let id = self.add_local(name, ty.clone(), span, immutable, copied);
         let ctx = self.cur();
@@ -295,6 +298,9 @@ impl<'a> Checker<'a> {
     /// Marks an expression as consumed by an owning context, turning local reads of move-type
     /// values into moves (or clones for `copied` variables) and rejecting moves out of borrows.
     pub fn consume(&mut self, e: HExpr) -> HExpr {
+        if let Some(is_enum) = self.value_class(&e.ty) {
+            return self.consume_value(e, is_enum);
+        }
         if e.ty.is_copy() || self.manual() {
             return e;
         }
@@ -344,6 +350,10 @@ impl<'a> Checker<'a> {
                 self.err(span, "cannot move out of a static field; use .clone()");
                 HExpr::new(H::Global(g), e.ty, span)
             }
+            H::Builtin(Builtin::SharedGet, args) => {
+                self.err(span, "cannot move the value out of a Shared; use .clone()");
+                HExpr::new(H::Builtin(Builtin::SharedGet, args), e.ty, span)
+            }
             H::Builtin(b @ (Builtin::ArrAt | Builtin::ArrFirst | Builtin::ArrLast | Builtin::DictGet), args) => {
                 self.err(span, "cannot move an element out of a collection; use .clone() or .remove()");
                 HExpr::new(H::Builtin(b, args), e.ty, span)
@@ -373,6 +383,7 @@ impl<'a> Checker<'a> {
                 return HExpr::new(H::Builtin(Builtin::ArrNew, vec![def]), ty.clone(), span);
             }
             Type::Dict(_, _) => return HExpr::new(H::Dict(vec![]), ty.clone(), span),
+            Type::Class(_) => return self.struct_zero(ty, span),
             Type::Tuple(ts) => {
                 let items = ts.iter().map(|t| self.default_value_expr(t, span)).collect();
                 return HExpr::new(H::Tuple(items), ty.clone(), span);
@@ -386,6 +397,7 @@ impl<'a> Checker<'a> {
         match ty {
             Type::Int(_) | Type::Float(_) | Type::Bool | Type::Str | Type::Big | Type::Nullable(_) | Type::Dyn | Type::Array(_) | Type::Dict(_, _) => true,
             Type::Tuple(ts) => ts.iter().all(|t| self.has_default(t)),
+            Type::Class(_) => self.struct_zero_ctor(ty).is_some(),
             _ => false,
         }
     }
@@ -879,6 +891,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let o = self.expr(obj, None);
+                let o = self.through_shared(o, name);
                 if let Type::Class(c) = o.ty.deref().clone() {
                     if let Some(idx) = self.field_index(c, name) {
                         if let Some(p) = pos {
@@ -937,6 +950,10 @@ impl<'a> Checker<'a> {
         let fm = self.cmeta[c as usize].fields[idx as usize].clone();
         let is_this = matches!(obj.kind, H::Local(id) if Some(id) == self.cur_ref().this_local);
         let in_ctor = self.cur_ref().kind == FuncKind::Ctor && is_this;
+        if shared::in_shared(&obj) {
+            let why = format!("field '{}' belongs to a Shared value; change it inside edit((*T x) -> {{ ... }})", name);
+            return (Place::Field(Box::new(obj), idx), ty, false, why);
+        }
         let ok = !fm.immutable || in_ctor;
         (Place::Field(Box::new(obj), idx), ty, ok, format!("field '{}' is Immutable", name))
     }
@@ -1178,6 +1195,7 @@ impl<'a> Checker<'a> {
                     return HExpr::new(H::Cmp(cop, Box::new(x), Box::new(y)), Type::Bool, span);
                 }
                 // equality
+                let (x, y) = (self.hold_shared(x), self.hold_shared(y));
                 let compatible = xt == yt
                     || xt == Type::Null
                     || yt == Type::Null
@@ -1362,6 +1380,7 @@ impl<'a> Checker<'a> {
             }
         }
         let o = self.expr(obj, None);
+        let o = self.through_shared(o, name);
         match o.ty.deref().clone() {
             Type::Class(c) => {
                 if let Some(idx) = self.field_index(c, name) {
@@ -1621,7 +1640,7 @@ impl<'a> Checker<'a> {
     pub fn pass_arg(&mut self, x: HExpr, p: &Type, span: Span) -> HExpr {
         let x = self.coerce(x, p, span);
         if matches!(p, Type::Ref(..)) {
-            x
+            self.hold_shared(x)
         } else {
             self.consume(x)
         }
@@ -2021,6 +2040,13 @@ impl<'a> Checker<'a> {
     }
 
     pub fn construct(&mut self, c: ClassId, args: &'a [ast::Arg], span: Span) -> HExpr {
+        if let Some(d) = self.cmeta[c as usize].decl {
+            if d.mods.is_abstract || d.kind == ast::ClassKind::Opaque {
+                let what = if d.mods.is_abstract { "abstract class" } else { "opaque struct" };
+                self.err(span, format!("{} '{}' cannot be instantiated", what, d.name));
+                return HExpr::new(H::Lit(Lit::Null), Type::Error, span);
+            }
+        }
         let ctors = self.cmeta[c as usize].ctors.clone();
         let cands: Vec<Cand> = ctors.iter().map(|(_, p, n, _, _)| Cand { params: p.clone(), names: n.clone() }).collect();
         let cname = self.classes[c as usize].name.clone();
@@ -2343,6 +2369,10 @@ impl<'a> Checker<'a> {
     }
 
     pub fn method_on_value(&mut self, obj: &'a ast::Expr, recv: HExpr, name: &str, args: &'a [ast::Arg], expected: Option<&Type>, span: Span) -> HExpr {
+        let recv = self.hold_shared(recv);
+        if let Some(e) = self.shared_method(&recv, name, args, span) {
+            return e;
+        }
         let rty = recv.ty.deref().clone();
         match &rty {
             Type::Class(c) => {
@@ -2372,6 +2402,9 @@ impl<'a> Checker<'a> {
         }
         if self.ide.is_some() {
             self.ide_builtin_called(&recv.ty, name, args.len());
+        }
+        if let Some(inner) = self.shared_inner(&recv).filter(|_| !matches!(name, "copyReference" | "isSameReferenceWith")) {
+            return self.method_on_value(obj, inner, name, args, expected, span);
         }
         let nd = self.diags.len();
         if let Some(e) = self.builtin_method(obj, recv.clone(), name, args, expected, span) {

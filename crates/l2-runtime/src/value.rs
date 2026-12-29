@@ -529,6 +529,13 @@ pub enum HKey {
     Float(u64),
     Null,
     Other(String),
+    /// Elements of an array, dictionary or tuple.
+    Seq(Vec<HKey>),
+    /// An object by class and fields (the default `equals`).
+    Obj(u32, Vec<HKey>),
+    /// An object with its own `hash()`: the hash, and a number telling apart unequal objects
+    /// with the same hash (assigned consecutively from 0).
+    Hashed(i64, u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -539,10 +546,31 @@ pub struct DictVal {
 
 impl DictVal {
     pub fn get(&self, k: &Value) -> Option<&Value> {
-        self.index.get(&hkey(k)).map(|&i| &self.entries[i].1)
+        self.get_by(&hkey(k))
+    }
+    /// The key under which `k` is (or would be) stored, using the class's `hash` and `equals`
+    /// when it has them.
+    pub fn key_for<H: Host>(&self, k: &Value, h: &mut H) -> Result<HKey, H::Err> {
+        if let Value::Object(o) = k {
+            if let Some(x) = h.obj_hash(o)? {
+                for n in 0.. {
+                    let key = HKey::Hashed(x, n);
+                    match self.index.get(&key) {
+                        Some(&i) if !crate::ops::values_equal(&self.entries[i].0, k, h)? => {}
+                        _ => return Ok(key),
+                    }
+                }
+            }
+        }
+        Ok(hkey(k))
+    }
+    pub fn get_by(&self, k: &HKey) -> Option<&Value> {
+        self.index.get(k).map(|&i| &self.entries[i].1)
     }
     pub fn insert(&mut self, k: Value, v: Value) {
-        let hk = hkey(&k);
+        self.insert_by(hkey(&k), k, v)
+    }
+    pub fn insert_by(&mut self, hk: HKey, k: Value, v: Value) {
         if let Some(&i) = self.index.get(&hk) {
             self.entries[i].1 = v;
         } else {
@@ -551,8 +579,18 @@ impl DictVal {
         }
     }
     pub fn remove(&mut self, k: &Value) -> Option<Value> {
-        let hk = hkey(k);
+        self.remove_by(hkey(k))
+    }
+    pub fn remove_by(&mut self, hk: HKey) -> Option<Value> {
         let i = self.index.remove(&hk)?;
+        if let HKey::Hashed(x, n) = hk {
+            // keep the numbers of equal hashes consecutive
+            let mut n = n;
+            while let Some(j) = self.index.remove(&HKey::Hashed(x, n + 1)) {
+                self.index.insert(HKey::Hashed(x, n), j);
+                n += 1;
+            }
+        }
         let (_, v) = self.entries.remove(i);
         for idx in self.index.values_mut() {
             if *idx > i {
@@ -564,6 +602,10 @@ impl DictVal {
 }
 
 pub fn hkey(v: &Value) -> HKey {
+    hkey_at(v, 0)
+}
+
+fn hkey_at(v: &Value, depth: u32) -> HKey {
     match v {
         Value::Str(s) => HKey::Str(s.to_string()),
         Value::Int(_, i) => HKey::Int(*i),
@@ -580,7 +622,14 @@ pub fn hkey(v: &Value) -> HKey {
             }
         }
         Value::Null => HKey::Null,
-        Value::Object(o) => HKey::Other(format!("obj@{:p}", Rc::as_ptr(o))),
+        // cyclic objects (manual memory mode) fall back to their identity
+        Value::Object(o) if depth > 64 => HKey::Other(format!("obj@{:p}", Rc::as_ptr(o))),
+        Value::Object(o) => HKey::Obj(o.class, o.fields.borrow().iter().map(|f| hkey_at(f, depth + 1)).collect()),
+        Value::Array(a) => HKey::Seq(a.items.iter().map(|x| hkey_at(&x, depth + 1)).collect()),
+        Value::Tuple(t) => HKey::Seq(t.iter().map(|x| hkey_at(x, depth + 1)).collect()),
+        Value::Closure(c) => HKey::Other(format!("fn@{:p}", Rc::as_ptr(c))),
+        Value::Handle(x) => HKey::Other(format!("handle@{:p}", std::sync::Arc::as_ptr(x))),
+        Value::Ref(r) => hkey_at(&r.get(), depth),
         other => HKey::Other(format!("{:?}", other)),
     }
 }
@@ -598,8 +647,15 @@ pub enum RefTarget {
     Cell(Rc<RefCell<Value>>),
     Field(Rc<Object>, usize),
     /// An element of the array / dictionary stored at the parent location. The key is already
-    /// validated (normalised array index or existing dictionary key).
+    /// validated (normalised array index, or position and key of a dictionary entry).
     Elem(Rc<(RefTarget, Value)>),
+}
+
+fn dict_pos(k: &Value) -> usize {
+    match k {
+        Value::Tuple(t) => t[0].as_int() as usize,
+        _ => usize::MAX,
+    }
 }
 
 impl RefTarget {
@@ -609,7 +665,7 @@ impl RefTarget {
             RefTarget::Field(o, i) => o.fields.borrow()[*i].clone(),
             RefTarget::Elem(pk) => match pk.0.get() {
                 Value::Array(a) => a.items.try_get(pk.1.as_int() as usize).unwrap_or(Value::Null),
-                Value::Dict(d) => d.get(&pk.1).cloned().unwrap_or(Value::Null),
+                Value::Dict(d) => d.entries.get(dict_pos(&pk.1)).map(|e| e.1.clone()).unwrap_or(Value::Null),
                 _ => Value::Null,
             },
         }
@@ -647,9 +703,12 @@ impl RefTarget {
                 }
                 Value::Dict(d) => {
                     let m = Rc::make_mut(d);
-                    let mut x = m.get(&pk.1).cloned().unwrap_or(Value::Null);
+                    let i = dict_pos(&pk.1);
+                    let mut x = m.entries.get(i).map(|e| e.1.clone()).unwrap_or(Value::Null);
                     f(&mut x);
-                    m.insert(pk.1.clone(), x);
+                    if let Some(e) = m.entries.get_mut(i) {
+                        e.1 = x;
+                    }
                 }
                 _ => f(&mut Value::Null),
             }),
@@ -911,6 +970,14 @@ pub trait Host {
     /// when the class cannot be decoded.
     fn obj_from_json(&mut self, _cls: u32, _v: &Value) -> Result<Option<Value>, Self::Err> {
         Ok(None)
+    }
+    /// The result of the class's `hash()`; `None` when it has none.
+    fn obj_hash(&mut self, _o: &Rc<Object>) -> Result<Option<i64>, Self::Err> {
+        Ok(None)
+    }
+    /// Calls a closure taking one boxed value and returning one (C callbacks, spec 17).
+    fn call_closure(&mut self, _c: &Value, _arg: Value) -> Result<Value, Self::Err> {
+        Err(self.throw(ExcKind::UnsupportedOperation, "closures cannot be called here".into()))
     }
     /// Throws an existing exception object (one that crossed from another thread).
     fn throw_value(&mut self, _v: Value) -> Self::Err {

@@ -1,0 +1,4 @@
+// error: an enum cannot be read back from C
+public enum E { A }
+extern "C" { function E f() }
+function void main() {}

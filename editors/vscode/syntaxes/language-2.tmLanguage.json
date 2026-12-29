@@ -145,7 +145,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(class|interface)\\s+([A-Za-z_]\\w*)",
+          "match": "\\b(class|interface|struct|enum)\\s+([A-Za-z_]\\w*)",
           "captures": {
             "1": { "name": "storage.type.$1.l2" },
             "2": { "name": "entity.name.type.class.l2" }
@@ -182,6 +182,7 @@
         { "name": "entity.name.function.operator.l2", "match": "\\boperator(?:\\[\\]=?|\\*\\*|&&|\\|\\||<<|>>|[-+*/%^~])" },
         { "name": "keyword.operator.new.l2", "match": "\\bnew\\b" },
         { "name": "storage.type.class.l2", "match": "\\b(class|interface)\\b" },
+        { "name": "storage.modifier.l2", "match": "\\babstract(?=\\s+(class|function|public|protected)\\b)|\\bextern(?=\\s+\")" },
         { "name": "storage.modifier.l2", "match": "\\b(public|private|protected|static|Immutable|copied|extends|implements|throws|move)\\b" },
         { "name": "storage.modifier.accessor.l2", "match": "\\b(getter|setter(?:\\.(?:chain|nochain))?|json(?=\\[))\\b" },
         { "name": "constant.language.boolean.l2", "match": "\\b(true|false)\\b" },
@@ -193,7 +194,7 @@
     "types": {
       "patterns": [
         { "name": "storage.type.primitive.l2", "match": "\\b(void|Boolean|Byte|Int|Int8|Int16|Int32|Int64|IntLarge|UInt|UInt8|UInt16|UInt32|UInt64|Float|Float16|Float32|Float64)\\b" },
-        { "name": "support.type.l2", "match": "\\b(String|Dictionary|Function|DTVariable|STVariable|Droppable|Comparable|Numeric|Bytes|List)\\b" },
+        { "name": "support.type.l2", "match": "\\b(String|Dictionary|Function|DTVariable|STVariable|Droppable|Comparable|Numeric|Bytes|List|Shared|Weak|Pointer|CLong|CULong|CSize)\\b" },
         { "name": "support.class.exception.l2", "match": "\\b(Throwable|Error|Exception|RuntimeException|IOException|NullPointerException|ArithmeticException|ClassCastException|IndexOutOfBoundsException|IllegalArgumentException|IllegalStateException|UnsupportedOperationException|FileNotFoundException|TimeoutException|CryptographyException)\\b" },
         { "name": "entity.name.type.l2", "match": "\\b[A-Z]\\w*\\b" }
       ]

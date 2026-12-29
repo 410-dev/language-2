@@ -1,0 +1,12 @@
+// error: switch does not cover C (add the missing cases or a default)
+using stdio as stdio
+public enum E { A, B, C }
+function void main() {
+    E e = E.A
+    switch (e) {
+        case E.A:
+            stdio.println("a")
+        case E.B:
+            stdio.println("b")
+    }
+}

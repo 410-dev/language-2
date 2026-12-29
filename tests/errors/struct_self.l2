@@ -1,0 +1,4 @@
+// error: struct 'S' cannot contain itself
+public struct S { public Int32 a
+ public S next }
+function void main() {}

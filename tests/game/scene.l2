@@ -1,0 +1,59 @@
+@using sdk 1
+// Scripted scene for the game library test (crates/l2/tests/programs.rs).
+@runtime compiler interpreter bytecode
+using stdio as stdio
+using game.*
+using game.sdl.Sdl as sdl
+using io.*
+@link("SDL3")
+extern "C" { function Boolean SDL_PushEvent(*sdl.SDL_Event event) }
+
+function void send(UInt32 kind, Int32 a, Int32 b) {
+    sdl.SDL_Event e = sdl.SDL_Event()
+    e.kind = kind
+    e.a = a
+    e.b = b
+    SDL_PushEvent(*e)
+}
+
+function void main(String[] args) {
+    Window win = new Window("scene", 320, 200)
+    Texture hero = Texture.load("hero.png")
+    Texture same = hero.clone()
+    Sound hit = Sound.load("hit.wav")
+    stdio.println(f"{hero} {same} {hit} {win.width()}x{win.height()}")
+    for (Int64 f = 0; f < 4 and win.isOpen(); f += 1) {
+        if (f == 1) {
+            send(0x300, Key.SPACE.value(), 0)
+            send(0x401, 1, Int32.fromBytes(new Bytes(50.5.castTo(Float32).toBytes().toArray())))
+            send(0x403, 0, Int32.fromBytes(new Bytes(2.0.castTo(Float32).toBytes().toArray())))
+        }
+        if (f == 2) { send(0x301, Key.SPACE.value(), 0) }
+        if (f == 3) { send(0x100, 0, 0) }
+        Float32 dt = win.beginFrame()
+        &Input i = win.input()
+        stdio.println(f"{f} {i.isDown(Key.SPACE)} {i.isPressed(Key.SPACE)} {i.isReleased(Key.SPACE)} {i.isMousePressed(MouseButton.LEFT)} {i.mousePosition()} {i.wheel()} {dt >= 0.0} {win.isOpen()}")
+        win.clear(Color(20, 24, 40, 255))
+        win.fillRect(Rect(10.0, 10.0, 60.0, 30.0), Color.RED)
+        win.drawRect(Rect(80.0, 10.0, 60.0, 30.0), Color.GREEN)
+        win.drawLine(Vec2(150.0, 10.0), Vec2(210.0, 40.0), Color.YELLOW)
+        win.fillCircle(Vec2(250.0, 30.0), 20.0, Color.BLUE.withAlpha(200))
+        win.draw(hero, Vec2(10.0, 60.0))
+        same.setSmooth(false)
+        win.draw(same, Rect(0.0, 0.0, 32.0, 32.0), Rect(60.0, 60.0, 64.0, 64.0), 30.0, Color(255, 255, 255, 180))
+        win.drawText("SCORE 42", Vec2(140.0, 70.0), 2.0, Color.WHITE)
+        if (f == 2) { win.saveScreenshot(args[0]) }
+        win.endFrame()
+    }
+    stdio.println(hit.play())
+    try {
+        Texture.load("nope.png")
+    } catch (FileNotFoundException e) {
+        stdio.println("missing file")
+    }
+    try {
+        Texture.load("hit.wav")
+    } catch (IllegalStateException e) {
+        stdio.println("not an image")
+    }
+}

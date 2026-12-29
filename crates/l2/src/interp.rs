@@ -122,6 +122,21 @@ impl<'p> Host for Interp<'p> {
     fn class_name(&self, cls: u32) -> String {
         self.p.classes[cls as usize].name.clone()
     }
+    fn obj_hash(&mut self, o: &Rc<Object>) -> R<Option<i64>> {
+        match self.p.classes[o.class as usize].hash_fn {
+            Some(f) => Ok(Some(self.call(f, vec![Value::Object(o.clone())])?.as_int() as i64)),
+            None => Ok(None),
+        }
+    }
+    fn call_closure(&mut self, c: &Value, arg: Value) -> R<Value> {
+        match c {
+            Value::Closure(cl) => {
+                let cl = cl.clone();
+                self.call_with(cl.func as FuncId, vec![arg], Some(&cl.captures))
+            }
+            _ => Err(self.throw(ExcKind::NullPointer, "call of a null function".into())),
+        }
+    }
     fn throw_value(&mut self, v: Value) -> Exc {
         Exc(v)
     }
@@ -848,7 +863,8 @@ impl<'p> Interp<'p> {
                 for (k, v) in kv {
                     let kx = self.eval(fr, k)?;
                     let vx = self.eval(fr, v)?;
-                    d.insert(kx, vx);
+                    let hk = d.key_for(&kx, self)?;
+                    d.insert_by(hk, kx, vx);
                 }
                 Value::Dict(Rc::new(d))
             }

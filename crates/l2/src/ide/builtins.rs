@@ -58,6 +58,7 @@ pub const MEMBERS: &[Member] = &[
     m(Any, "toString", "", "String", "문자열 표현. 클래스는 `toString()`을 선언해 바꿀 수 있다 (10.7)."),
     m(Any, "string", "", "String", "`toString()`의 별칭."),
     m(Any, "clone", "", "Self", "복제 (copy-on-write)."),
+    m(Any, "copyReference", "", "Self", "같은 객체를 가리키는 참조를 하나 더 만든다. `Shared`, `Weak`와 스레드 객체(`Thread`, `Promise`, `Channel`, `Mutex`, `AtomicInt64`)에만 있다 (14.17)."),
     m(Any, "castTo", "Type type", "type", "명시적 타입 변환 (4.11)."),
     m(Any, "toJson", "", "String", "JSON 텍스트 (14.5)."),
     m(Dyn, "isType", "Type type", "Boolean", "실제 값이 `type`인지 (4.9). `DTVariable`과 `STVariable`에만 있다."),
@@ -253,7 +254,7 @@ pub fn substitute(text: &str, subst: &[(&str, &str)]) -> String {
 pub const KEYWORDS: &[&str] = &[
     "function", "class", "interface", "extends", "implements", "public", "private", "protected", "static", "Immutable", "copied", "return", "if", "else",
     "for", "in", "break", "continue", "switch", "case", "default", "fallthrough", "try", "catch", "finally", "throw", "throws", "true", "false", "null", "this",
-    "super", "and", "or", "not", "using", "as", "void", "new", "getter", "setter",
+    "super", "and", "or", "not", "using", "as", "void", "new", "getter", "setter", "struct", "enum", "abstract", "extern",
 ];
 
 /// Built-in type names (spec 4).

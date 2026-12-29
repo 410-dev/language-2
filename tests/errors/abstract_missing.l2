@@ -1,0 +1,4 @@
+// error: class 'B' must implement abstract method 'f'
+public abstract class A { public abstract function void f() }
+public class B extends A { }
+function void main() {}

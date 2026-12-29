@@ -208,6 +208,7 @@ Immutable Int64[] arr = ...                                      // 길이와 �
 ```
 - `length_immutable = true`: 길이만 고정 (Java 배열과 동일).
 - `Immutable T[]`: 내용과 길이 모두 불변 (Python 튜플과 동일).
+- 구조체 필드에는 길이가 타입에 포함된 `T[n]`을 쓸 수 있다 (10.9). `n`이 정수 리터럴이면 길이, 그 밖에는 타입 인자다.
 - 배열 메서드는 13장 참조.
 
 ### 4.6 Dictionary
@@ -223,6 +224,8 @@ Dictionary loose = {"a": 1, "b": "text"}   // Dictionary[DTVariable, DTVariable]
 - 타입 인자를 쓸 때는 반드시 두 개 (키, 값).
 - 타입 인자를 생략하면 `Dictionary[DTVariable, DTVariable]`과 동일하다.
 - JSON과 호환되는 리터럴을 사용하며, 리터럴은 선언된 타입에 대해 타입 검사된다.
+- **키의 비교**: 키는 `==`와 같은 규칙으로 비교한다. 클래스·구조체·enum 값은 모든 필드가 같으면 같은 키다.
+- `equals()`를 오버라이드한 클래스를 키로 쓰려면 `public function Int64 hash()`도 있어야 한다. 같은(`==`) 두 객체는 같은 해시를 돌려줘야 한다. 없으면 컴파일 에러다. 이런 클래스는 다른 키 객체의 필드로 들어갈 수 없다.
 
 ### 4.7 유니온 타입
 - `A|B`: A 또는 B.
@@ -490,6 +493,15 @@ switch (value as v) {
 - `case`는 Boolean 조건식을 받는다.
 - 각 `case`는 기본적으로 종료된다 (암시적 break).
 - 다음 case로 이어서 실행하려면 `fallthrough`를 명시한다.
+- 대상이 enum(10.10)이면 `case`에 값을 바로 쓸 수 있다. 이런 `case`만 있고 `default`가 없으면 모든 값을 다뤄야 하며, 빠진 값이나 중복된 값은 컴파일 에러다.
+```
+switch (direction) {
+    case Direction.UP:
+        y -= 1
+    case Direction.DOWN:
+        y += 1
+}
+```
 
 ### 7.4 for (while 없음)
 ```
@@ -743,6 +755,18 @@ public class Human extends Animal implements Entity, MovingEntity {
 ### 10.2 상속
 - 클래스는 단일 상속만 지원한다 (`extends` 하나).
 - 인터페이스는 여러 개 구현할 수 있다 (`implements A, B`).
+
+**추상 클래스**
+```
+public abstract class Entity {
+    protected Vec2 pos = Vec2(0.0, 0.0)
+    public abstract function void update(Float32 dt)      // 본문 없음
+    public function Vec2 position() { return pos }
+}
+```
+- Java와 같다. 추상 클래스는 직접 만들 수 없고, 추상이 아닌 하위 클래스는 모든 추상 메서드를 구현해야 한다.
+- 추상 메서드는 추상 클래스에만 둘 수 있으며 `static`, `private`, 제네릭일 수 없다. 추상 클래스는 인터페이스 메서드의 구현을 하위 클래스로 미룰 수 있다.
+- `abstract`, `struct`, `enum`, `extern`은 선언 위치에서만 키워드다. 변수나 필드 이름으로 계속 쓸 수 있다.
 - 부모 생성자 호출은 Java와 동일하게 생성자 첫 문장에서 `super(...)`로 한다.
 - 두 인터페이스가 같은 시그니처의 `default` 메서드를 가지면, 클래스에서 명시적으로 해결하지 않는 한 컴파일 에러.
 - 오버라이드하는 메서드는 반환 타입을 하위 클래스(또는 하위 인터페이스) 타입으로 좁힐 수 있다 (공변 반환 타입, Java와 동일). 예) `Tensor.round()`는 `Tensor[T]`, `Matrix.round()`는 `Matrix[T]`.
@@ -850,6 +874,46 @@ User v = data.Json.convert[User](&parsed)    // 이미 파싱한 DTVariable → 
 - 인코딩: `encode` 필드를 선언 순서대로(상위 클래스 필드 먼저) JSON 객체로 쓴다. 필드 값 안의 객체도 같은 규칙으로 쓰며, `encode` 필드가 없는 클래스의 객체는 `IllegalArgumentException`. 서로를 참조하는 객체는 깊이 제한(256)에서 `IllegalArgumentException`.
 - `Json.decode[T]`에서 `T`(또는 그 원소 타입)가 `decode` 필드가 없는 클래스이면 컴파일 에러.
 - 구현 노트: 컴파일러가 클래스마다 인코딩/디코딩 함수를 생성하고 런타임은 `toString`처럼 클래스 정보로 이를 호출한다.
+
+### 10.9 구조체 `struct`
+```
+public struct Vec2 {
+    public Float32 x
+    public Float32 y
+    public function Vec2 operator+(&Vec2 o) { return Vec2(x + o.x, y + o.y) }
+}
+
+public struct Tile {
+    public Int32 kind = 7
+    public UInt8[4] rgba          // 길이 4로 고정된 배열
+}
+
+Vec2 a = Vec2(1.0, 2.0)
+Vec2 b = a                        // 복사. a는 계속 쓸 수 있다
+b.x += 3.0                        // a.x는 그대로 1.0
+Tile t = Tile()                   // kind=7, rgba=[0, 0, 0, 0]
+```
+- **값 타입**이다. 대입, 인자 전달, 반환, 필드나 배열에서 꺼내기가 모두 복사다. `*Vec2`로 넘기면 원본을 바꿀 수 있다. manual 모드에서도 같다.
+- 필드 타입: 숫자(`IntLarge` 제외), `Boolean`, enum, 다른 구조체, 이들의 nullable, 고정 길이 배열 `T[n]`. 자기 자신은 담을 수 없다.
+- `T[n]` 필드는 항상 길이가 `n`이다. 다른 길이의 배열을 대입하면 `IllegalArgumentException`, 길이를 바꾸는 메서드는 `UnsupportedOperationException`. `T[n]`은 구조체 필드의 타입으로만 쓸 수 있다.
+- 생성자를 선언하지 않으면 필드 순서대로 받는 생성자가 생긴다. 모든 필드에 초기값이나 0에 해당하는 값이 있으면 매개변수 없는 생성자도 생긴다 (숫자 0, `false`, null, enum의 첫 값). 이때 `Vec2.array(10)`처럼 길이를 정한 배열도 만들 수 있다.
+- 메서드, 정적 멤버, 연산자 오버로딩, 타입 매개변수를 가질 수 있다. 상속과 인터페이스 구현은 할 수 없다.
+
+### 10.10 열거형 `enum`
+```
+public enum Direction { UP, DOWN, LEFT, RIGHT }
+public enum Key: UInt8 { ESCAPE = 41, SPACE = 44, NEXT }     // NEXT = 45
+
+Direction d = Direction.UP
+d.name()                      // "UP" (toString()도 같다)
+d.value()                     // 0
+Direction.values()            // Direction[]
+Direction.fromValue(1)        // Direction? — 없는 값이면 null
+Direction.fromName("LEFT")    // Direction?
+```
+- 이름 뒤의 `: 정수 타입`은 값의 타입이며 기본은 `Int32`다. 값은 0부터, 또는 앞 값보다 1 크게 매겨진다. 같은 이름이나 값을 두 번 쓰면 컴파일 에러.
+- 복사 타입처럼 쓴다 (이동하지 않는다). `==`로 비교하고, `<` 등은 값의 크기로 비교한다. 정수와는 비교할 수 없다.
+- 새 값을 만들 수 없고 상속할 수 없다. `switch`에서의 사용은 7.3을 참고한다.
 
 ---
 
@@ -1454,6 +1518,58 @@ hits.increment()   hits.add(5)   hits.get()   hits.set(0)   hits.compareAndSet(0
 - 표준 출력은 한 번의 `println`/`print` 단위로 섞이지 않는다.
 - 세 백엔드(인터프리터, VM, 네이티브)가 같은 운영체제 스레드 모델을 쓴다. 스레드 사이의 실행 순서는 정해지지 않으므로, 차분 테스트는 순서가 정해진 출력(`join`, `await`, 채널 순서 등)만 비교한다.
 
+### 14.17 `system.Shared`, `system.Weak`: 공유 소유권
+```
+using system.*
+
+Shared[Texture] a = new Shared[Texture](new Texture("hero.png"))
+Shared[Texture] b = a.copyReference()        // 같은 객체, 소유자가 하나 더 생긴다
+Shared[Texture] c = a.clone()                // 내용이 같은 새 객체
+Int64 w = a.width()                          // 안쪽 멤버를 바로 읽는다
+draw(a.get())                                // &Texture로 넘기기
+
+b.edit((*Texture t) -> { t.scale = 2.0 })    // 변경은 edit 안에서만
+b.scale = 3.0                                // 컴파일 에러
+```
+| 쓰는 방법             | 뜻                                        |
+| --------------------- | ----------------------------------------- |
+| `b = a`               | 소유권 이동                               |
+| `b = a.copyReference()` | 같은 객체를 함께 소유                   |
+| `b = a.clone()`       | 독립된 복사                               |
+- 마지막 소유자가 해제될 때 값이 해제되고 `drop()`이 불린다.
+- **변경**: 필드 대입과 배열·문자열의 변경 메서드는 `edit(action)`에 넘긴 람다 안에서만 할 수 있다. `edit`이 끝나기 전에 같은 값을 다른 참조로 쓰면 `IllegalStateException`. 메서드가 안에서 자기 필드를 바꾸는지는 검사하지 않는다 (`&T` 참조와 같다).
+- `Shared`를 필드로 가진 객체를 `clone()`하면 그 필드는 같은 객체를 계속 공유한다.
+- `a.isSameReferenceWith(b)`는 같은 객체인지, `==`는 값이 같은지 비교한다.
+- `copied` 변수로 선언할 수 없다 (대입할 때마다 전체가 복제되므로 컴파일 에러).
+- **Weak**: `a.weakReference()`는 값을 살려 두지 않는 참조 `Weak[T]`다. `get()`은 `Shared[T]?`이며, 값이 이미 해제되었으면 null이다. 부모와 자식이 서로를 가리킬 때 한쪽을 `Weak`로 두지 않으면 해제되지 않는다.
+- 한 스레드에 속한다. 다른 스레드로 보내면 `IllegalArgumentException`이며, 스레드 사이에는 `Mutex`를 쓴다.
+- `copyReference()`는 이미 참조처럼 동작하는 `Thread`, `Promise`, `Channel`, `Mutex`, `AtomicInt64`에도 있다. 이 타입들의 `clone()`과 같다.
+
+### 14.18 `game`: 창, 입력, 2D 그리기, 소리
+SDL 3.4 이상이 시스템이나 실행 파일 옆에 있어야 한다. 없으면 `Window`를 만들 때 `IllegalStateException`.
+```
+using game.*
+
+function void main() {
+    Window win = new Window("Demo", 800, 600)
+    Texture hero = Texture.load("hero.png")
+    Vec2 pos = Vec2(100.0, 100.0)
+    for (; win.isOpen();) {
+        Float32 dt = win.beginFrame()                 // 입력 처리, 지난 시간(초, 최대 0.25)
+        if (win.input().isDown(Key.RIGHT)) { pos.x += 200.0 * dt }
+        win.clear(Color.BLACK)
+        win.draw(hero, pos)
+        win.endFrame()                                // 화면에 표시
+    }
+}
+```
+- **Window**: `isOpen()`, `close()`, `beginFrame()`, `endFrame()`, `setFrameLimit(fps)`, `input()`, `setTitle`, `setFullscreen(b)`, `isFullscreen()`, `width()`, `height()`, `saveScreenshot(path)`. 그리기: `clear`, `drawLine`, `drawRect`, `fillRect`, `fillRects`, `fillCircle`, `draw(texture, position)`, `draw(texture, source, target)`, `draw(texture, source, target, degrees, tint)`, `drawText(text, position, scale, color)`(내장 글꼴, ASCII만), `drawText(font, text, position, color)`.
+- **Input**: `isDown`/`isPressed`/`isReleased(Key)`, `mousePosition()`, `isMouseDown`/`isMousePressed(MouseButton)`, `wheel()`, `hasGamepad()`, `gamepadAxis(GamepadAxis)`, `isGamepadDown(GamepadButton)`. `Pressed`와 `Released`는 눌리거나 떼어진 그 프레임에서만 참이다.
+- **Texture**: `load(path)`(PNG, BMP), `fromPixels(width, height, rgba)`, `width()`, `height()`, `setSmooth(b)`. `clone()`은 같은 그림을 가리킨다.
+- **Font**: `load(path, size)`(TrueType, OpenType), `render(text)`. **Sound**: `load(path)`(WAV), `play()`(장치가 없으면 `false`), `stop()`, `setVolume(v)`.
+- **Vec2**, **Rect**, **Color**: 구조체. 창과 입력은 메인 스레드에서만 쓴다.
+- 3D용 벡터·행렬 타입은 없다. 행렬 계산은 `math.linear`(14.4)를 쓴다.
+
 ---
 
 ## 15. 컴파일러 아키텍처
@@ -1509,10 +1625,47 @@ hits.increment()   hits.add(5)   hits.get()   hits.set(0)   hits.compareAndSet(0
 | #    | 항목                                | 비고                                      |
 | ---- | ----------------------------------- | ----------------------------------------- |
 | 1    | 라이브러리 및 패키지 시스템         | 패키지·import·이름 해석(14.1, 14.3), `math.linear`(14.4) 완료. 외부 라이브러리 배포는 미정 |
-| 2    | 공유 소유권 타입 `Shared[T]`        | 참조 카운팅                               |
-| 3    | Dictionary 키로 사용할 수 있는 타입 | 클래스를 키로 쓸 때의 해시 규칙           |
+| 2    | 공유 소유권 타입 `Shared[T]`        | 완료 (14.17)                              |
+| 3    | Dictionary 키로 사용할 수 있는 타입 | 완료 (4.6)                                |
 | 4    | 표준 라이브러리 전반                | 입출력, 네트워크, 시간(IANA 시간대), 암호화, 컬렉션, JSON(객체 포함), 정규식, 수학 함수 완료(10.8, 12.3, 14.5~14.15). 남은 것: 압축 |
 | 5    | 사용자 정의 `Numeric` 타입           | 연산자 오버로딩한 클래스(복소수 등)를 `Tensor` 요소로 |
 | 6    | 멀티스레딩                          | 스레드, `Promise`, 채널, 뮤텍스, 원자 정수 완료(9.9, 14.16). 남은 것: 스레드 풀, 비동기 I/O, 정적 필드 규칙의 컴파일 시 검사 |
-| 7    | FFI와 `sys.win32`                   | C ABI 함수 호출(`extern`), 그 위의 운영체제 API 라이브러리 |
+| 7    | FFI와 `sys.win32`                   | C 함수 호출 완료(17장). 남은 것: 운영체제 API 라이브러리, 가변 인자 함수, C 쪽에서 나중에 부르는 콜백 |
 | 8    | 공유 런타임 ABI 버전 검사            | 같은 SDK 버전 안에서 런타임과 실행 파일의 빌드가 다를 때 감지 |
+| 9    | `game`의 3D                          | SDL_GPU, 4x4 변환, 사원수                 |
+
+---
+
+## 17. C 함수 호출 (FFI)
+
+```
+using ffi.*
+
+@link("SDL3")                                    // 또는 @link(windows="a", linux="b", mac="c")
+extern "C" {
+    struct SDL_Window                            // 본문 없음: 내용을 모르는 타입
+    struct Point { Int32 x, Int32 y }            // C와 같은 메모리 배치
+
+    function Pointer[SDL_Window]? SDL_CreateWindow(&String title, Int32 w, Int32 h, UInt64 flags)
+    function Boolean SDL_GetWindowSize(Pointer[SDL_Window] window, *Int32 w, *Int32 h)
+}
+```
+- `@link`는 라이브러리 이름이다. 실행 파일 옆, 시스템 경로 순으로 찾으며(`SDL3` → `libSDL3.so`, `libSDL3.so.0`, `SDL3.dll`, `libSDL3.dylib`), 첫 호출 때 불러온다. 라이브러리나 함수가 없으면 `IllegalStateException`. `@link`가 없으면 C 표준 라이브러리에서 찾는다.
+- `extern` 함수는 그 모듈의 함수로 등록된다. 본문, 오버로딩, 타입 매개변수를 가질 수 없다. 세 백엔드에서 모두 쓸 수 있다.
+
+| 매개변수                | C 타입            | 설명                                             |
+| ----------------------- | ----------------- | ------------------------------------------------ |
+| 숫자, `Boolean`, enum   | 같은 크기의 타입  | `Boolean`은 1바이트                              |
+| `CLong`, `CULong`, `CSize` | `long`, `unsigned long`, `size_t` | `Int64`/`UInt64`로 쓴다. 크기가 플랫폼마다 다르며 `extern` 안에서만 쓰는 이름 |
+| `&String`, `String?`    | `const char*`     | 호출 동안만 유효한 UTF-8 사본. NUL 문자가 들어 있으면 `IllegalArgumentException` |
+| 구조체                  | 값으로 전달       |                                                  |
+| `&T`, `*T`              | `const T*`, `T*`  | 숫자나 구조체. `*T`는 호출 뒤 값이 되돌아온다    |
+| `&T[]`, `*T[]`          | `const T*`, `T*`  | 호출 동안만 유효. `&UInt8[]`만 복사 없이 넘긴다  |
+| `Pointer[T]`, `Pointer[T]?` | `T*`          | `null`은 NULL                                    |
+| `Function[(...), R]`    | 함수 포인터       | 아래 참고                                        |
+
+- 결과 타입: 숫자, `Boolean`, 구조체, `Pointer[T]`, `String`(C 문자열을 복사한다), `void`. NULL이 올 수 있으면 `?`를 붙인다. 붙이지 않았는데 NULL이 오면 `NullPointerException`. C에서 받는 값에는 enum을 쓸 수 없다 (정수로 받아 `fromValue`를 쓴다).
+- **콜백**: C 함수가 끝나기 전에 같은 스레드에서 불리는 것만 지원한다. 콜백에서 던진 예외는 C 함수가 끝난 뒤 다시 던져진다. 다른 스레드에서 불리면 경고를 출력하고 무시한다.
+- **`ffi.Pointer[T]`**: 주소를 담은 구조체. `Pointer(address)`, `Pointer[T].allocate(count)`, `free()`, `read()`, `write(v)`, `offset(n)`(T 크기 단위), `readString()`, `readBytes(n)`, `writeBytes(b)`, `toAddress()`, `elementSize()`.
+- **안전성**: 선언이 실제 C 함수와 다르거나 잘못된 주소를 쓰면 프로그램이 비정상 종료하거나 메모리가 망가진다. 언어가 막아 주지 않는다.
+- 구현 노트: libffi로 호출한다. 인자는 호출할 때마다 C 배치로 옮겨지므로, 작은 호출을 아주 많이 하는 것보다 배열로 묶어 넘기는 편이 빠르다.

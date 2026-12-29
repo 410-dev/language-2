@@ -1,0 +1,32 @@
+@using sdk 1
+
+// game.Font: a TrueType or OpenType font in one size (spec 14.18).
+
+using intrinsics as intr
+using io.File
+
+public class Font {
+    private DTVariable handle
+    private Float64 size
+
+    private Font(DTVariable handle, Float64 size) {
+        this.handle = handle
+        this.size = size
+    }
+
+    // a .ttf or .otf file; `size` in pixels
+    public static function Font load(&String path, Float64 size) {
+        return new Font(intr.fontNew(File.readBytes(path).toArray()), size)
+    }
+
+    // the text as a white image on a transparent background; "\n" starts a new line
+    public function Texture render(&String text) {
+        w, h, pixels = intr.fontRender(handle, text, size)
+        return Texture.fromPixels(w, h, pixels)
+    }
+
+    @Override
+    public function String toString() {
+        return f"Font({size})"
+    }
+}

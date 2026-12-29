@@ -104,3 +104,36 @@ fn compile_errors() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Draws a scripted scene with the `game` library on SDL's off-screen driver (spec 14.18): the
+/// output and the pictures must be the same on every backend. Skipped where SDL 3 is missing.
+#[test]
+fn game_library() {
+    let dir = root().join("game");
+    let want = std::fs::read_to_string(dir.join("scene.out")).unwrap().replace("\r\n", "\n");
+    let mut pictures: Vec<Vec<u8>> = Vec::new();
+    for backend in ["interpreter", "bytecode", "compiler"] {
+        if backend == "compiler" && !native_available() {
+            continue;
+        }
+        let png = std::env::temp_dir().join(format!("l2-scene-{}-{}.png", backend, std::process::id()));
+        let out = Command::new(bin())
+            .args(["run", "--backend", backend, "scene.l2"])
+            .arg(&png)
+            .current_dir(&dir)
+            .env("SDL_VIDEODRIVER", "dummy")
+            .env("SDL_AUDIODRIVER", "dummy")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("library 'SDL3' was not found") || stderr.contains("was not found in library 'SDL3'") {
+            eprintln!("skipping the game library test: SDL 3.4 was not found");
+            return;
+        }
+        assert!(out.status.success(), "[{}] {}", backend, stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "[{}]", backend);
+        pictures.push(std::fs::read(&png).unwrap());
+        let _ = std::fs::remove_file(&png);
+    }
+    assert!(pictures.windows(2).all(|p| p[0] == p[1]), "the backends draw different pictures");
+}

@@ -1,0 +1,27 @@
+@using sdk 1
+
+// game.Rect: an axis-aligned rectangle given by its top left corner and size (spec 14.18).
+
+public struct Rect {
+    public Float32 x
+    public Float32 y
+    public Float32 width
+    public Float32 height
+
+    public function Vec2 center() {
+        return Vec2(x + width / 2.0, y + height / 2.0)
+    }
+
+    public function Boolean contains(Vec2 p) {
+        return p.x >= x and p.x < x + width and p.y >= y and p.y < y + height
+    }
+
+    // whether the rectangles overlap (touching edges do not count)
+    public function Boolean intersects(&Rect o) {
+        return x < o.x + o.width and o.x < x + width and y < o.y + o.height and o.y < y + height
+    }
+
+    public function Rect moved(Vec2 by) {
+        return Rect(x + by.x, y + by.y, width, height)
+    }
+}

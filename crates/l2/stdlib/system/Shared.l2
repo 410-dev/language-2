@@ -1,0 +1,83 @@
+@using sdk 1
+
+// system.Shared, system.Weak: one value with several owners in the same thread (spec 14.17).
+//
+//     Shared[Texture] a = new Shared[Texture](new Texture("hero.png"))
+//     Shared[Texture] b = a.copyReference()       // the same texture
+//     stdio.println(a.width())                    // members are read directly
+//     a.edit((*Texture t) -> { t.scale = 2.0 })   // changes go through edit
+
+using intrinsics as intr
+
+// The value is dropped when its last owner is. `get()` (a read-only reference to the value) and
+// `copyReference()` (another owner of the same value) are provided by the compiler.
+public class Shared[T] implements Droppable {
+    protected DTVariable __handle
+
+    public Shared(T value) {
+        this.__handle = intr.sharedNew(value)
+    }
+
+    // an owner made from a weak reference's handle
+    protected Shared(DTVariable handle, Boolean upgraded) {
+        this.__handle = handle
+    }
+
+    // runs `action` on the value; using the same value from inside `action` through another
+    // reference is an IllegalStateException
+    public function void edit(Function[(*T), void] action) {
+        T value = intr.sharedTake(__handle).castTo(T)
+        try {
+            action(*value)
+        } finally {
+            intr.sharedPut(__handle, value)
+        }
+    }
+
+    // an independent copy of the value with its own owner
+    public function Shared[T] clone() {
+        return new Shared[T](this.get().clone())
+    }
+
+    // a reference that does not keep the value alive
+    public function Weak[T] weakReference() {
+        return new Weak[T](this)
+    }
+
+    // the values are equal
+    public function Boolean equals(&Shared[T] other) {
+        return this.isSameReferenceWith(other) or this.get() == other.get()
+    }
+
+    @Override
+    public function String toString() {
+        return f"{this.get()}"
+    }
+
+    @Override
+    public function void drop() {
+        T? last = intr.sharedRelease(__handle).castTo(T?)
+    }
+}
+
+public class Weak[T] {
+    protected DTVariable __handle
+
+    public Weak(&Shared[T] shared) {
+        this.__handle = intr.weakNew(shared.__handle)
+    }
+
+    // the value, or null when its last owner is gone
+    public function Shared[T]? get() {
+        DTVariable h = intr.weakUpgrade(__handle)
+        if (h.isType(Null)) {
+            return null
+        }
+        return new Shared[T](h, true)
+    }
+
+    @Override
+    public function String toString() {
+        return "Weak"
+    }
+}

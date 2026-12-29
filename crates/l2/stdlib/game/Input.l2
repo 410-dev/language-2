@@ -1,0 +1,128 @@
+@using sdk 1
+
+// game.Input: keyboard, mouse and gamepad state of the current frame, from Window.input()
+// (spec 14.18). `isDown` holds while a key is held; `isPressed` / `isReleased` hold only in the
+// frame in which it went down / up.
+
+using ffi.*
+using game.sdl.Sdl as sdl
+
+public class Input {
+    private Boolean[] keys = Boolean.array(512, true)
+    private Boolean[] pressed = Boolean.array(512, true)
+    private Boolean[] released = Boolean.array(512, true)
+    private Boolean[] buttons = Boolean.array(256, true)
+    private Boolean[] clicked = Boolean.array(256, true)
+    private Vec2 mouse = Vec2(0.0, 0.0)
+    private Float32 scrolled = 0.0
+    private Pointer[sdl.SDL_Gamepad]? pad
+
+    public function Boolean isDown(Key key) {
+        return keys[key.value()]
+    }
+
+    public function Boolean isPressed(Key key) {
+        return pressed[key.value()]
+    }
+
+    public function Boolean isReleased(Key key) {
+        return released[key.value()]
+    }
+
+    public function Vec2 mousePosition() {
+        return mouse
+    }
+
+    public function Boolean isMouseDown(MouseButton button) {
+        return buttons[button.value()]
+    }
+
+    public function Boolean isMousePressed(MouseButton button) {
+        return clicked[button.value()]
+    }
+
+    // wheel steps in this frame; positive = away from the user
+    public function Float32 wheel() {
+        return scrolled
+    }
+
+    public function Boolean hasGamepad() {
+        return pad != null
+    }
+
+    // -1 to 1 (triggers: 0 to 1); 0 without a gamepad
+    public function Float32 gamepadAxis(GamepadAxis axis) {
+        if (pad == null) {
+            return 0.0
+        }
+        Float32 v = sdl.SDL_GetGamepadAxis(pad!, axis.value()) / 32767.0.castTo(Float32)
+        return v < -1.0 ? -1.0 : v
+    }
+
+    public function Boolean isGamepadDown(GamepadButton button) {
+        return pad != null and sdl.SDL_GetGamepadButton(pad!, button.value())
+    }
+
+    // ------------------------------------------------------------------ for Window, not for games
+    public function void startFrame() {
+        pressed.fill(false)
+        released.fill(false)
+        clicked.fill(false)
+        scrolled = 0.0
+        if (pad != null and not sdl.SDL_GamepadConnected(pad!)) {
+            sdl.SDL_CloseGamepad(pad!)
+            pad = null
+        }
+    }
+
+    public function void openGamepad() {
+        if (pad != null) {
+            return
+        }
+        Int32 count = 0
+        Pointer[UInt32]? ids = sdl.SDL_GetGamepads(*count)
+        if (ids != null) {
+            if (count > 0) {
+                pad = sdl.SDL_OpenGamepad(ids.read())
+            }
+            sdl.SDL_free(Pointer[UInt8](ids.toAddress()))
+        }
+    }
+
+    public function void handle(&sdl.SDL_Event e) {
+        Int64 n = e.kind.castTo(Int64)
+        if (n == 0x300 or n == 0x301) {                    // key down / up
+            Boolean down = n == 0x300
+            Boolean repeated = e.rest[5] != 0
+            if (e.a >= 0 and e.a < 512 and not repeated) {
+                keys[e.a] = down
+                if (down) {
+                    pressed[e.a] = true
+                } else {
+                    released[e.a] = true
+                }
+            }
+        } else if (n == 0x400) {                           // mouse motion: state, x, y
+            mouse = Vec2(floatOf(e.b), floatOf(restInt(e, 0)))
+        } else if (n == 0x401 or n == 0x402) {             // mouse button down / up
+            Int32 button = e.a && 255
+            buttons[button] = n == 0x401
+            if (n == 0x401) {
+                clicked[button] = true
+            }
+            mouse = Vec2(floatOf(e.b), floatOf(restInt(e, 0)))
+        } else if (n == 0x403) {                           // wheel: x, y
+            scrolled += floatOf(e.b)
+        } else if (n == 0x653) {                           // gamepad added
+            openGamepad()
+        }
+    }
+
+    private static function Float32 floatOf(Int32 bits) {
+        return Float32.fromBytes(new Bytes(bits.toBytes().toArray()))
+    }
+
+    private static function Int32 restInt(&sdl.SDL_Event e, Int64 at) {
+        return Int32.fromBytes(new Bytes([e.rest[at], e.rest[at + 1], e.rest[at + 2], e.rest[at + 3]]), "little")
+    }
+}

@@ -12,6 +12,9 @@ pub struct Parser {
     /// skipped instead of ending the parse.
     recover: bool,
     errors: Vec<Diag>,
+    /// Where `T[n]` may be written (struct fields), and the length read last.
+    allow_fixed: bool,
+    fixed: Option<u32>,
 }
 
 type PResult<T> = Result<T, Diag>;
@@ -19,14 +22,14 @@ type PResult<T> = Result<T, Diag>;
 const DIRECTIVES: &[&str] = &["using", "runtime", "compiler", "runtimecfg"];
 
 pub fn parse_file(toks: Vec<Token>, file: u32) -> PResult<FileAst> {
-    let mut p = Parser { toks, pos: 0, file, recover: false, errors: Vec::new() };
+    let mut p = Parser { toks, pos: 0, file, recover: false, errors: Vec::new(), allow_fixed: false, fixed: None };
     p.file_ast()
 }
 
 /// Parses with error recovery: every syntax error is reported and the rest of the file is
 /// still parsed (statements, class members and items containing errors are left out).
 pub fn parse_file_recovering(toks: Vec<Token>, file: u32) -> (FileAst, Vec<Diag>) {
-    let mut p = Parser { toks, pos: 0, file, recover: true, errors: Vec::new() };
+    let mut p = Parser { toks, pos: 0, file, recover: true, errors: Vec::new(), allow_fixed: false, fixed: None };
     let f = match p.file_ast() {
         Ok(f) => f,
         Err(d) => {
@@ -196,6 +199,13 @@ impl Parser {
                     continue;
                 }
             }
+            if self.at_extern() {
+                let r = self.extern_block(&mut items);
+                if self.recovered(r)?.is_none() {
+                    self.sync_item(start);
+                }
+                continue;
+            }
             let r = if self.at(&Tok::Using) { self.using().map(Item::Using) } else { self.item() };
             match self.recovered(r)? {
                 Some(it) => items.push(it),
@@ -309,6 +319,11 @@ impl Parser {
                     self.bump();
                     m.is_default = true;
                 }
+                // contextual: `abstract` stays usable as a name
+                Tok::Ident(s) if s == "abstract" && matches!(self.peek_at(1), Tok::Class | Tok::Function | Tok::Public | Tok::Private | Tok::Protected) => {
+                    self.bump();
+                    m.is_abstract = true;
+                }
                 Tok::Ident(s) if s == "getter" && self.starts_member_after_mod() => {
                     self.bump();
                     m.getter = true;
@@ -386,6 +401,8 @@ impl Parser {
             Tok::Function => Ok(Item::Function(self.function(mods)?)),
             Tok::Class => Ok(Item::Class(self.class(mods)?)),
             Tok::Interface => Ok(Item::Interface(self.interface(mods)?)),
+            Tok::Ident(s) if s == "struct" && matches!(self.peek_at(1), Tok::Ident(_)) => Ok(Item::Class(self.struct_decl(mods, false)?)),
+            Tok::Ident(s) if s == "enum" && matches!(self.peek_at(1), Tok::Ident(_)) => Ok(Item::Class(self.enum_decl(mods)?)),
             _ => Err(self.unexpected("'function', 'class' or 'interface'")),
         }
     }
@@ -465,7 +482,7 @@ impl Parser {
             }
         }
         self.end_stmt()?;
-        Ok(FuncDecl { mods, ret, name, type_params, params, throws, body, delegate, span })
+        Ok(FuncDecl { mods, ret, name, type_params, params, throws, body, delegate, ext: None, span })
     }
 
     /// A function name, or `operator<op>` for operator overloading (spec 6.9).
@@ -505,7 +522,203 @@ impl Parser {
             }
         }
         self.expect(&Tok::LBrace)?;
-        let mut c = ClassDecl { mods, name, type_params, extends, implements, fields: Vec::new(), ctors: Vec::new(), methods: Vec::new(), span };
+        let c = ClassDecl { kind: ClassKind::Class, mods, name, type_params, extends, implements, fields: Vec::new(), ctors: Vec::new(), methods: Vec::new(), span };
+        self.class_body(c)
+    }
+
+    /// `struct Name[T] { fields, constructors, methods }` (spec 10.9). In an `extern` block the
+    /// body may be missing (an opaque type) and fields may be separated by commas.
+    fn struct_decl(&mut self, mods: Mods, in_extern: bool) -> PResult<ClassDecl> {
+        let span = self.span();
+        self.bump();
+        let name = self.ident()?;
+        let type_params = self.type_params()?;
+        if matches!(self.peek(), Tok::Extends | Tok::Implements) {
+            return Err(Diag::error(self.span(), "a struct cannot extend or implement other types"));
+        }
+        let mut c = ClassDecl { kind: ClassKind::Struct, mods, name, type_params, extends: None, implements: Vec::new(), fields: Vec::new(), ctors: Vec::new(), methods: Vec::new(), span };
+        if in_extern && !self.at(&Tok::LBrace) {
+            c.kind = ClassKind::Opaque;
+            self.end_stmt()?;
+            return Ok(c);
+        }
+        self.expect(&Tok::LBrace)?;
+        self.class_body(c)
+    }
+
+    /// `enum Name: Int32 { A, B = 5 }` (spec 10.10): a class with one `Immutable` static field per
+    /// variant, whose members are written in the language itself.
+    fn enum_decl(&mut self, mods: Mods) -> PResult<ClassDecl> {
+        let span = self.span();
+        self.bump();
+        let name = self.ident()?;
+        let mut base = "Int32".to_string();
+        if self.eat(&Tok::Colon) {
+            let bspan = self.span();
+            base = self.ident()?;
+            if crate::types::int_type_by_name(&base).is_none() {
+                return Err(Diag::error(bspan, format!("the value type of an enum must be an integer type, found '{}'", base)));
+            }
+        }
+        let ity = crate::types::int_type_by_name(&base).unwrap();
+        self.expect(&Tok::LBrace)?;
+        let mut vars: Vec<(String, i128, Span)> = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.eat(&Tok::RBrace) {
+                break;
+            }
+            let vspan = self.span();
+            let v = self.ident()?;
+            let mut value = vars.last().map(|x| x.1 + 1).unwrap_or(0);
+            if self.eat(&Tok::Assign) {
+                let neg = self.eat(&Tok::Minus);
+                match self.bump() {
+                    Tok::Int(n) => value = if neg { -(n as i128) } else { n as i128 },
+                    _ => return Err(Diag::error(vspan, format!("the value of '{}' must be an integer literal", v))),
+                }
+            }
+            if !ity.fits(value) {
+                return Err(Diag::error(vspan, format!("value {} of '{}' does not fit in {}", value, v, base)));
+            }
+            if vars.iter().any(|x| x.0 == v) {
+                return Err(Diag::error(vspan, format!("duplicate enum value '{}'", v)));
+            }
+            if let Some(o) = vars.iter().find(|x| x.1 == value) {
+                return Err(Diag::error(vspan, format!("'{}' has the same value {} as '{}'", v, value, o.0)));
+            }
+            vars.push((v, value, vspan));
+            self.skip_newlines();
+            if !self.eat(&Tok::Comma) {
+                self.skip_newlines();
+                self.expect(&Tok::RBrace)?;
+                break;
+            }
+        }
+        self.end_stmt()?;
+        if vars.is_empty() {
+            return Err(Diag::error(span, format!("enum '{}' has no values", name)));
+        }
+        let mut src = format!("class {name} {{\n private Immutable {base} enumValue\n private Immutable String enumName\n private {name}({base} v, String n) {{ this.enumValue = v\n this.enumName = n }}\n");
+        for (v, x, _) in &vars {
+            src.push_str(&format!(" public static Immutable {name} {v} = new {name}({x}, \"{v}\")\n"));
+        }
+        src.push_str(&format!(" public function {base} value() {{ return this.enumValue }}\n public function String name() {{ return this.enumName.clone() }}\n @Override\n public function String toString() {{ return this.enumName.clone() }}\n public function Int32 compareTo(&{name} other) {{ return this.enumValue.compareTo(other.enumValue) }}\n"));
+        let all: Vec<String> = vars.iter().map(|v| format!("{name}.{}", v.0)).collect();
+        src.push_str(&format!(" public static function {name}[] values() {{ return [{}] }}\n", all.join(", ")));
+        src.push_str(&format!(" public static function {name}? fromValue({base} value) {{\n"));
+        for (v, x, _) in &vars {
+            src.push_str(&format!(" if (value == {x}) {{ return {name}.{v} }}\n"));
+        }
+        src.push_str(&format!(" return null }}\n public static function {name}? fromName(&String name) {{\n"));
+        for (v, _, _) in &vars {
+            src.push_str(&format!(" if (name == \"{v}\") {{ return {name}.{v} }}\n"));
+        }
+        src.push_str(" return null }\n}\n");
+        let mut toks = crate::lexer::lex(&src, self.file)?;
+        toks.iter_mut().for_each(|t| t.span = span);
+        let mut p = Parser { toks, pos: 0, file: self.file, recover: false, errors: Vec::new(), allow_fixed: false, fixed: None };
+        let mut c = p.class(mods)?;
+        for f in &mut c.fields {
+            if let Some(v) = vars.iter().find(|v| f.mods.is_static && v.0 == f.name) {
+                f.span = v.2;
+            }
+        }
+        c.kind = ClassKind::Enum(vars.into_iter().map(|v| v.0).collect());
+        Ok(c)
+    }
+
+    // ------------------------------------------------------------------ extern blocks (spec 17)
+    fn at_extern(&self) -> bool {
+        let ext = |i: usize| matches!(self.peek_at(i), Tok::Ident(s) if s == "extern") && matches!(self.peek_at(i + 1), Tok::Str(_));
+        ext(0) || matches!(self.peek(), Tok::At(n) if n == "link")
+    }
+
+    /// `@link("SDL3") extern "C" { struct ... function ... }`
+    fn extern_block(&mut self, items: &mut Vec<Item>) -> PResult<()> {
+        let mut info = ExternInfo::default();
+        if matches!(self.peek(), Tok::At(_)) {
+            self.bump();
+            self.expect(&Tok::LParen)?;
+            while !self.at(&Tok::RParen) {
+                let sp = self.span();
+                let which = match self.bump() {
+                    Tok::Str(s) => {
+                        info.libs = [s.clone(), s.clone(), s];
+                        None
+                    }
+                    Tok::Ident(k) => match k.as_str() {
+                        "windows" => Some(0),
+                        "linux" => Some(1),
+                        "mac" => Some(2),
+                        _ => return Err(Diag::error(sp, "@link takes a library name, or windows=, linux= and mac= names")),
+                    },
+                    _ => return Err(Diag::error(sp, "@link takes a library name, or windows=, linux= and mac= names")),
+                };
+                if let Some(i) = which {
+                    self.expect(&Tok::Assign)?;
+                    match self.bump() {
+                        Tok::Str(s) => info.libs[i] = s,
+                        _ => return Err(Diag::error(sp, "expected a library name string")),
+                    }
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen)?;
+            self.skip_newlines();
+        }
+        let sp = self.span();
+        if !matches!(self.peek(), Tok::Ident(s) if s == "extern") {
+            return Err(Diag::error(sp, "@link must be followed by an extern \"C\" block"));
+        }
+        self.bump();
+        match self.bump() {
+            Tok::Str(s) if s == "C" => {}
+            _ => return Err(Diag::error(sp, "only extern \"C\" is supported")),
+        }
+        self.expect(&Tok::LBrace)?;
+        loop {
+            self.skip_newlines();
+            if self.eat(&Tok::RBrace) {
+                break;
+            }
+            let start = self.pos;
+            let r = self.extern_item(&info);
+            match self.recovered(r)? {
+                Some(it) => items.push(it),
+                None => {
+                    self.sync_stmt(start);
+                    if self.at(&Tok::Eof) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.end_stmt()
+    }
+
+    fn extern_item(&mut self, info: &ExternInfo) -> PResult<Item> {
+        match self.peek() {
+            Tok::Ident(s) if s == "struct" => {
+                let mods = Mods { access: Access::Public, ..Mods::default() };
+                Ok(Item::Class(self.struct_decl(mods, true)?))
+            }
+            Tok::Function => {
+                let mut f = self.function(Mods::default())?;
+                if f.body.is_some() || f.delegate.is_some() || !f.type_params.is_empty() || !f.throws.is_empty() {
+                    return Err(Diag::error(f.span, format!("extern function '{}' only declares its C signature", f.name)));
+                }
+                f.ext = Some(info.clone());
+                Ok(Item::Function(f))
+            }
+            _ => Err(self.unexpected("'function' or 'struct' in an extern block")),
+        }
+    }
+
+    fn class_body(&mut self, mut c: ClassDecl) -> PResult<ClassDecl> {
+        let span = c.span;
         loop {
             self.skip_newlines();
             if self.eat(&Tok::RBrace) {
@@ -540,11 +753,18 @@ impl Parser {
                 c.ctors.push(CtorDecl { mods, params, throws, body, span: mspan });
             }
             _ => {
-                let ty = self.parse_type()?;
+                self.allow_fixed = c.kind == ClassKind::Struct && !mods.is_static;
+                self.fixed = None;
+                let ty = self.parse_type();
+                self.allow_fixed = false;
+                let ty = ty?;
+                let fixed = self.fixed.take();
                 let name = self.ident()?;
                 let init = if self.eat(&Tok::Assign) { Some(self.expr()?) } else { None };
-                self.end_stmt()?;
-                c.fields.push(FieldDecl { mods, ty, name, init, span: mspan });
+                if !(c.kind == ClassKind::Struct && self.eat(&Tok::Comma)) {
+                    self.end_stmt()?;
+                }
+                c.fields.push(FieldDecl { mods, ty, name, init, fixed, span: mspan });
             }
         }
         Ok(())
@@ -606,6 +826,19 @@ impl Parser {
                 self.bump();
                 self.bump();
                 t = TypeExpr::Array(Box::new(t));
+            } else if self.at(&Tok::LBracket) && matches!(self.peek_at(1), Tok::Int(_)) {
+                let sp = self.span();
+                self.bump();
+                let Tok::Int(n) = self.bump() else { unreachable!() };
+                self.expect(&Tok::RBracket)?;
+                if !self.allow_fixed || self.fixed.is_some() || !matches!(t, TypeExpr::Named { .. }) {
+                    return Err(Diag::error(sp, "a fixed-length array type T[n] can only be the type of a struct field"));
+                }
+                if n == 0 || n > 1 << 24 {
+                    return Err(Diag::error(sp, "the length of a fixed-length array must be between 1 and 16777216"));
+                }
+                self.fixed = Some(n as u32);
+                t = TypeExpr::Array(Box::new(t));
             } else if self.at(&Tok::Question) {
                 self.bump();
                 t = TypeExpr::Nullable(Box::new(t));
@@ -656,7 +889,7 @@ impl Parser {
                     name.push_str(&self.ident()?);
                 }
                 let mut args = Vec::new();
-                if self.at(&Tok::LBracket) && self.peek_at(1) != &Tok::RBracket {
+                if self.at(&Tok::LBracket) && !matches!(self.peek_at(1), Tok::RBracket | Tok::Int(_)) {
                     self.bump();
                     while !self.at(&Tok::RBracket) {
                         args.push(self.parse_type()?);
@@ -713,6 +946,9 @@ impl Parser {
 
     fn stmt(&mut self) -> PResult<Stmt> {
         let span = self.span();
+        if let (Tok::Ident(_), Tok::LBracket, Tok::Int(_), Tok::RBracket, Tok::Ident(_)) = (self.peek(), self.peek_at(1), self.peek_at(2), self.peek_at(3), self.peek_at(4)) {
+            return Err(Diag::error(span, "a fixed-length array type T[n] can only be the type of a struct field"));
+        }
         let kind = match self.peek().clone() {
             Tok::LBrace => {
                 let b = self.block()?;
@@ -1295,7 +1531,7 @@ impl Parser {
     /// Parses an expression embedded in an f-string.
     fn sub_expr(&self, src: &str, at: Span) -> PResult<Expr> {
         let toks = lex_at(src, self.file, at.line, at.col)?;
-        let mut sub = Parser { toks, pos: 0, file: self.file, recover: false, errors: Vec::new() };
+        let mut sub = Parser { toks, pos: 0, file: self.file, recover: false, errors: Vec::new(), allow_fixed: false, fixed: None };
         let e = sub.expr()?;
         sub.skip_newlines();
         if !sub.at(&Tok::Eof) {

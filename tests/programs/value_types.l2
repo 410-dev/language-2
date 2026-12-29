@@ -1,0 +1,237 @@
+@using sdk 1
+
+// Structs, enums, abstract classes and value keys (spec 4.6, 7.3, 10.9, 10.10, 10.11).
+using stdio as stdio
+
+public struct Vec2 {
+    public Float32 x
+    public Float32 y
+
+    public function Vec2 operator+(&Vec2 o) {
+        return Vec2(x + o.x, y + o.y)
+    }
+
+    public function void scale(Float32 k) {
+        x *= k
+        y *= k
+    }
+
+    public function Float32 dot(&Vec2 o) {
+        return x * o.x + y * o.y
+    }
+}
+
+public enum Direction {
+    UP, DOWN,
+    LEFT, RIGHT
+}
+
+public enum Key: UInt8 { ESCAPE = 41, SPACE = 44, NEXT }
+
+public struct Tile {
+    public Int32 kind = 7
+    public Direction facing
+    public Vec2 offset
+    public UInt8[4] rgba
+    public Boolean solid
+}
+
+public struct Named {
+    public Int64 id
+
+    public Named(Int64 id) {
+        this.id = id * 10
+    }
+}
+
+public struct Pair[A, B] {
+    public A first
+    public B second
+}
+
+public abstract class Entity {
+    protected Vec2 pos = Vec2(0.0, 0.0)
+
+    public abstract function void update(Float32 dt)
+
+    public abstract function String name()
+
+    public function Vec2 position() {
+        return pos
+    }
+}
+
+public abstract class Moving extends Entity {
+    protected Vec2 velocity = Vec2(2.0, 4.0)
+
+    @Override
+    public function void update(Float32 dt) {
+        Vec2 step = velocity
+        step.scale(dt)
+        pos = pos + step
+    }
+}
+
+public class Ball extends Moving {
+    @Override
+    public function String name() {
+        return "ball"
+    }
+}
+
+public class Body {
+    private getter Vec2 at = Vec2(5.0, 6.0)
+    public Vec2? target
+}
+
+public class Id {
+    public Int64 n
+    public String note
+
+    public Id(Int64 n, String note) {
+        this.n = n
+        this.note = note
+    }
+
+    @Override
+    public function Boolean equals(&Id o) {
+        return n == o.n
+    }
+
+    @Override
+    public function Int64 hash() {
+        return n % 2
+    }
+}
+
+public class Plain {
+    public String a = "k"
+    public Int64[] xs = [1, 2]
+}
+
+function String describe(Direction d) {
+    switch (d) {
+        case Direction.UP:
+            return "up"
+        case Direction.DOWN:
+            return "down"
+        case Direction.LEFT:
+            return "left"
+        case Direction.RIGHT:
+            return "right"
+    }
+}
+
+function Vec2 moved(Vec2 v) {
+    v.x = 100.0
+    return v
+}
+
+function void bump(*Vec2 v) {
+    v.y += 1.0
+}
+
+function void main() {
+    // copies
+    Vec2 a = Vec2(1.0, 2.0)
+    Vec2 b = a
+    b.x += 3.0
+    stdio.println(f"{a} {b} {a == b} {a == Vec2(1.0, 2.0)} {a.dot(b)}")
+    stdio.println(f"{moved(a)} {a}")
+    bump(*a)
+    stdio.println(a)
+    Vec2[] vs = Vec2.array(3)
+    vs[0].x = 9.0
+    vs[1] = a
+    a.x = -1.0
+    Vec2 first = vs.first()
+    first.y = 77.0
+    stdio.println(f"{vs} {first}")
+    vs.fill(a)
+    vs[0].x = 5.0
+    stdio.println(vs)
+    Body body = new Body()
+    Vec2 at = body.at()
+    at.x = 0.0
+    stdio.println(f"{body.at()} {at} {body.target == null}")
+    body.target = at
+    at.y = 1.0
+    stdio.println(body.target!)
+    Function[(), Vec2] get = move () -> a
+    a.y = 0.5
+    stdio.println(f"{get.run()} {a}")
+    DTVariable any = a
+    a.x = 42.0
+    stdio.println(f"{any} {any.isType(Vec2)} {any.castTo(Vec2).x}")
+
+    // zero values, fixed-length arrays, generic structs
+    Tile t = Tile()
+    stdio.println(t)
+    Tile u = t
+    u.rgba[2] = 255
+    u.rgba = [1, 2, 3, 4]
+    stdio.println(f"{t.rgba} {u.rgba} {u.rgba.length()}")
+    try {
+        u.rgba = [1, 2]
+    } catch (IllegalArgumentException e) {
+        stdio.println(e.getMessage())
+    }
+    try {
+        u.rgba.add(1)
+    } catch (UnsupportedOperationException e) {
+        stdio.println(e.getMessage())
+    }
+    stdio.println(Named(4))
+    Pair[Int32, Float64] p = Pair[Int32, Float64](1, 2.5)
+    stdio.println(p.first + p.second)
+
+    // enums
+    for (d in Direction.values()) {
+        stdio.print(f"{d}={d.value()}:{describe(d)} ")
+    }
+    stdio.println("")
+    Direction d = Direction.LEFT
+    Direction same = d
+    stdio.println(f"{d == same} {d == Direction.UP} {d > Direction.UP} {d.name()} {Direction.fromValue(3)} {Direction.fromValue(9)} {Direction.fromName("DOWN")!}")
+    stdio.println(f"{Key.NEXT.value()} {Key.fromValue(44)!}")
+    switch (d as v) {
+        case v == Direction.UP:
+            stdio.println("up")
+        case Direction.LEFT:
+            stdio.println("left")
+            fallthrough
+        default:
+            stdio.println("default")
+    }
+
+    // abstract classes
+    Entity[] es = Entity.array()
+    es.add(new Ball())
+    for (e in es) {
+        e.update(0.5)
+        stdio.println(f"{e.name()} {e.position()}")
+    }
+
+    // keys
+    Dictionary[Vec2, String] tiles = {}
+    tiles[Vec2(1.0, 2.0)] = "wall"
+    tiles[Vec2(1.0, 2.0)] = "door"
+    stdio.println(f"{tiles[Vec2(1.0, 2.0)]} {tiles.length()} {tiles.containsKey(Vec2(2.0, 1.0))}")
+    Dictionary[Direction, Int64] score = {Direction.UP: 1, Direction.DOWN: 2}
+    score[Direction.UP] += 10
+    stdio.println(f"{score} {score[Direction.UP]}")
+    Dictionary[Id, String] ids = {}
+    ids[new Id(1, "a")] = "one"
+    ids[new Id(3, "b")] = "three"
+    ids[new Id(5, "c")] = "five"
+    ids[new Id(1, "other")] = "uno"
+    stdio.println(f"{ids.length()} {ids[new Id(1, "x")]} {ids[new Id(5, "x")]}")
+    ids.remove(new Id(1, "x"))
+    stdio.println(f"{ids[new Id(3, "x")]} {ids[new Id(5, "x")]} {ids.containsKey(new Id(1, "x"))}")
+    Dictionary[Id, String] copy = ids.clone()
+    copy[new Id(3, "")] = "tres"
+    stdio.println(f"{ids[new Id(3, "")]} {copy[new Id(3, "")]} {ids == copy}")
+    Dictionary[Plain, Int64] plain = {}
+    plain[new Plain()] = 5
+    stdio.println(plain[new Plain()])
+}

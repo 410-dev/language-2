@@ -98,6 +98,12 @@ fn compile(path: &Path, quiet: bool) -> Result<driver::Compilation, ExitCode> {
     }
 }
 
+/// Runs a program on the main thread with a large stack: window systems (macOS, GTK) only work
+/// on the main thread, whose own stack is too small for deep recursion in the interpreters.
+fn on_main_with_big_stack<F: FnOnce() -> i32>(f: F) -> i32 {
+    stacker::grow(1 << 30, || std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(101))
+}
+
 fn with_big_stack<F: FnOnce() -> i32 + Send + 'static>(f: F) -> i32 {
     std::thread::Builder::new().stack_size(1 << 30).spawn(f).unwrap().join().unwrap_or(101)
 }
@@ -221,8 +227,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             match backend {
-                Backend::Interpreter => exit(with_big_stack(move || l2::interp::run(&p, prog_args))),
-                Backend::Bytecode => exit(with_big_stack(move || l2::vm::run(&p, prog_args))),
+                Backend::Interpreter => exit(on_main_with_big_stack(move || l2::interp::run(&p, prog_args))),
+                Backend::Bytecode => exit(on_main_with_big_stack(move || l2::vm::run(&p, prog_args))),
                 Backend::Compiler => run_native(&p, &path, prog_args, o.opt_level, o.targets.first().copied()),
             }
         }

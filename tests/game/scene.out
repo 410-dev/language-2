@@ -1,0 +1,8 @@
+Texture(32 x 32) Texture(32 x 32) Sound 320x200
+0 false false false false Vec2(x=0.0, y=0.0) 0.0 true true
+1 true true false true Vec2(x=50.5, y=0.0) 2.0 true true
+2 false false true false Vec2(x=50.5, y=0.0) 0.0 true true
+3 false false false false Vec2(x=50.5, y=0.0) 0.0 true false
+true
+missing file
+not an image

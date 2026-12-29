@@ -1,0 +1,3 @@
+// error: opaque struct 'FILE' cannot be instantiated
+extern "C" { struct FILE }
+function void main() { FILE f = FILE() }

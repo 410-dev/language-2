@@ -1,0 +1,7 @@
+// error: field 'hp' belongs to a Shared value; change it inside edit
+using system.*
+public class Enemy { public Int64 hp = 100 }
+function void main() {
+    Shared[Enemy] e = new Shared[Enemy](new Enemy())
+    e.hp -= 10
+}

@@ -15,6 +15,7 @@ mod fs;
 mod net;
 mod proc;
 pub mod regex;
+pub mod shared;
 pub mod thread;
 mod time;
 
@@ -244,6 +245,31 @@ sys_ops! {
     atomicAdd = "HI>I",
     atomicSwap = "HI>I",
     atomicCas = "HII>B",
+
+    // ---------------- shared ownership (spec 14.17)
+    sharedNew = "D>H",
+    // takes the value out for an edit; puts it back
+    sharedTake = "H>D",
+    sharedPut = "HD>V",
+    // gives up one ownership; the value when it was the last
+    sharedRelease = "H>D",
+    weakNew = "H>H",
+    // a new owner, or null when the value is gone
+    weakUpgrade = "H>D",
+
+    // ---------------- C memory (spec 17); layouts are ffi type codes
+    ffiRead = "IS>D",
+    ffiWrite = "ISD>V",
+    ffiSize = "S>I",
+    ffiReadString = "I>S",
+    ffiReadBytes = "II>Y",
+    ffiWriteBytes = "IY>V",
+    ffiAlloc = "I>I",
+    ffiFree = "I>V",
+
+    // ---------------- fonts: font file bytes; text and size to width, height, RGBA pixels
+    fontNew = "Y>H",
+    fontRender = "HSF>(IIY)",
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -298,6 +324,9 @@ pub enum Resource {
     Channel(Arc<thread::Chan>),
     Mutex(Arc<thread::MutexState>),
     Atomic(Arc<std::sync::atomic::AtomicI64>),
+    Shared(Arc<shared::SharedState>),
+    Weak(Arc<shared::SharedState>),
+    Font(Box<fontdue::Font>),
 }
 
 pub(crate) fn handle(kind: &'static str, r: Resource) -> Value {
@@ -307,13 +336,13 @@ pub(crate) fn handle(kind: &'static str, r: Resource) -> Value {
 // ---------------------------------------------------------------------------------------------
 // argument helpers
 
-pub(crate) struct Args<'a>(&'a [Value]);
+pub struct Args<'a>(&'a [Value]);
 
 impl<'a> Args<'a> {
-    fn v(&self, i: usize) -> Value {
+    pub(crate) fn v(&self, i: usize) -> Value {
         self.0.get(i).map(|v| v.deref()).unwrap_or(Value::Null)
     }
-    fn str(&self, i: usize) -> String {
+    pub(crate) fn str(&self, i: usize) -> String {
         match self.v(i) {
             Value::Str(s) => s.to_string(),
             _ => String::new(),
@@ -325,7 +354,7 @@ impl<'a> Args<'a> {
             _ => None,
         }
     }
-    fn int(&self, i: usize) -> i64 {
+    pub(crate) fn int(&self, i: usize) -> i64 {
         match self.v(i) {
             Value::Int(_, x) => x as i64,
             Value::Float(_, f) => f as i64,
@@ -335,7 +364,7 @@ impl<'a> Args<'a> {
     fn bool(&self, i: usize) -> bool {
         matches!(self.v(i), Value::Bool(true))
     }
-    fn bytes<H: Host>(&self, i: usize, h: &mut H) -> Result<Vec<u8>, H::Err> {
+    pub(crate) fn bytes<H: Host>(&self, i: usize, h: &mut H) -> Result<Vec<u8>, H::Err> {
         match self.0.get(i).map(|v| v.deref()) {
             Some(Value::Array(a)) => match a.items.bytes() {
                 Some(b) => Ok(b.into_owned()),
@@ -385,7 +414,7 @@ impl<'a> Args<'a> {
             _ => Vec::new(),
         }
     }
-    fn handle<H: Host>(&self, i: usize, h: &mut H) -> Result<Arc<Handle>, H::Err> {
+    pub(crate) fn handle<H: Host>(&self, i: usize, h: &mut H) -> Result<Arc<Handle>, H::Err> {
         match self.v(i) {
             Value::Handle(x) => Ok(x),
             Value::Null => Err(h.throw(ExcKind::NullPointer, "resource handle is Null".into())),
@@ -478,6 +507,9 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
         threadSpawn | threadCurrent | threadCount | threadId | threadName | threadJoin | threadIsAlive | promiseNew | promiseComplete | promiseFail | promiseAwait | promiseWait | promiseState | chanNew | chanSend
         | chanReceive | chanClose | chanIsClosed | chanLength | mutexNew | mutexLock | mutexUnlock | mutexGet | mutexSet | atomicNew | atomicGet | atomicSet | atomicAdd | atomicSwap | atomicCas => thread::call(op, &a, h),
         timeNowMillis | timeMonotonicNanos | timeFields | timeFromFields | timeAddCalendar | timeFormat | timeParse | durationString | tzLocalName | tzAvailable | tzValid | tzOffset | tzOffsetOf | tzAbbreviation => time::call(op, &a, h),
+        sharedNew | sharedTake | sharedPut | sharedRelease | weakNew | weakUpgrade => shared::call(op, &a, h),
+        ffiRead | ffiWrite | ffiSize | ffiReadString | ffiReadBytes | ffiWriteBytes | ffiAlloc | ffiFree => crate::ffi::memory(op, &a, h),
+        fontNew | fontRender => crate::font::call(op, &a, h),
         _ => crypto::call(op, &a, h),
     }
 }

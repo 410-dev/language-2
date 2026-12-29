@@ -1,0 +1,23 @@
+@using sdk 1
+using stdio as stdio
+using system.*
+public enum Mode { SLOW, FAST }
+public struct P { public Int64 x, public Mode mode }
+public class Holder {
+    public static Immutable Mode start = Mode.FAST
+}
+function void main() {
+    P p = P(5, Mode.SLOW)
+    Dictionary[P, Int64] d = {}
+    d[p] = 3
+    Promise[Int64] r = Promise.run(move () -> {
+        return d[P(5, Mode.SLOW)] + p.x + (Holder.start == Mode.FAST ? 100 : 0) + (p.mode == Mode.SLOW ? 1000 : 0)
+    })
+    stdio.println(r.await())
+    Shared[P] s = new Shared[P](p)
+    try {
+        Thread.start(move () -> { stdio.println(s.x) })
+    } catch (IllegalArgumentException e) {
+        stdio.println(e.getMessage())
+    }
+}

@@ -1,0 +1,237 @@
+@using sdk 1
+
+// game.Window: a window with 2D drawing and input (spec 14.18).
+//
+//     Window win = new Window("Pong", 800, 600)
+//     for (; win.isOpen();) {
+//         Float32 dt = win.beginFrame()
+//         win.clear(Color.BLACK)
+//         ...
+//         win.endFrame()
+//     }
+
+using ffi.*
+using system.System
+using game.sdl.Sdl as sdl
+
+public class Window implements Droppable {
+    private Pointer[sdl.SDL_Window] window
+    private Pointer[sdl.SDL_Renderer] renderer
+    private Boolean open = true
+    private Boolean fullscreen = false
+    private Input state = new Input()
+    private Int64 frameStart = 0
+    private Int64 frameNanos = 0
+    // rendered texts by content, for drawText with a Font
+    private Dictionary[String, Texture] texts = {}
+
+    public Window(&String title, Int64 width, Int64 height) {
+        if (not sdl.SDL_InitSubSystem(0x20)) {
+            throw sdl.failure("cannot use the display")
+        }
+        Pointer[sdl.SDL_Window]? w = sdl.SDL_CreateWindow(title, width.castTo(Int32), height.castTo(Int32), 0)
+        if (w == null) {
+            throw sdl.failure("cannot open a window")
+        }
+        Pointer[sdl.SDL_Renderer]? r = sdl.SDL_CreateRenderer(w, null)
+        if (r == null) {
+            throw sdl.failure("cannot draw in the window")
+        }
+        this.window = w
+        this.renderer = r
+        sdl.SDL_SetRenderVSync(r, 1)
+        sdl.SDL_SetRenderDrawBlendMode(r, 1)
+        if (sdl.SDL_InitSubSystem(0x2000)) {
+            state.openGamepad()
+        }
+    }
+
+    // ------------------------------------------------------------------ frames
+    public function Boolean isOpen() {
+        return open
+    }
+
+    // ends the game loop after the current frame
+    public function void close() {
+        open = false
+    }
+
+    // handles input and returns the time since the last frame in seconds (0 in the first frame,
+    // at most 0.25 so that a pause does not make everything jump)
+    public function Float32 beginFrame() {
+        Int64 now = System.nanoTime()
+        Int64 passed = frameStart == 0 ? 0 : now - frameStart
+        frameStart = now
+        state.startFrame()
+        sdl.SDL_Event e = sdl.SDL_Event()
+        for (; sdl.SDL_PollEvent(*e);) {
+            if (e.kind == 0x100 or e.kind == 0x210) {
+                open = false
+            } else {
+                state.handle(e)
+            }
+        }
+        Float64 seconds = passed / 1000000000.0
+        return (seconds > 0.25 ? 0.25 : seconds).castTo(Float32)
+    }
+
+    // shows what was drawn since beginFrame()
+    public function void endFrame() {
+        sdl.SDL_RenderPresent(renderer)
+        if (frameNanos > 0) {
+            Int64 left = frameNanos - (System.nanoTime() - frameStart)
+            if (left > 0) {
+                System.sleep(left / 1000000)
+            }
+        }
+    }
+
+    // at most `fps` frames per second; 0 = only the display's own limit
+    public function void setFrameLimit(Int64 fps) {
+        frameNanos = fps > 0 ? 1000000000 / fps : 0
+    }
+
+    public function &Input input() {
+        return &this.state
+    }
+
+    // ------------------------------------------------------------------ window
+    public function void setTitle(&String title) {
+        sdl.SDL_SetWindowTitle(window, title)
+    }
+
+    public function void setFullscreen(Boolean on) {
+        fullscreen = on
+        sdl.SDL_SetWindowFullscreen(window, on)
+    }
+
+    public function Boolean isFullscreen() {
+        return fullscreen
+    }
+
+    public function Int64 width() {
+        w, h = size()
+        return w
+    }
+
+    public function Int64 height() {
+        w, h = size()
+        return h
+    }
+
+    private function (Int64, Int64) size() {
+        Int32 w = 0
+        Int32 h = 0
+        sdl.SDL_GetRenderOutputSize(renderer, *w, *h)
+        return w, h
+    }
+
+    // writes the picture drawn so far to a PNG file (call it before endFrame())
+    public function void saveScreenshot(&String path) {
+        Pointer[sdl.SDL_Surface]? s = sdl.SDL_RenderReadPixels(renderer, null)
+        if (s == null) {
+            throw sdl.failure("cannot read the picture")
+        }
+        Boolean ok = sdl.SDL_SavePNG(s, path)
+        sdl.SDL_DestroySurface(s)
+        if (not ok) {
+            throw sdl.failure(f"cannot write {path}")
+        }
+    }
+
+    // ------------------------------------------------------------------ drawing
+    private function void use(Color c) {
+        sdl.SDL_SetRenderDrawColor(renderer, c.red, c.green, c.blue, c.alpha)
+    }
+
+    public function void clear(Color color) {
+        use(color)
+        sdl.SDL_RenderClear(renderer)
+    }
+
+    public function void drawLine(Vec2 from, Vec2 to, Color color) {
+        use(color)
+        sdl.SDL_RenderLine(renderer, from.x, from.y, to.x, to.y)
+    }
+
+    public function void drawRect(Rect rect, Color color) {
+        use(color)
+        sdl.SDL_RenderRect(renderer, rect)
+    }
+
+    public function void fillRect(Rect rect, Color color) {
+        use(color)
+        sdl.SDL_RenderFillRect(renderer, rect)
+    }
+
+    // many rectangles of one color at once
+    public function void fillRects(&Rect[] rects, Color color) {
+        use(color)
+        sdl.SDL_RenderFillRects(renderer, rects, rects.length().castTo(Int32))
+    }
+
+    public function void fillCircle(Vec2 center, Float32 radius, Color color) {
+        Rect[] rows = Rect.array()
+        for (Float32 y = -radius + 0.5; y < radius; y += 1.0) {
+            Float32 half = (radius * radius - y * y).squareRoot()
+            rows.add(Rect(center.x - half, center.y + y - 0.5, half * 2.0, 1.0))
+        }
+        fillRects(rows, color)
+    }
+
+    // the whole image with its top left corner at `position`
+    public function void draw(&Texture texture, Vec2 position) {
+        Float32 w = texture.width().castTo(Float32)
+        Float32 h = texture.height().castTo(Float32)
+        draw(texture, Rect(0.0, 0.0, w, h), Rect(position.x, position.y, w, h), 0.0, Color.WHITE)
+    }
+
+    // the part `source` of the image (a sprite of a sheet) scaled into `target`
+    public function void draw(&Texture texture, Rect source, Rect target) {
+        draw(texture, source, target, 0.0, Color.WHITE)
+    }
+
+    // also turned clockwise around the center of `target`, with colors multiplied by `tint`
+    public function void draw(&Texture texture, Rect source, Rect target, Float64 degrees, Color tint) {
+        Pointer[sdl.SDL_Texture] image = texture.imageFor(renderer)
+        sdl.SDL_SetTextureColorMod(image, tint.red, tint.green, tint.blue)
+        sdl.SDL_SetTextureAlphaMod(image, tint.alpha)
+        sdl.SDL_RenderTextureRotated(renderer, image, source, target, degrees, null, 0)
+    }
+
+    // small built-in letters (ASCII only, 8 pixels times `scale`)
+    public function void drawText(&String text, Vec2 position, Float32 scale, Color color) {
+        use(color)
+        sdl.SDL_SetRenderScale(renderer, scale, scale)
+        sdl.SDL_RenderDebugText(renderer, position.x / scale, position.y / scale, text)
+        sdl.SDL_SetRenderScale(renderer, 1.0, 1.0)
+    }
+
+    public function void drawText(&Font font, &String text, Vec2 position, Color color) {
+        if (text.isEmpty()) {
+            return
+        }
+        String key = f"{font} {text}"
+        if (not texts.containsKey(key)) {
+            if (texts.length() >= 256) {
+                texts = {}
+            }
+            texts[key.clone()] = font.render(text)
+        }
+        &Texture t = texts[key]
+        Float32 w = t.width().castTo(Float32)
+        Float32 h = t.height().castTo(Float32)
+        draw(t, Rect(0.0, 0.0, w, h), Rect(position.x, position.y, w, h), 0.0, color)
+    }
+
+    @Override
+    public function void drop() {
+        sdl.SDL_DestroyRenderer(renderer)
+        sdl.SDL_DestroyWindow(window)
+    }
+
+    @Override
+    public function String toString() {
+        return "Window"
+    }
+}

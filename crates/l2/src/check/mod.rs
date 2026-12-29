@@ -2,6 +2,9 @@
 //! instantiation (monomorphisation) and lowering to HIR.
 
 mod arrays;
+mod external;
+mod shared;
+mod values;
 mod expr;
 pub mod ide;
 mod members;
@@ -103,6 +106,8 @@ pub struct FieldMeta {
     pub owner: ClassId,
     pub has_setter: bool,
     pub copied: bool,
+    /// Length of a `T[n]` struct field.
+    pub fixed: Option<u32>,
     pub span: Span,
 }
 
@@ -128,6 +133,8 @@ pub struct ClassMeta<'a> {
     pub generic_decls: Vec<&'a ast::FuncDecl>,
     /// `json[...]` fields including inherited ones (spec 10.8).
     pub json_fields: Vec<JsonField>,
+    /// Abstract methods without an implementation so far, including inherited ones.
+    pub abstracts: Vec<(SelectorId, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,10 +157,14 @@ pub struct IfaceMeta<'a> {
 
 pub enum JobKind<'a> {
     Func(&'a ast::FuncDecl),
+    /// An `extern` function: calls the C function with this description (l2_runtime::ffi).
+    Extern(String),
     Ctor(Option<&'a ast::CtorDecl>),
     Getter(u32),
     Setter(u32, bool),
     Delegate(FuncId),
+    /// Generated struct constructor: all fields zero (`true`), or one parameter per field.
+    StructCtor(bool),
     /// `__toJson()`: the `json[encode]` fields as a Dictionary.
     JsonEncode,
     /// `__fromJson(value)`: a new object (made with this constructor) from a JSON object.
@@ -268,6 +279,10 @@ pub struct Checker<'a> {
     /// Package of the entry file: empty for programs; editor tooling also checks modules of a
     /// package on their own.
     pub entry_package: String,
+    /// Key types of the Dictionary types in use (checked once all classes are built).
+    pub dict_keys: Vec<(Type, Span)>,
+    /// The members of an enum are being declared (generated code, valid in every memory mode).
+    pub in_enum: bool,
 }
 
 pub struct CheckOutput {
@@ -308,6 +323,8 @@ pub fn check_program(files: &[ast::FileAst], module_names: &[String], entry: usi
         deferred: Vec::new(),
         ide: None,
         entry_package: String::new(),
+        dict_keys: Vec::new(),
+        in_enum: false,
     };
     c.run(module_names, entry, stdlib);
     let errors: Vec<Diag> = c.diags.drain(..).collect();
@@ -369,6 +386,8 @@ pub fn check_program_ide(files: &[ast::FileAst], module_names: &[String], entry:
         deferred: Vec::new(),
         ide: Some(Box::new(rec)),
         entry_package: entry_package.to_string(),
+        dict_keys: Vec::new(),
+        in_enum: false,
     };
     c.run(module_names, entry, stdlib);
     let speculative = c.ide_check_generics();
@@ -522,6 +541,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.process_queue();
+        self.check_dict_keys();
     }
 
     pub fn process_queue(&mut self) {
@@ -854,7 +874,7 @@ impl<'a> Checker<'a> {
                 self.err(p.span, "parameters cannot have type void");
             }
             // the standard library is always ownership-mode code (spec 9.1)
-            if self.config.memory == MemoryMode::Manual && matches!(t, Type::Ref(..)) && !self.modules[module].is_stdlib {
+            if self.config.memory == MemoryMode::Manual && matches!(t, Type::Ref(..)) && !self.modules[module].is_stdlib && !self.in_enum {
                 self.err(p.span, "'&' and '*' references cannot be used with MemoryManagement=manual");
             }
             tys.push(t);
@@ -864,6 +884,10 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_function(&mut self, mi: usize, d: &'a ast::FuncDecl) {
+        if let Some(x) = &d.ext {
+            self.declare_extern(mi, d, x);
+            return;
+        }
         if d.body.is_none() {
             self.err(d.span, format!("function '{}' has no body", d.name));
             return;
@@ -1111,6 +1135,9 @@ impl<'a> Checker<'a> {
                             2 => {
                                 let k = self.resolve_type(&args[0], module, subst);
                                 let v = self.resolve_type(&args[1], module, subst);
+                                if matches!(k.non_null(), Type::Class(_)) && !self.dict_keys.iter().any(|x| x.0 == k) {
+                                    self.dict_keys.push((k.clone(), *span));
+                                }
                                 Type::Dict(Box::new(k), Box::new(v))
                             }
                             _ => {
@@ -1300,6 +1327,7 @@ impl<'a> Checker<'a> {
             equals_fn: None,
             to_string_fn: None,
             compare_fn: None,
+            hash_fn: None,
             to_json_fn: None,
             from_json_fn: None,
             needs_drop: false,
@@ -1320,6 +1348,7 @@ impl<'a> Checker<'a> {
             own_field_start: 0,
             generic_decls: Vec::new(),
             json_fields: Vec::new(),
+            abstracts: Vec::new(),
         });
         self.class_inst.insert(key, id);
         self.build_class(id, decl, module, subst);
@@ -1327,6 +1356,12 @@ impl<'a> Checker<'a> {
     }
 
     fn build_class(&mut self, id: ClassId, decl: &'a ast::ClassDecl, module: usize, subst: Rc<Subst>) {
+        let outer = std::mem::replace(&mut self.in_enum, matches!(decl.kind, ast::ClassKind::Enum(_)));
+        self.build_class_inner(id, decl, module, subst);
+        self.in_enum = outer;
+    }
+
+    fn build_class_inner(&mut self, id: ClassId, decl: &'a ast::ClassDecl, module: usize, subst: Rc<Subst>) {
         let wrap = self.modules[module].wrap;
         let cname = self.classes[id as usize].name.clone();
         // parent
@@ -1348,6 +1383,9 @@ impl<'a> Checker<'a> {
                         3 => {
                             self.err(decl.span, format!("cyclic inheritance involving '{}'", cname));
                             self.deferred.retain(|(c, _)| *c != pc);
+                        }
+                        _ if self.cmeta[pc as usize].decl.map(|d| d.kind != ast::ClassKind::Class).unwrap_or(false) => {
+                            self.err(decl.span, format!("class '{}' cannot extend a struct or enum", cname));
                         }
                         _ => parent = Some(pc),
                     }
@@ -1392,6 +1430,9 @@ impl<'a> Checker<'a> {
             if ty == Type::Void {
                 self.err(f.span, "fields cannot have type void");
             }
+            if decl.kind == ast::ClassKind::Struct && !f.mods.is_static {
+                self.check_struct_field(&ty, f, &cname);
+            }
             if f.mods.setter.is_some() && f.mods.immutable {
                 self.err(f.span, "'setter' cannot be combined with 'Immutable'");
             }
@@ -1424,14 +1465,21 @@ impl<'a> Checker<'a> {
             }
             let field_copied = f.mods.copied && !ty.is_copy();
             fields.push(FieldInfo { name: f.name.clone(), ty, immutable: f.mods.immutable });
-            fmeta.push(FieldMeta { access: f.mods.access, immutable: f.mods.immutable, owner: id, has_setter: f.mods.setter.is_some(), copied: field_copied, span: f.span });
+            fmeta.push(FieldMeta { access: f.mods.access, immutable: f.mods.immutable, owner: id, has_setter: f.mods.setter.is_some(), copied: field_copied, fixed: f.fixed, span: f.span });
         }
         self.classes[id as usize].fields = fields.clone();
         self.cmeta[id as usize].fields = fmeta;
 
         // methods
         let mut methods: Vec<MethodInfo> = Vec::new();
+        let is_abstract = decl.mods.is_abstract;
+        let mut abstracts: Vec<(SelectorId, String)> = parent.map(|p| self.cmeta[p as usize].abstracts.clone()).unwrap_or_default();
         for m in &decl.methods {
+            if m.mods.is_abstract && (!is_abstract || m.mods.is_static || m.mods.access == Access::Private || m.body.is_some() || m.delegate.is_some() || !m.type_params.is_empty()) {
+                let why = if !is_abstract { "is only allowed in an abstract class" } else { "cannot be static, private or generic, or have a body" };
+                self.err(m.span, format!("abstract method '{}' {}", m.name, why));
+                continue;
+            }
             if !m.type_params.is_empty() || has_wildcard(&m.params) {
                 // generic method: instantiated per type arguments at call sites (non-virtual)
                 if m.mods.annotations.iter().any(|a| a == "Override") {
@@ -1472,6 +1520,30 @@ impl<'a> Checker<'a> {
                 self.err(m.span, format!("method '{}' is already defined with the same parameter types", m.name));
             }
             let sig = FuncSig { name: m.name.clone(), params: params.clone(), param_names: names.clone(), ret: ret.clone(), throws: throws.clone() };
+            if m.mods.is_abstract {
+                let selector = self.selector(&m.name, &params, &ret);
+                methods.push(MethodInfo {
+                    name: m.name.clone(),
+                    func: None,
+                    params,
+                    param_names: names,
+                    ret,
+                    throws,
+                    is_static: false,
+                    access: m.mods.access,
+                    selector: Some(selector),
+                    owner: Owner::Class(id),
+                    is_default: false,
+                    overrides: m.mods.annotations.iter().any(|a| a == "Override"),
+                    span: m.span,
+                    generic: None,
+                });
+                vtable.remove(&selector);
+                if !abstracts.iter().any(|a| a.0 == selector) {
+                    abstracts.push((selector, m.name.clone()));
+                }
+                continue;
+            }
             let kind = if is_static { FuncKind::Free } else { FuncKind::Method };
             let fid = self.new_func(format!("{}.{}", cname, m.name), kind, sig, wrap, if is_static { None } else { Some(id) }, m.span);
             if m.body.is_none() && m.delegate.is_none() {
@@ -1616,7 +1688,7 @@ impl<'a> Checker<'a> {
             if m.is_static || m.selector.is_none() {
                 continue;
             }
-            let inherited: Vec<SelectorId> = vtable.keys().copied().chain(ifaces.iter().flat_map(|i| self.imeta[*i as usize].methods.iter().filter_map(|im| im.selector))).collect();
+            let inherited: Vec<SelectorId> = vtable.keys().copied().chain(abstracts.iter().map(|a| a.0)).chain(ifaces.iter().flat_map(|i| self.imeta[*i as usize].methods.iter().filter_map(|im| im.selector))).collect();
             for s in inherited {
                 let sel = &self.selectors[s as usize];
                 if sel.name != m.name || sel.params != m.params || sel.ret == m.ret {
@@ -1638,10 +1710,11 @@ impl<'a> Checker<'a> {
         for m in &methods {
             if let (Some(sel), Some(f)) = (m.selector, m.func) {
                 let inherited = vtable.contains_key(&sel);
+                let from_abstract = abstracts.iter().any(|a| a.0 == sel);
                 let from_iface = ifaces.iter().any(|i| self.imeta[*i as usize].methods.iter().any(|im| im.selector == Some(sel)));
-                let implicit_root = (m.name == "equals" && m.params.len() == 1) || (m.name == "toString" && m.params.is_empty());
+                let implicit_root = (m.name == "equals" && m.params.len() == 1) || (matches!(m.name.as_str(), "toString" | "hash") && m.params.is_empty());
                 let is_covariant = covariant.iter().any(|(g, _)| *g == f);
-                if m.overrides && !inherited && !from_iface && !implicit_root && !is_covariant {
+                if m.overrides && !inherited && !from_abstract && !from_iface && !implicit_root && !is_covariant {
                     self.err(m.span, format!("method '{}' is marked @Override but does not override anything", m.name));
                 }
                 if inherited {
@@ -1709,11 +1782,18 @@ impl<'a> Checker<'a> {
                 }
             } else if let Some(f) = uniq.first() {
                 vtable.insert(sel, *f);
-            } else {
+            } else if !is_abstract {
                 let iname = self.ifaces[entries[0].0 as usize].name.clone();
                 self.err(decl.span, format!("class '{}' must implement method '{}' of interface '{}'", cname, entries[0].2, iname));
             }
         }
+        abstracts.retain(|a| !vtable.contains_key(&a.0));
+        if !is_abstract {
+            for (_, n) in &abstracts {
+                self.err(decl.span, format!("class '{}' must implement abstract method '{}'", cname, n));
+            }
+        }
+        self.cmeta[id as usize].abstracts = abstracts;
         self.classes[id as usize].vtable = vtable.clone();
         self.cmeta[id as usize].methods = methods.clone();
 
@@ -1732,6 +1812,7 @@ impl<'a> Checker<'a> {
             match (m.name.as_str(), m.params.len()) {
                 ("equals", 1) if m.ret == Type::Bool => self.classes[id as usize].equals_fn = m.func,
                 ("toString", 0) if m.ret == Type::Str => self.classes[id as usize].to_string_fn = m.func,
+                ("hash", 0) if m.ret == Type::int64() => self.classes[id as usize].hash_fn = m.func,
                 ("compareTo", 1) if m.ret == Type::int32() => self.classes[id as usize].compare_fn = m.func,
                 _ => {}
             }
@@ -1744,6 +1825,9 @@ impl<'a> Checker<'a> {
             }
             if ci.to_string_fn.is_none() {
                 ci.to_string_fn = pi.to_string_fn;
+            }
+            if ci.hash_fn.is_none() {
+                ci.hash_fn = pi.hash_fn;
             }
             if ci.compare_fn.is_none() {
                 ci.compare_fn = pi.compare_fn;
@@ -1766,7 +1850,9 @@ impl<'a> Checker<'a> {
             ctors.push((fid, params, names, cd.mods.access, throws));
             self.queue.push_back(Job { func: fid, kind: JobKind::Ctor(Some(cd)), module, class: Some(id), iface: None, subst: subst.clone(), is_static: false });
         }
-        if decl.ctors.is_empty() {
+        if decl.ctors.is_empty() && decl.kind == ast::ClassKind::Struct {
+            self.struct_ctors(id, decl, module, &subst, &mut ctors);
+        } else if decl.ctors.is_empty() {
             let sig = FuncSig { name: cname.clone(), params: vec![], param_names: vec![], ret: Type::Void, throws: vec![] };
             let fid = self.new_func(format!("{}.<init>", cname), FuncKind::Ctor, sig, wrap, Some(id), decl.span);
             ctors.push((fid, vec![], vec![], Access::Public, vec![]));
@@ -1939,6 +2025,7 @@ impl<'a> Checker<'a> {
         // global initialisers in dependency order
         let init = self.build_init();
         self.process_queue();
+        self.check_dict_keys();
         // main
         let entry = self.entry_module;
         let mut main = None;

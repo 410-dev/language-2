@@ -1,0 +1,56 @@
+@using sdk 1
+
+// game.Vec2: a point or direction in the plane (spec 14.18). y grows downwards on the screen.
+
+public struct Vec2 {
+    public static Immutable Vec2 ZERO = Vec2(0.0, 0.0)
+
+    public Float32 x
+    public Float32 y
+
+    public function Vec2 operator+(&Vec2 o) {
+        return Vec2(x + o.x, y + o.y)
+    }
+
+    public function Vec2 operator-(&Vec2 o) {
+        return Vec2(x - o.x, y - o.y)
+    }
+
+    public function Vec2 operator-() {
+        return Vec2(-x, -y)
+    }
+
+    public function Vec2 operator*(Float32 k) {
+        return Vec2(x * k, y * k)
+    }
+
+    public function Vec2 operator/(Float32 k) {
+        return Vec2(x / k, y / k)
+    }
+
+    public function Float32 dot(&Vec2 o) {
+        return x * o.x + y * o.y
+    }
+
+    public function Float32 length() {
+        return (x * x + y * y).squareRoot()
+    }
+
+    public function Float32 distanceTo(&Vec2 o) {
+        return (this - o).length()
+    }
+
+    // the same direction with length 1; a zero vector stays zero
+    public function Vec2 normalized() {
+        Float32 n = this.length()
+        if (n == 0.0) {
+            return Vec2(0.0, 0.0)
+        }
+        return Vec2(x / n, y / n)
+    }
+
+    // from this point (t = 0) to `o` (t = 1)
+    public function Vec2 lerp(&Vec2 o, Float32 t) {
+        return Vec2(x + (o.x - x) * t, y + (o.y - y) * t)
+    }
+}

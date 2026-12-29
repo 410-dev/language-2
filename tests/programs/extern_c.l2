@@ -1,0 +1,73 @@
+@using sdk 1
+
+// Calls of C library functions (spec 17).
+using stdio as stdio
+using ffi.*
+
+extern "C" {
+    struct div_t { Int32 quot, Int32 rem }
+    struct Block {
+        UInt8 tag
+        Float64 weight
+        Int16[3] parts
+        div_t inner
+        Boolean last
+    }
+    struct FILE
+
+    function Int32 abs(Int32 x)
+    function Float64 pow(Float64 a, Float64 b)
+    function CSize strlen(&String s)
+    function div_t div(Int32 a, Int32 b)
+    function Float64 frexp(Float64 x, *Int32 exp)
+    function Float64 atof(&String s)
+    function String? getenv(&String name)
+    function CLong labs(CLong x)
+    function Pointer[UInt8]? strchr(&String s, Int32 c)
+    function Pointer[UInt8] memcpy(*Block to, &Block from, CSize size)
+    function void qsort(*Int32[] base, CSize n, CSize size, Function[(Pointer[Int32], Pointer[Int32]), Int32] compare)
+    function Pointer[UInt8] memset(*UInt8[] p, Int32 value, CSize n)
+}
+
+function void main() {
+    stdio.println(f"{abs(-5)} {pow(2.0, 10.0)} {strlen("héllo")} {labs(-7)} {atof("2.5")}")
+    div_t d = div(17, 5)
+    stdio.println(f"{d} {d.quot}")
+    Int32 e = 0
+    Float64 m = frexp(48.0, *e)
+    stdio.println(f"{m} {e}")
+    stdio.println(getenv("L2_SURELY_NOT_SET") == null)
+    stdio.println(strchr("abc", 122) == null)
+    Block from = Block(7, 2.5, [1, -2, 3], div_t(8, 9), true)
+    Block to = Block()
+    memcpy(*to, &from, 40)
+    stdio.println(f"{to} {to == from}")
+    Int32[] xs = [5, 3, 9, 1]
+    Int64 calls = 0
+    qsort(*xs, 4, 4, (Pointer[Int32] a, Pointer[Int32] b) -> {
+        calls += 1
+        return b.read() - a.read()
+    })
+    stdio.println(f"{xs} {calls > 0}")
+    try {
+        qsort(*xs, 4, 4, (Pointer[Int32] a, Pointer[Int32] b) -> {
+            Int32 zero = 0
+            return 1 / zero
+        })
+    } catch (ArithmeticException x) {
+        stdio.println(x.getMessage())
+    }
+    UInt8[] buf = UInt8.array(4)
+    memset(*buf, 7, 3)
+    stdio.println(buf)
+    Pointer[div_t] p = Pointer[div_t].allocate(3)
+    p.offset(2).write(div_t(7, 8))
+    stdio.println(f"{p.offset(2).read()} {p.offset(1).read().rem} {Pointer[div_t].elementSize()}")
+    p.free()
+    stdio.println(Pointer[Block].elementSize())
+    try {
+        strlen("a\0b")
+    } catch (IllegalArgumentException x) {
+        stdio.println(x.getMessage())
+    }
+}

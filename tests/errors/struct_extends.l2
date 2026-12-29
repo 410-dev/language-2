@@ -1,0 +1,4 @@
+// error: cannot extend a struct or enum
+public struct S { public Int32 a }
+public class C extends S { }
+function void main() {}

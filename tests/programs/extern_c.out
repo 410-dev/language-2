@@ -1,0 +1,12 @@
+5 1024.0 6 7 2.5
+div_t(quot=3, rem=2) 3
+0.75 6
+true
+true
+Block(tag=7, weight=2.5, parts=[1, -2, 3], inner=div_t(quot=8, rem=9), last=true) true
+[9, 5, 3, 1] true
+/ by zero
+[7, 7, 7, 0]
+div_t(quot=7, rem=8) 0 8
+40
+a string passed to C contains a NUL character

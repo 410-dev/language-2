@@ -75,9 +75,9 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
         }
         Value::Dict(d) => {
             let d = take(d);
-            let mut out = DictVal::default();
+            let mut out = DictVal { entries: Vec::with_capacity(d.entries.len()), index: d.index };
             for (k, x) in d.entries {
-                out.insert(detach(k, memo)?, detach(x, memo)?);
+                out.entries.push((detach(k, memo)?, detach(x, memo)?));
             }
             Value::Dict(Rc::new(out))
         }
@@ -118,6 +118,7 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
         Value::Handle(x) => {
             let cell = match &*x.res.borrow() {
                 Resource::Cell(c) => Some(c.clone()),
+                Resource::Shared(_) | Resource::Weak(_) => return Err("a Shared or Weak value belongs to one thread and cannot be sent to another; use a Mutex".into()),
                 _ => None,
             };
             match cell {

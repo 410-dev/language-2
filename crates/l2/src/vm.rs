@@ -72,6 +72,21 @@ impl<'p> Host for Vm<'p> {
     fn class_name(&self, cls: u32) -> String {
         self.p.classes[cls as usize].name.clone()
     }
+    fn obj_hash(&mut self, o: &Rc<Object>) -> Result<Option<i64>, Exc> {
+        match self.p.classes[o.class as usize].hash_fn {
+            Some(f) => Ok(Some(self.call(f, vec![Value::Object(o.clone())], None)?.as_int() as i64)),
+            None => Ok(None),
+        }
+    }
+    fn call_closure(&mut self, c: &Value, arg: Value) -> Result<Value, Exc> {
+        match c {
+            Value::Closure(cl) => {
+                let cl = cl.clone();
+                self.call(cl.func as u32, vec![arg], Some(&cl.captures))
+            }
+            _ => Err(self.throw(ExcKind::NullPointer, "call of a null function".into())),
+        }
+    }
     fn throw_value(&mut self, v: Value) -> Exc {
         Exc(v)
     }

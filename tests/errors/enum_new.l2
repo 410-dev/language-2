@@ -1,0 +1,3 @@
+// error: 'E' is private
+public enum E { A, B }
+function void main() { E e = E(7, "X") }

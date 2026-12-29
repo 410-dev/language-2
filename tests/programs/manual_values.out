@@ -1,0 +1,4 @@
+Vec2(x=1, y=2) Vec2(x=9, y=2)
+Vec2(x=50, y=2) Vec2(x=50, y=60)
+{A: Vec2(x=3, y=2)} Vec2(x=1, y=2)
+Vec2(x=11, y=2)
