@@ -5,8 +5,8 @@
 public struct Vec2 {
     public static Immutable Vec2 ZERO = Vec2(0.0, 0.0)
 
-    public Float32 x
-    public Float32 y
+    public json[encode, decode] Float32 x
+    public json[encode, decode] Float32 y
 
     public function Vec2 operator+(&Vec2 o) {
         return Vec2(x + o.x, y + o.y)

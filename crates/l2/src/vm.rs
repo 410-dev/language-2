@@ -87,6 +87,9 @@ impl<'p> Host for Vm<'p> {
             _ => Err(self.throw(ExcKind::NullPointer, "call of a null function".into())),
         }
     }
+    fn is_illegal_argument(&self, e: &Exc) -> bool {
+        matches!(&e.0, Value::Object(o) if self.p.is_subclass(o.class, self.p.exc_class(ExcKind::IllegalArgument)))
+    }
     fn throw_value(&mut self, v: Value) -> Exc {
         Exc(v)
     }
@@ -238,7 +241,8 @@ impl<'p> Vm<'p> {
     fn free_rec(&mut self, v: Value) -> Result<(), Exc> {
         match &v {
             Value::Object(o) => {
-                if o.freed.get() {
+                // enum values are shared by the whole program
+                if o.freed.get() || self.p.classes[o.class as usize].is_enum {
                     return Ok(());
                 }
                 if let Some(df) = self.p.classes[o.class as usize].drop_fn {

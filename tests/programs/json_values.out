@@ -1,0 +1,29 @@
+{"def":"","position":{"x":1.0,"y":2.0},"facing":"DOWN","next":null,"target":null,"path":[],"keys":[],"area":{"x":0.0,"y":0.0,"width":16.0,"height":16.0},"tint":{"red":255,"green":255,"blue":255,"alpha":255},"tile":{"layer":"ROOF","c":[0,0,0],"slope":null}}
+{"def":"slime","position":{"x":3.5,"y":2.0},"facing":"LEFT","next":"UP","target":{"x":-1.0,"y":0.25},"path":[{"x":1.0,"y":1.0},{"x":2.0,"y":2.0}],"keys":["RIGHT","UP"],"area":{"x":0.0,"y":0.0,"width":16.0,"height":16.0},"tint":{"red":255,"green":255,"blue":255,"alpha":255},"tile":{"layer":"ROOF","c":[0,200,0],"slope":"DOWN"}}
+true
+true UP Vec2(x=3.5, y=2.0) Vec2(x=-1.0, y=0.25) 5 9
+3.5
+Vec2(x=0.0, y=7.0) UP Rect(x=0.0, y=0.0, width=16.0, height=16.0)
+"UP"{"x":1.0,"y":2.0}["GROUND"]
+3
+true
+{"a": LEFT}
+DOWN
+left
+error: Placement.facing: expected the name of a Direction value, found "left"
+error: Placement.facing: expected the name of a Direction value, found a number
+error: Placement.facing: expected Direction, found null
+error: Placement.keys[1]: expected the name of a Direction value, found ""
+error: Vec2: expected a JSON object, found an array
+error: Vec2.x: expected Float32, found a string
+error: Placement.position: expected Vec2, found null
+error: Color.red: number out of range for UInt8
+error: expected an array of length 3, got 2
+still a fixed length
+{"way":"LEFT","shape":{"radius":2.5},"extra":"UP"} true false
+{"way":"north","shape":[{"x":1.0,"y":2.0}],"extra":{"radius":1.0}} false true
+{"way":7,"shape":false,"extra":null} false false
+error: Strict.only: expected one of the union's types, found a string
+error: Strict.only: expected one of the union's types, found an object
+error: Strict.only: expected one of the union's types, found null
+thrown: not today

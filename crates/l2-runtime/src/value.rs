@@ -1022,6 +1022,10 @@ pub trait Host {
     fn obj_from_json(&mut self, _cls: u32, _v: &Value) -> Result<Option<Value>, Self::Err> {
         Ok(None)
     }
+    /// Whether `e` is an IllegalArgumentException: a JSON value that does not fit a type.
+    fn is_illegal_argument(&self, _e: &Self::Err) -> bool {
+        true
+    }
     /// The result of the class's `hash()`; `None` when it has none.
     fn obj_hash(&mut self, _o: &Rc<Object>) -> Result<Option<i64>, Self::Err> {
         Ok(None)

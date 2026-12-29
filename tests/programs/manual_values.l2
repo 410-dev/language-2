@@ -3,10 +3,17 @@
 // Value types and shared nodes with manual memory management (spec 9.7, 10.9).
 using stdio as stdio
 using system.*
+using data.Json as Json
 
 public struct Vec2 { public Int32 x, public Int32 y }
 
 public enum Kind { A, B }
+
+public class Item {
+    public json[encode, decode] Kind kind = Kind.A
+    public json[encode, decode] Kind? next
+    public Item() {}
+}
 
 public class Node {
     public String name
@@ -39,4 +46,15 @@ function void main() {
     s.edit((v) -> { v.x = 11 })
     stdio.println(s)
     free(m)
+    Item item = Json.decode[Item]("{\"kind\": \"B\", \"next\": \"A\"}")
+    Item again = Json.decode[Item](item.toJson())
+    stdio.println(f"{again.toJson()} {again.kind == Kind.B} {Kind.B}")
+    // enum values outlive the objects, arrays and dictionaries that hold them
+    free(item)
+    free(again)
+    Kind[] kinds = [Kind.A, Kind.B]
+    free(kinds)
+    Kind k = Kind.A
+    free(k)
+    stdio.println(f"{Kind.A} {Kind.B.value()} {k} {new Item().toJson()}")
 }

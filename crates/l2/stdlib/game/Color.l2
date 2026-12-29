@@ -11,10 +11,10 @@ public struct Color {
     public static Immutable Color BLUE = Color(0, 121, 241, 255)
     public static Immutable Color YELLOW = Color(253, 249, 0, 255)
 
-    public UInt8 red
-    public UInt8 green
-    public UInt8 blue
-    public UInt8 alpha
+    public json[encode, decode] UInt8 red
+    public json[encode, decode] UInt8 green
+    public json[encode, decode] UInt8 blue
+    public json[encode, decode] UInt8 alpha
 
     public function Color withAlpha(UInt8 alpha) {
         return Color(red, green, blue, alpha)

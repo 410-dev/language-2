@@ -68,6 +68,7 @@ struct Class {
     field_names: Vec<String>,
     field_nullable: Vec<bool>,
     throwable: bool,
+    is_enum: bool,
     to_string: Option<ToStringFn>,
     equals: Option<EqualsFn>,
     compare: Option<CompareFn>,
@@ -276,6 +277,9 @@ impl Host for NHost {
             Ok(v)
         }
     }
+    fn is_illegal_argument(&self, e: &Value) -> bool {
+        matches!(e, Value::Object(o) if self.is_subclass(o.class, prog().exc[ExcKind::IllegalArgument as usize]))
+    }
     fn throw_value(&mut self, v: Value) -> Value {
         v
     }
@@ -408,6 +412,7 @@ pub unsafe extern "C" fn l2_rt_init(classes: *const ClassDesc, n: i32, exc: *con
             field_names: (0..nf).map(|j| cstr(*d.field_names.add(j))).collect(),
             field_nullable: (0..nf).map(|j| *d.field_nullable.add(j) != 0).collect(),
             throwable: d.flags & 1 != 0,
+            is_enum: d.flags & 2 != 0,
             to_string: d.to_string,
             equals: d.equals,
             compare: d.compare,
@@ -1197,10 +1202,12 @@ pub unsafe extern "C" fn l2_drop_value(v: BoxPtr) {
 fn free_rec(v: &Value) -> Result<(), Value> {
     match v {
         Value::Object(o) => {
-            if o.freed.get() {
+            let class = prog().classes.get(o.class as usize);
+            // enum values are shared by the whole program
+            if o.freed.get() || class.is_some_and(|c| c.is_enum) {
                 return Ok(());
             }
-            let f = prog().classes.get(o.class as usize).and_then(|c| c.drop);
+            let f = class.and_then(|c| c.drop);
             if let Some(f) = f {
                 f(bx(Value::Object(o.clone())));
                 NHost::check()?;

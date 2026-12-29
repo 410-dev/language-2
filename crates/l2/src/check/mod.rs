@@ -1332,6 +1332,7 @@ impl<'a> Checker<'a> {
             from_json_fn: None,
             needs_drop: false,
             is_throwable: name == "Throwable",
+            is_enum: matches!(decl.kind, ast::ClassKind::Enum(_)),
         });
         let subst = Rc::new(subst);
         self.cmeta.push(ClassMeta {
@@ -1858,7 +1859,13 @@ impl<'a> Checker<'a> {
             ctors.push((fid, vec![], vec![], Access::Public, vec![]));
             self.queue.push_back(Job { func: fid, kind: JobKind::Ctor(None), module, class: Some(id), iface: None, subst: subst.clone(), is_static: false });
         }
-        // JSON encoding / decoding functions (spec 10.8)
+        // JSON encoding / decoding functions (spec 10.8); an enum value is its name
+        if matches!(decl.kind, ast::ClassKind::Enum(_)) {
+            let from = methods.iter().find(|m| m.name == "__fromJson").and_then(|m| m.func);
+            let ci = &mut self.classes[id as usize];
+            ci.to_json_fn = ci.to_string_fn;
+            ci.from_json_fn = from;
+        }
         if json_fields.iter().any(|j| j.encode) {
             let ret = Type::Dict(Box::new(Type::Str), Box::new(Type::Dyn));
             let sig = FuncSig { name: "__toJson".into(), params: vec![], param_names: vec![], ret, throws: vec![] };

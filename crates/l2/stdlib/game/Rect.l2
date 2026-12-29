@@ -3,10 +3,10 @@
 // game.Rect: an axis-aligned rectangle given by its top left corner and size (spec 14.18).
 
 public struct Rect {
-    public Float32 x
-    public Float32 y
-    public Float32 width
-    public Float32 height
+    public json[encode, decode] Float32 x
+    public json[encode, decode] Float32 y
+    public json[encode, decode] Float32 width
+    public json[encode, decode] Float32 height
 
     public function Vec2 center() {
         return Vec2(x + width / 2.0, y + height / 2.0)

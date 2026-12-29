@@ -92,6 +92,7 @@ pub struct ClassInfo {
     pub from_json_fn: Option<FuncId>,
     pub needs_drop: bool,
     pub is_throwable: bool,
+    pub is_enum: bool,
 }
 
 #[derive(Clone, Debug)]

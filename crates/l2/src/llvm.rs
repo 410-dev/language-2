@@ -431,7 +431,7 @@ impl<'p> ModGen<'p> {
                 nf,
                 fnames,
                 fnull,
-                if c.is_throwable { 1 } else { 0 },
+                c.is_throwable as i32 | (c.is_enum as i32) << 1,
                 f(c.to_string_fn),
                 f(c.equals_fn),
                 f(c.compare_fn),

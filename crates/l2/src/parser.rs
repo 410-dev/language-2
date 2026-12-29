@@ -614,6 +614,11 @@ impl Parser {
         for (v, _, _) in &vars {
             src.push_str(&format!(" if (name == \"{v}\") {{ return {name}.{v} }}\n"));
         }
+        // json[...] fields and Json.decode (spec 10.8): null = not the name of a value
+        src.push_str(&format!(" return null }}\n private static function {name}? __fromJson(DTVariable value) {{\n if (!value.isType(String)) {{ return null }}\n String name = value.castTo(String)\n"));
+        for (v, _, _) in &vars {
+            src.push_str(&format!(" if (name == \"{v}\") {{ return {name}.{v} }}\n"));
+        }
         src.push_str(" return null }\n}\n");
         let mut toks = crate::lexer::lex(&src, self.file)?;
         toks.iter_mut().for_each(|t| t.span = span);

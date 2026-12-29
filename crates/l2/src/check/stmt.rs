@@ -112,6 +112,7 @@ impl<'a> Checker<'a> {
                     let code = HExpr::new(H::Lit(Lit::Str(rt_type(&field.ty).encode())), Type::Str, span);
                     let path = HExpr::new(H::Lit(Lit::Str(format!("{}.{}", cname, field.name))), Type::Str, span);
                     let conv = HExpr::new(H::Builtin(Builtin::JsonConvert, vec![raw, code, path]), field.ty.clone(), span);
+                    let conv = self.fix_length(c, j.field, conv);
                     let obj = HExpr::new(H::Local(ol), Type::Class(c), span);
                     let assign = st(StmtKind::Assign(Place::Field(Box::new(obj), j.field), conv), span);
                     out.push(st(StmtKind::If(has, vec![assign], vec![]), span));

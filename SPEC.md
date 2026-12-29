@@ -704,6 +704,7 @@ class Holder { private &String ref }
 - `&`, `*` 참조 표기를 사용할 수 없다.
 - 객체 대입은 같은 객체를 가리키는 포인터 복사다.
 - `free(x)`로 직접 해제하며, `free`는 `drop()`을 호출하고 객체가 소유한 내부 데이터까지 재귀적으로 해제한다.
+- enum 값(10.10)은 프로그램 전체가 함께 쓰므로 해제되지 않는다. enum 필드를 가진 객체를 `free`해도 그 값을 계속 쓸 수 있다.
 - `free`는 manual 모드에서만, `&`/`*`는 ownership 모드에서만 사용할 수 있다.
 - 해제된 객체 접근 시: 인터프리터와 바이트코드 VM은 감지하여 에러를 낸다. 네이티브 코드는 정의되지 않은 동작이다.
 
@@ -873,8 +874,11 @@ User v = data.Json.convert[User](&parsed)    // 이미 파싱한 DTVariable → 
 - 디코딩: 매개변수 없는 생성자로 객체를 만든 뒤(접근 제어 무관), JSON에 있는 키의 `decode` 필드만 대입한다. 없는 키는 생성자가 정한 값을 유지하고, JSON의 모르는 키는 무시한다.
   - `decode` 필드가 있는 클래스에 매개변수 없는 생성자가 없으면 컴파일 에러. `Immutable` 필드는 `decode`할 수 없다 (컴파일 에러).
   - 값은 필드 타입으로 검사하며 변환한다: 정수 범위, 소수부가 있는 수를 정수로 읽기, 문자열/숫자 불일치, `null`을 non-null 필드에 넣기 등은 `IllegalArgumentException`이며 메시지에 위치가 들어간다 (`User.tags[0]: expected String, found a number`).
-  - 필드 타입: 숫자, `String`, `Boolean`, `IntLarge`, 배열, `Dictionary`(키는 String 또는 정수), 튜플, Nullable, 유니온, `decode` 필드가 있는 클래스, `DTVariable`(값 그대로). 인터페이스와 함수 타입은 디코딩할 수 없다.
+  - 필드 타입: 숫자, `String`, `Boolean`, `IntLarge`, 배열, `Dictionary`(키는 String 또는 정수), 튜플, Nullable, 유니온, `decode` 필드가 있는 클래스와 구조체, enum, `DTVariable`(값 그대로). 인터페이스와 함수 타입은 디코딩할 수 없다.
 - 인코딩: `encode` 필드를 선언 순서대로(상위 클래스 필드 먼저) JSON 객체로 쓴다. 필드 값 안의 객체도 같은 규칙으로 쓰며, `encode` 필드가 없는 클래스의 객체는 `IllegalArgumentException`. 서로를 참조하는 객체는 깊이 제한(256)에서 `IllegalArgumentException`.
+- **구조체**(10.9): 클래스와 같이 `json[...]`을 붙인 필드만 변환한다. JSON에 없는 필드는 초기값이나 0을 가지며, `T[n]` 필드는 길이가 `n`인 배열만 읽는다. `game`의 `Vec2`, `Rect`, `Color`는 모든 필드를 변환한다 (`{"x":1.0,"y":2.0}`).
+- **enum**(10.10): 따로 지정하지 않아도 이름 문자열로 변환한다 (`Direction.UP` ↔ `"UP"`). 읽을 때 대소문자를 구분하며, 없는 이름이나 숫자는 `IllegalArgumentException`이다. 값의 이름을 바꾸면 전에 저장한 JSON을 읽을 수 없고, 순서나 숫자 값은 바꿔도 된다.
+- **유니온**(4.7): 적힌 순서대로 시도해 처음 맞는 타입으로 읽는다. JSON에 없는 필드와 모르는 키는 오류가 아니므로, 클래스가 여럿이면 JSON 객체는 보통 첫 클래스가 된다. `String`은 모든 문자열에 맞으므로 enum은 `String`보다 앞에 적는다.
 - `Json.decode[T]`에서 `T`(또는 그 원소 타입)가 `decode` 필드가 없는 클래스이면 컴파일 에러.
 - 구현 노트: 컴파일러가 클래스마다 인코딩/디코딩 함수를 생성하고 런타임은 `toString`처럼 클래스 정보로 이를 호출한다.
 
@@ -1570,7 +1574,7 @@ function void main() {
 - **Input**: `isDown`/`isPressed`/`isReleased(Key)`, `mousePosition()`, `isMouseDown`/`isMousePressed(MouseButton)`, `wheel()`, `hasGamepad()`, `gamepadAxis(GamepadAxis)`, `isGamepadDown(GamepadButton)`. `Pressed`와 `Released`는 눌리거나 떼어진 그 프레임에서만 참이다.
 - **Texture**: `load(path)`(PNG, BMP), `fromPixels(width, height, rgba)`, `width()`, `height()`, `setSmooth(b)`. `clone()`은 같은 그림을 가리킨다.
 - **Font**: `load(path, size)`(TrueType, OpenType), `render(text)`. **Sound**: `load(path)`(WAV), `play()`(장치가 없으면 `false`), `stop()`, `setVolume(v)`.
-- **Vec2**, **Rect**, **Color**: 구조체. 창과 입력은 메인 스레드에서만 쓴다.
+- **Vec2**, **Rect**, **Color**: 구조체. JSON으로 저장하고 읽을 수 있다 (10.8). 창과 입력은 메인 스레드에서만 쓴다.
 - 3D용 벡터·행렬 타입은 없다. 행렬 계산은 `math.linear`(14.4)를 쓴다.
 
 ---
