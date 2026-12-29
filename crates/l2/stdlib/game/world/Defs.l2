@@ -7,6 +7,8 @@
 //     entities/slime.json          EntityDef, with its behavior in entities/Slime.l2
 //     items/potion.json            ItemDef,   items/Potion.l2
 //     blocks/chest.json            BlockDef,  blocks/Chest.l2
+//     attacks/slash.json           AttackDef, a blow or shot, used by entities and items
+//     effects/poison.json          EffectDef, what an attack leaves behind for some time
 //     worlds/village.json          WorldDef,  worlds/Village.l2
 
 using game.*
@@ -35,6 +37,71 @@ public class ItemStack {
     }
 }
 
+// ---------------------------------------------------------------------- animations
+// One picture of a clip and how long it is shown.
+public class FrameDef {
+    // the picture's place in its row of the image, from 0
+    public json[encode, decode] Int64 column = 0
+    public json[encode, decode] Float32 time = 0.12
+    // "hit": an attack strikes here. Any other name is given to EntityScript.animationEvent()
+    public json[encode, decode] String event = ""
+    public FrameDef() {}
+    public FrameDef(Int64 column, Float32 time) {
+        this.column = column
+        this.time = time
+    }
+}
+
+// An animation of an entity. The engine plays "idle", "walk", "attack", "hurt" and "die" by
+// itself when they exist; others are started with Entity.play().
+public class ClipDef {
+    // an image of its own with `columns` pictures side by side; "" = the image of the entity
+    public json[encode, decode] String texture = ""
+    public json[encode, decode] Int64 columns = 1
+    // of its own image: one row each for down, left, right and up
+    public json[encode, decode] Boolean directions = false
+    // moves the pictures, in pixels: a picture stands on the bottom of the entity's box, and one
+    // that shows something below the feet has to be lower
+    public json[encode, decode] Vec2 offset = Vec2(0.0, 0.0)
+    public json[encode, decode] Boolean loop = true
+    public json[encode, decode] FrameDef[] frames = []
+    public ClipDef() {}
+
+    // seconds from the first picture to the end of the last one
+    public function Float32 length() {
+        Float32 n = 0.0
+        for (f in frames) {
+            n += f.time.clamp(0.01, 100.0)
+        }
+        return n
+    }
+
+    // the position in `frames` of what is shown after `time` seconds; -1 without frames
+    public function Int64 frameAt(Float32 time) {
+        Float32 all = this.length()
+        if (frames.isEmpty()) {
+            return -1
+        }
+        Float32 t = loop ? time - (time / all).floor() * all : time
+        for (Int64 i = 0; i < frames.length(); i += 1) {
+            t -= frames[i].time.clamp(0.01, 100.0)
+            if (t < 0.0) {
+                return i
+            }
+        }
+        return frames.length() - 1
+    }
+
+    // when a frame begins
+    public function Float32 startOf(Int64 frame) {
+        Float32 n = 0.0
+        for (Int64 i = 0; i < frame and i < frames.length(); i += 1) {
+            n += frames[i].time.clamp(0.01, 100.0)
+        }
+        return n
+    }
+}
+
 public class EntityDef {
     public String id = ""
     public json[encode, decode] String name = ""
@@ -49,12 +116,23 @@ public class EntityDef {
     public json[encode, decode] Boolean solid = true
     public json[encode, decode] Int64 health = 10
     public json[encode, decode] Boolean invulnerable = false
+    // seconds in which it cannot be hurt again after it was
+    public json[encode, decode] Float32 safeTime = 0.4
+    // added to the damage of its attacks, and taken away from the damage it gets
+    public json[encode, decode] Int64 power = 0
+    public json[encode, decode] Int64 defense = 0
+    // 0 to 1, added to the chance of its attacks
+    public json[encode, decode] Float32 critChance = 0.0
+    // the attacks it knows (attacks/*.json); the first one is used without a weapon
+    public json[encode, decode] String[] attacks = []
     // pixels per second
     public json[encode, decode] Float32 speed = 40.0
     // carried from the start
     public json[encode, decode] ItemStack[] items = []
     // your own values; every entity starts with a copy of them
     public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    // animations by name; without them `frames` are shown while it moves
+    public json[encode, decode] Dictionary[String, ClipDef] clips = {}
     public EntityDef() {}
 }
 
@@ -65,6 +143,8 @@ public class ItemDef {
     public json[encode, decode] Int64 maxStack = 99
     // one is used up when the item's script used it
     public json[encode, decode] Boolean consumable = false
+    // a weapon: the attack of whoever holds it (attacks/*.json); "" = none
+    public json[encode, decode] String attack = ""
     public json[encode, decode] Dictionary[String, DTVariable] props = {}
     public ItemDef() {}
 }
@@ -75,10 +155,100 @@ public class BlockDef {
     public json[encode, decode] String texture = ""
     public json[encode, decode] Int64 frames = 1
     public json[encode, decode] Boolean solid = false
+    // solid, but projectiles fly over it (water, a fence)
+    public json[encode, decode] Boolean low = false
     // holds items, which interacting takes out
     public json[encode, decode] Boolean container = false
     public json[encode, decode] Dictionary[String, DTVariable] props = {}
     public BlockDef() {}
+}
+
+// ---------------------------------------------------------------------- combat
+public enum AttackKind { MELEE, PROJECTILE }
+
+public class ProjectileDef {
+    // drawn as if it flew to the right, and turned; "" = a dot of `color`
+    public json[encode, decode] String texture = ""
+    public json[encode, decode] Int64 frames = 1
+    public json[encode, decode] Float32 frameTime = 0.1
+    public json[encode, decode] Color color = Color(255, 236, 160, 255)
+    public json[encode, decode] Boolean rotate = true
+    // the box that hits, in pixels
+    public json[encode, decode] Vec2 size = Vec2(6.0, 6.0)
+    // pixels per second, and pixels until it disappears
+    public json[encode, decode] Float32 speed = 160.0
+    public json[encode, decode] Float32 range = 160.0
+    // how many entities it flies through
+    public json[encode, decode] Int64 pierce = 0
+    public json[encode, decode] Boolean throughWalls = false
+    public ProjectileDef() {}
+}
+
+// A blow or a shot: `windup`, then it strikes for `active` seconds, then `recovery`; the next
+// one is possible after `cooldown`. When its clip has frames with the event "hit", it strikes at
+// those frames instead of after `windup`.
+public class AttackDef {
+    public String id = ""
+    public json[encode, decode] String name = ""
+    public json[encode, decode] AttackKind kind = AttackKind.MELEE
+    public json[encode, decode] Int64 damage = 1
+    // 0 to 1, and how much stronger a critical hit is
+    public json[encode, decode] Float32 critChance = 0.0
+    public json[encode, decode] Float32 critFactor = 2.0
+    public json[encode, decode] Float32 windup = 0.1
+    public json[encode, decode] Float32 active = 0.1
+    public json[encode, decode] Float32 recovery = 0.1
+    public json[encode, decode] Float32 cooldown = 0.2
+    // MELEE: from the middle of the attacker to the middle of the box that hits, and the size of
+    // the box across and along the direction of the attack
+    public json[encode, decode] Float32 reach = 14.0
+    public json[encode, decode] Float32 width = 18.0
+    public json[encode, decode] Float32 depth = 18.0
+    // how far who is hit is pushed away, in pixels
+    public json[encode, decode] Float32 knockback = 12.0
+    // how fast the attacker can walk meanwhile: 0 = not at all, 1 = as usual
+    public json[encode, decode] Float32 moveFactor = 0.4
+    // also hits entities of the attacker's own type
+    public json[encode, decode] Boolean hitsOwnType = false
+    // left on who is hit (effects/*.json), each with this chance
+    public json[encode, decode] String[] effects = []
+    public json[encode, decode] Float32 effectChance = 1.0
+    // the attacker's clip; "" = "attack"
+    public json[encode, decode] String clip = ""
+    // PROJECTILE: how many at once, how many degrees apart, and the item each attack uses up
+    public json[encode, decode] Int64 shots = 1
+    public json[encode, decode] Float32 spread = 12.0
+    public json[encode, decode] String ammo = ""
+    public json[encode, decode] ProjectileDef projectile = new ProjectileDef()
+    public AttackDef() {}
+
+    // the box that hits for an attacker at `position`; it lies along the closest axis
+    public function Rect hitBox(Vec2 position, Vec2 aim) {
+        Boolean sideways = aim.x.abs() > aim.y.abs()
+        Float32 w = sideways ? depth : width
+        Float32 h = sideways ? width : depth
+        return Rect(position.x + aim.x * reach - w / 2.0, position.y + aim.y * reach - h / 2.0, w, h)
+    }
+}
+
+// A state that wears off: poison, slowness, a stronger arm.
+public class EffectDef {
+    public String id = ""
+    public json[encode, decode] String name = ""
+    public json[encode, decode] Color color = Color(140, 210, 90, 255)
+    public json[encode, decode] Float32 duration = 3.0
+    // every `interval` seconds; it ignores defense. Negative numbers heal
+    public json[encode, decode] Int64 damage = 0
+    public json[encode, decode] Float32 interval = 1.0
+    // times the speed; added to power and defense
+    public json[encode, decode] Float32 speedFactor = 1.0
+    public json[encode, decode] Int64 power = 0
+    public json[encode, decode] Int64 defense = 0
+    // cannot do anything
+    public json[encode, decode] Boolean stun = false
+    // getting it again starts its time again and adds up to so many times
+    public json[encode, decode] Int64 maxStacks = 1
+    public EffectDef() {}
 }
 
 // ---------------------------------------------------------------------- worlds

@@ -1,0 +1,6 @@
+{
+  "name": "활",
+  "texture": "textures/bow.png",
+  "maxStack": 1,
+  "attack": "shoot"
+}

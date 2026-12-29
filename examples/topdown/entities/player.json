@@ -10,5 +10,119 @@
   },
   "solid": true,
   "health": 20,
-  "speed": 80
+  "speed": 80,
+  "attacks": [
+    "punch"
+  ],
+  "clips": {
+    "idle": {
+      "loop": true,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.5
+        }
+      ]
+    },
+    "walk": {
+      "loop": true,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.12
+        },
+        {
+          "column": 1,
+          "time": 0.12
+        },
+        {
+          "column": 2,
+          "time": 0.12
+        },
+        {
+          "column": 3,
+          "time": 0.12
+        }
+      ]
+    },
+    "punch": {
+      "texture": "textures/player_punch.png",
+      "columns": 3,
+      "directions": true,
+      "offset": {
+        "x": 0,
+        "y": 8
+      },
+      "loop": false,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.06
+        },
+        {
+          "column": 1,
+          "time": 0.1,
+          "event": "hit"
+        },
+        {
+          "column": 2,
+          "time": 0.08
+        }
+      ]
+    },
+    "slash": {
+      "texture": "textures/player_slash.png",
+      "columns": 4,
+      "directions": true,
+      "offset": {
+        "x": 0,
+        "y": 16
+      },
+      "loop": false,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.08
+        },
+        {
+          "column": 1,
+          "time": 0.06,
+          "event": "hit"
+        },
+        {
+          "column": 2,
+          "time": 0.08
+        },
+        {
+          "column": 3,
+          "time": 0.1
+        }
+      ]
+    },
+    "shoot": {
+      "texture": "textures/player_bow.png",
+      "columns": 3,
+      "directions": true,
+      "offset": {
+        "x": 0,
+        "y": 8
+      },
+      "loop": false,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.12
+        },
+        {
+          "column": 1,
+          "time": 0.18
+        },
+        {
+          "column": 2,
+          "time": 0.12,
+          "event": "hit"
+        }
+      ]
+    }
+  }
 }

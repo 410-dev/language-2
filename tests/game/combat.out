@@ -1,0 +1,45 @@
+attack slash: true
+attack false 0.0
+false Vec2(x=40.0, y=40.0) DOWN
+blob 1 -3 by 7, 9 left, clip hurt
+hero hit 1 with slash
+blob 1 -1 by 0, 8 left, clip 
+attack slash: false
+true pushed true 1
+blob 1 -1 by 0, 7 left, clip 
+blob 1 -1 by 0, 6 left, clip 
+0 6 false
+attack shot: true
+0 2
+blob 2 -8 by 7, 4 left, clip hurt
+hero hit 2 with shot
+blob 3 -8 by 7, 4 left, clip hurt
+hero hit 3 with shot
+0 4 4
+attack shot: true
+blob 2 -8 by 7, 0 left, clip hurt
+blob 2 died by 7
+hero hit 2 with shot
+blob 3 -8 by 7, 0 left, clip hurt
+blob 3 died by 7
+hero hit 3 with shot
+[1] 0
+attack shot: false
+0 12
+blob 2 -8 by 7, 4 left, clip hurt
+hero hit 2 with shot
+blob 3 -8 by 7, 4 left, clip hurt
+hero hit 3 with shot
+1
+true LEFT false
+3
+hp 19 true 0.0
+false 0.5
+0 1.0
+wave
+event hello of wave
+idle
+blob 2 -99 by 0, 0 left, clip hurt
+blob 2 died by 0
+[1, 3] 1
+0

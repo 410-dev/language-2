@@ -1,0 +1,11 @@
+{
+  "name": "끈적임",
+  "color": {
+    "red": 96,
+    "green": 190,
+    "blue": 150,
+    "alpha": 255
+  },
+  "duration": 2.5,
+  "speedFactor": 0.5
+}

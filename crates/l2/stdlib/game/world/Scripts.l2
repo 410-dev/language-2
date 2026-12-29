@@ -36,7 +36,13 @@ public class EntityScript {
     // in every frame in which it touches the entity `other`
     public function void touch(*World world, *Entity self, Int64 other) {}
 
-    // it lost health; `by` = 0 when no entity did it
+    // its attack (attacks/*.json) hurt the entity `target`
+    public function void hit(*World world, *Entity self, Int64 target, &String attack) {}
+
+    // the animation reached a frame with this event (other than "hit")
+    public function void animationEvent(*World world, *Entity self, &String event) {}
+
+    // it lost health; `by` = 0 when no entity did it, or when an effect did
     public function void damaged(*World world, *Entity self, Int64 amount, Int64 by) {}
 
     // its health is used up; it is removed afterwards unless it has health again

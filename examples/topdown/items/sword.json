@@ -2,7 +2,5 @@
   "name": "검",
   "texture": "textures/sword.png",
   "maxStack": 1,
-  "props": {
-    "damage": 3
-  }
+  "attack": "slash"
 }

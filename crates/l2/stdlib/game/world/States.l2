@@ -5,6 +5,30 @@
 
 using game.*
 
+// An effect on an entity.
+public class EffectState {
+    public json[encode, decode] String effect = ""
+    // seconds until it ends and until its next damage
+    public json[encode, decode] Float32 left = 0.0
+    public json[encode, decode] Float32 next = 0.0
+    public json[encode, decode] Int64 stacks = 1
+    // who caused it; 0 = nobody
+    public json[encode, decode] Int64 by = 0
+    public EffectState() {}
+}
+
+// The attack an entity is carrying out.
+public class AttackState {
+    // the name of its definition; "" = none
+    public json[encode, decode] String id = ""
+    public json[encode, decode] Float32 time = 0.0
+    public json[encode, decode] Vec2 aim = Vec2(0.0, 1.0)
+    // how often it has struck, and who was hit by the last strike
+    public json[encode, decode] Int64 strikes = 0
+    public json[encode, decode] Int64[] struck = []
+    public AttackState() {}
+}
+
 // An entity in the world.
 public class Entity {
     public json[encode, decode] Int64 id = 0
@@ -22,6 +46,17 @@ public class Entity {
     public json[encode, decode] Float32 speed = 40.0
     // free for the entity's script, e.g. "idle" or "chase"
     public json[encode, decode] String state = ""
+    public json[encode, decode] Int64 power = 0
+    public json[encode, decode] Int64 defense = 0
+    public json[encode, decode] Float32 critChance = 0.0
+    public json[encode, decode] AttackState attack = new AttackState()
+    // seconds until an attack can be used again
+    public json[encode, decode] Dictionary[String, Float32] cooldowns = {}
+    public json[encode, decode] EffectState[] effects = []
+    // how far it is still pushed away
+    public json[encode, decode] Vec2 push = Vec2(0.0, 0.0)
+    // the clip started with play(); "" = the engine chooses
+    public json[encode, decode] String clip = ""
     // seconds until it can be hurt again
     public json[encode, decode] Float32 safeTime = 0.0
     // seconds until it disappears; negative = never
@@ -33,8 +68,37 @@ public class Entity {
     // for the animation: moved in the last step, seconds since the start
     public Boolean moving = false
     public Float32 age = 0.0
+    // the clip that is shown ("" = none: `frames` of the definition), and for how long
+    public String shown = ""
+    public Float32 clipTime = 0.0
+    // how fast it can walk now: less than 1 while it attacks or is slowed down
+    public Float32 pace = 1.0
 
     public Entity() {}
+
+    // plays an animation of its definition: once, or until play("") when the clip repeats
+    public function void play(&String name) {
+        clip = name.clone()
+        shown = ""
+        clipTime = 0.0
+    }
+
+    public function Boolean isAttacking() {
+        return not attack.id.isEmpty()
+    }
+
+    public function Boolean hasEffect(&String effect) {
+        return effects.any((e) -> e.effect == effect)
+    }
+
+    // ends attack, effects and what else is going on in a fight
+    public function void calm() {
+        attack = new AttackState()
+        effects = []
+        cooldowns = {}
+        push = Vec2(0.0, 0.0)
+        clip = ""
+    }
 
     public function Rect box() {
         return Rect(position.x - size.x / 2.0, position.y - size.y / 2.0, size.x, size.y)
@@ -110,6 +174,26 @@ public class Entity {
     }
 }
 
+// An arrow or ball of fire on its way.
+public class Projectile {
+    public json[encode, decode] Int64 id = 0
+    // the name of the AttackDef it belongs to
+    public json[encode, decode] String attack = ""
+    // who shot it (0 = nobody) and the type of that entity
+    public json[encode, decode] Int64 by = 0
+    public json[encode, decode] String byType = ""
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    // of length 1
+    public json[encode, decode] Vec2 direction = Vec2(1.0, 0.0)
+    public json[encode, decode] Float32 travelled = 0.0
+    public json[encode, decode] Float32 age = 0.0
+    // of who shot it, at that time
+    public json[encode, decode] Int64 power = 0
+    public json[encode, decode] Float32 critChance = 0.0
+    public json[encode, decode] Int64[] struck = []
+    public Projectile() {}
+}
+
 public class DroppedItem {
     public json[encode, decode] Int64 id = 0
     public json[encode, decode] String item = ""
@@ -137,6 +221,7 @@ public class WorldState {
     public json[encode, decode] Int64 player = 0
     public json[encode, decode] Entity[] entities = []
     public json[encode, decode] DroppedItem[] items = []
+    public json[encode, decode] Projectile[] projectiles = []
     public json[encode, decode] BlockData[] blocks = []
     public json[encode, decode] BlockChange[] changes = []
     // triggers with `once` that have fired
@@ -170,6 +255,8 @@ public class SettingState {
     public json[encode, decode] Float32 volume = 1.0
     public json[encode, decode] Boolean fullscreen = false
     public json[encode, decode] Boolean showHealth = true
+    // numbers that rise from who is hurt
+    public json[encode, decode] Boolean showDamage = true
     public json[encode, decode] Boolean showBoxes = false
     public SettingState() {}
 }

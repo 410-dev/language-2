@@ -7,6 +7,7 @@ using blocks.Chest as block_Chest
 using blocks.Door as block_Door
 using entities.Player as entity_Player
 using entities.Slime as entity_Slime
+using entities.SlimeKing as entity_SlimeKing
 using entities.Villager as entity_Villager
 using items.Key as item_Key
 using items.Potion as item_Potion
@@ -18,6 +19,7 @@ function void main(String[] args) {
     game.block("door", new block_Door())
     game.entity("player", new entity_Player())
     game.entity("slime", new entity_Slime())
+    game.entity("slime_king", new entity_SlimeKing())
     game.entity("villager", new entity_Villager())
     game.item("key", new item_Key())
     game.item("potion", new item_Potion())

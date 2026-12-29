@@ -31,6 +31,8 @@ public class DefinitionList {
     public json[encode, decode] Dictionary[String, EntityDef] entities = {}
     public json[encode, decode] Dictionary[String, ItemDef] items = {}
     public json[encode, decode] Dictionary[String, BlockDef] blocks = {}
+    public json[encode, decode] Dictionary[String, AttackDef] attacks = {}
+    public json[encode, decode] Dictionary[String, EffectDef] effects = {}
     public DefinitionList() {}
 }
 
@@ -95,6 +97,16 @@ public class Game {
             d.id = name.clone()
             defs.blocks[name.clone()] = d
         }
+        for (name in Game.names(root, "attacks")) {
+            AttackDef d = Json.decode[AttackDef](Game.read(root, "attacks", name))
+            d.id = name.clone()
+            defs.attacks[name.clone()] = d
+        }
+        for (name in Game.names(root, "effects")) {
+            EffectDef d = Json.decode[EffectDef](Game.read(root, "effects", name))
+            d.id = name.clone()
+            defs.effects[name.clone()] = d
+        }
         for (name, script in entityScripts.kv()) {
             EntityDef d = defs.entities.containsKey(name) ? defs.entities[name].clone() : new EntityDef()
             d.id = name.clone()
@@ -157,6 +169,8 @@ public class Game {
             if (at >= 0) {
                 traveller = world.state.entities.remove(at)
             }
+            // what was in the air does not wait for the player to come back
+            world.state.projectiles = []
             saved.worlds[world.map.id.clone()] = world.state.clone()
         }
         World next = new World(map, defs.clone())
@@ -177,6 +191,8 @@ public class Game {
             Entity p = traveller!
             p.id = next.takeId()
             p.position = start
+            p.attack = new AttackState()
+            p.push = Vec2(0.0, 0.0)
             next.state.player = p.id
             next.state.entities.add(p)
         } else if (not project.player.isEmpty() and defs.entities.containsKey(project.player)) {
@@ -267,6 +283,9 @@ public class Game {
         for (id in world.find("")) {
             this.updateEntity(id, dt)
         }
+        Combat.moveProjectiles(*world, dt)
+        this.settle()
+        this.updatePictures(dt)
         this.touchAll()
         this.playerActions()
         this.updateItems(dt)
@@ -315,11 +334,41 @@ public class Game {
                 return
             }
         }
-        if (entityScripts.containsKey(e.type)) {
+        Boolean attacking = e.isAttacking()
+        Combat.update(*world, *e, dt)
+        Direction facing = e.facing
+        Boolean scripted = entityScripts.containsKey(e.type)
+        if (scripted and not Combat.isStunned(world.defs, e)) {
             entityScripts[e.type].update(*world, *e, dt)
+        }
+        // an attack keeps the direction in which it began
+        if (attacking and e.isAttacking()) {
+            e.facing = facing
+        }
+        for (event in Combat.animate(world.defs, *e, dt)) {
+            if (scripted) {
+                entityScripts[e.type].animationEvent(*world, *e, event)
+            }
         }
         this.putBack(i, e)
         this.settle()
+    }
+
+    // what is only shown: rising numbers and the last pictures of the dead
+    private function void updatePictures(Float32 dt) {
+        for (Int64 i = world.popups.length() - 1; i >= 0; i -= 1) {
+            world.popups[i].age += dt
+            if (world.popups[i].age > 0.8) {
+                world.popups.remove(i)
+            }
+        }
+        for (Int64 i = world.remains.length() - 1; i >= 0; i -= 1) {
+            world.remains[i].age += dt
+            String type = world.remains[i].type.clone()
+            if (not Combat.hasClip(world.defs, type, "die") or world.remains[i].age >= world.defs.entities[type].clips["die"].length()) {
+                world.remains.remove(i)
+            }
+        }
     }
 
     private function void touchAll() {
@@ -486,6 +535,16 @@ public class Game {
         p.speed = from.speed
         p.state = from.state.clone()
         p.safeTime = from.safeTime
+        p.power = from.power
+        p.defense = from.defense
+        p.critChance = from.critChance
+        p.attack = from.attack.clone()
+        p.cooldowns = from.cooldowns.clone()
+        p.effects = from.effects.clone()
+        p.push = from.push
+        p.clip = from.clip.clone()
+        p.shown = from.shown.clone()
+        p.clipTime = from.clipTime
         p.name = from.name.clone()
         p.selected = from.selected
         p.items = from.items.clone()
@@ -515,7 +574,16 @@ public class Game {
             WorldEvent e = world.events.remove(0)
             switch (e.type) {
                 case WorldEventType.DAMAGE:
-                    this.hurt(e.id, e.amount, e.by)
+                    this.hurt(e.id, e.amount, e.by, null)
+                case WorldEventType.HIT:
+                    this.hurt(e.id, e.amount, e.by, e.hit!.clone())
+                case WorldEventType.EFFECT:
+                    Int64 i = this.indexOf(e.id)
+                    if (i >= 0 and e.amount == 0) {
+                        world.state.entities[i].effects = world.state.entities[i].effects.filter((s) -> s.effect != e.text and not e.text.isEmpty())
+                    } else if (i >= 0 and not world.state.entities[i].invulnerable) {
+                        Combat.addEffect(world.defs, *this.world.state.entities[i], e.text, e.by)
+                    }
                 case WorldEventType.REMOVE:
                     Int64 i = this.indexOf(e.id)
                     if (i >= 0) {
@@ -549,41 +617,81 @@ public class Game {
         world.events.clear()
     }
 
-    private function void hurt(Int64 id, Int64 amount, Int64 by) {
+    // `hit`: when an attack or effect did it. An effect hurts at any time, and quietly.
+    private function void hurt(Int64 id, Int64 amount, Int64 by, Hit? hit) {
         Int64 i = this.indexOf(id)
-        if (i < 0 or world.state.entities[i].invulnerable or world.state.entities[i].safeTime > 0.0) {
+        Boolean effect = hit != null and hit!.attack.isEmpty()
+        if (i < 0 or world.state.entities[i].invulnerable or (world.state.entities[i].safeTime > 0.0 and not effect)) {
             return
         }
         Entity e = world.state.entities.remove(i)
-        e.health = (e.health - amount).clamp(0, e.maxHealth)
-        e.safeTime = 0.4
+        Int64 damage = amount
+        if (amount > 0 and not effect) {
+            damage = (amount - Combat.defenseOf(world.defs, e)).clamp(1, 1000000000)
+        }
+        e.health = (e.health - damage).clamp(0, e.maxHealth)
+        this.showDamage(e, damage, hit != null and hit!.critical)
+        if (not effect) {
+            e.safeTime = world.defs.entities.containsKey(e.type) ? world.defs.entities[e.type].safeTime : 0.4
+            if (Combat.hasClip(world.defs, e.type, "hurt") and not e.isAttacking()) {
+                e.play("hurt")
+            }
+        }
+        if (hit != null and not effect) {
+            e.push = hit!.push
+            &AttackDef a = world.defs.attacks[hit!.attack]
+            for (name in a.effects) {
+                if (world.defs.effects.containsKey(name) and (a.effectChance >= 1.0 or world.random() < a.effectChance)) {
+                    Combat.addEffect(world.defs, *e, name, by)
+                }
+            }
+        }
         Boolean scripted = entityScripts.containsKey(e.type)
         if (scripted) {
-            entityScripts[e.type].damaged(*world, *e, amount, by)
+            entityScripts[e.type].damaged(*world, *e, damage, effect ? 0 : by)
         }
-        if (e.health > 0) {
-            this.putBack(i, e)
-            return
-        }
-        if (scripted) {
+        if (e.health <= 0 and scripted) {
             entityScripts[e.type].died(*world, *e, by)
         }
         if (e.health > 0) {
             this.putBack(i, e)
-            return
-        }
-        if (e.id == world.state.player) {
+        } else if (e.id == world.state.player) {
             // the player begins again at the start of the world
             e.health = e.maxHealth
             e.position = world.map.playerStart
+            e.calm()
             this.putBack(i, e)
             world.say("쓰러졌습니다. 처음 위치에서 다시 시작합니다.")
+        } else {
+            if (Combat.hasClip(world.defs, e.type, "die")) {
+                Remains r = new Remains()
+                r.type = e.type.clone()
+                r.position = e.position
+                r.size = e.size
+                r.facing = e.facing
+                world.remains.add(r)
+            }
+            if (worldScripts.containsKey(world.map.id)) {
+                worldScripts[world.map.id].entityDied(*world, e, by)
+            }
+            this.fire(TriggerEvent.ENTITY_DIED, e.type, e.id)
+        }
+        // the attacker's script, when it is still there
+        Int64 k = this.indexOf(by)
+        if (hit != null and not effect and k >= 0 and entityScripts.containsKey(world.state.entities[k].type)) {
+            Entity attacker = world.state.entities.remove(k)
+            entityScripts[attacker.type].hit(*world, *attacker, id, hit!.attack)
+            this.putBack(k, attacker)
+        }
+    }
+
+    private function void showDamage(&Entity e, Int64 damage, Boolean critical) {
+        if (damage == 0) {
             return
         }
-        if (worldScripts.containsKey(world.map.id)) {
-            worldScripts[world.map.id].entityDied(*world, e, by)
-        }
-        this.fire(TriggerEvent.ENTITY_DIED, e.type, e.id)
+        Color c = damage < 0 ? Color(120, 230, 120, 255) : (critical ? Color(255, 206, 60, 255) : (e.id == world.state.player ? Color(255, 120, 110, 255) : Color.WHITE))
+        String text = damage < 0 ? f"+{-damage}" : (critical ? f"{damage}!" : f"{damage}")
+        world.popup(text, Vec2(e.position.x, e.position.y - e.size.y / 2.0 - 8.0), c)
     }
 
     // ------------------------------------------------------------------ triggers
@@ -755,6 +863,18 @@ public class Game {
             win.fillRect(Rect(view.x + 12.0, view.y + 12.0, 164.0, 22.0), Color(0, 0, 0, 150))
             win.fillRect(Rect(view.x + 14.0, view.y + 14.0, 160.0 * (health.castTo(Float32) / most.clamp(1, 1000000).castTo(Float32)).clamp(0.0, 1.0), 18.0), Color(196, 62, 62, 255))
             win.drawText(f, f"{health} / {most}", Vec2(view.x + 20.0, view.y + 11.0), Color.WHITE)
+            Float32 x = view.x + 12.0
+            for (s in world.player().effects.clone()) {
+                if (world.defs.effects.containsKey(s.effect)) {
+                    &EffectDef d = world.defs.effects[s.effect]
+                    String label = (d.name.isEmpty() ? s.effect.clone() : d.name.clone()) + (s.stacks > 1 ? f" x{s.stacks}" : "")
+                    Float32 w = f.measure(label) + 14.0
+                    win.fillRect(Rect(x, view.y + 38.0, w, 22.0), Color(0, 0, 0, 150))
+                    win.fillRect(Rect(x, view.y + 58.0, w * (s.left / d.duration.clamp(0.01, 100000.0)).clamp(0.0, 1.0), 2.0), d.color)
+                    win.drawText(f, label, Vec2(x + 7.0, view.y + 37.0), d.color)
+                    x += w + 4.0
+                }
+            }
             ItemStack[] items = world.player().items.clone()
             Int64 selected = world.player().selected
             Float32 left = view.x + view.width / 2.0 - 9.0 * 22.0
@@ -765,6 +885,12 @@ public class Game {
                 win.drawRect(slot, i == selected ? Color.YELLOW : Color(120, 120, 130, 200))
                 if (i < items.length()) {
                     renderer!.drawItem(win, world.defs, items[i].item, Rect(slot.x + 4.0, slot.y + 4.0, 32.0, 32.0))
+                    // how long a weapon still has to wait
+                    String attack = world.defs.items.containsKey(items[i].item) ? world.defs.items[items[i].item].attack.clone() : ""
+                    if (world.player().cooldowns.containsKey(attack) and world.defs.attacks.containsKey(attack)) {
+                        Float32 wait = (world.player().cooldowns[attack] / world.defs.attacks[attack].cooldown.clamp(0.01, 100000.0)).clamp(0.0, 1.0)
+                        win.fillRect(Rect(slot.x, slot.y + slot.height * (1.0 - wait), slot.width, slot.height * wait), Color(0, 0, 0, 130))
+                    }
                     if (items[i].count > 1) {
                         win.drawText(f"{items[i].count}", Vec2(slot.x + 26.0, slot.y + 28.0), 1.0, Color.WHITE)
                     }
@@ -828,6 +954,8 @@ public class Game {
             all.entities = defs.entities.clone()
             all.items = defs.items.clone()
             all.blocks = defs.blocks.clone()
+            all.attacks = defs.attacks.clone()
+            all.effects = defs.effects.clone()
             EditorLink.send("D", all.toJson().encode())
             return
         }

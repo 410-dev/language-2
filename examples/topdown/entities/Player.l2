@@ -13,17 +13,9 @@ public class Player extends EntityScript {
             self.face(way)
             world.move(self, way * (self.speed * dt))
         }
+        // 손에 든 무기의 공격, 무기가 없으면 주먹(attacks/punch.json)
         if (world.isPressed(Key.SPACE)) {
-            this.attack(world, self)
-        }
-    }
-
-    // 앞에 있는 적을 때린다. 검이 있으면 더 세다.
-    private function void attack(*World world, *Entity self) {
-        Vec2 hit = self.position + self.ahead() * 14.0
-        Int64 damage = self.countItem("sword") > 0 ? 3 : 1
-        for (id in world.entitiesIn(Rect(hit.x - 9.0, hit.y - 9.0, 18.0, 18.0))) {
-            world.damage(id, damage, self.id)
+            world.attack(self, world.attackOf(self))
         }
     }
 }

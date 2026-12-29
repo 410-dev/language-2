@@ -1,0 +1,114 @@
+{
+  "name": "왕 슬라임",
+  "texture": "textures/slime_king.png",
+  "frames": 7,
+  "size": {
+    "x": 26,
+    "y": 14
+  },
+  "health": 30,
+  "power": 0,
+  "defense": 1,
+  "speed": 24,
+  "attacks": [
+    "slam",
+    "goo"
+  ],
+  "props": {
+    "sight": 150
+  },
+  "clips": {
+    "idle": {
+      "loop": true,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.5
+        },
+        {
+          "column": 1,
+          "time": 0.4
+        }
+      ]
+    },
+    "walk": {
+      "loop": true,
+      "frames": [
+        {
+          "column": 0,
+          "time": 0.25
+        },
+        {
+          "column": 1,
+          "time": 0.25
+        }
+      ]
+    },
+    "slam": {
+      "loop": false,
+      "frames": [
+        {
+          "column": 2,
+          "time": 0.45
+        },
+        {
+          "column": 3,
+          "time": 0.2
+        },
+        {
+          "column": 2,
+          "time": 0.15,
+          "event": "hit"
+        },
+        {
+          "column": 0,
+          "time": 0.2
+        }
+      ]
+    },
+    "spit": {
+      "loop": false,
+      "frames": [
+        {
+          "column": 2,
+          "time": 0.3
+        },
+        {
+          "column": 1,
+          "time": 0.15,
+          "event": "hit"
+        },
+        {
+          "column": 0,
+          "time": 0.15
+        }
+      ]
+    },
+    "hurt": {
+      "loop": false,
+      "frames": [
+        {
+          "column": 4,
+          "time": 0.15
+        }
+      ]
+    },
+    "die": {
+      "loop": false,
+      "frames": [
+        {
+          "column": 4,
+          "time": 0.2
+        },
+        {
+          "column": 5,
+          "time": 0.25
+        },
+        {
+          "column": 6,
+          "time": 0.5
+        }
+      ]
+    }
+  }
+}

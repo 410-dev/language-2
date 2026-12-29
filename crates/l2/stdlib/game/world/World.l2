@@ -14,6 +14,8 @@ public class Definitions {
     public Dictionary[String, EntityDef] entities = {}
     public Dictionary[String, ItemDef] items = {}
     public Dictionary[String, BlockDef] blocks = {}
+    public Dictionary[String, AttackDef] attacks = {}
+    public Dictionary[String, EffectDef] effects = {}
     public Definitions() {}
 }
 
@@ -63,7 +65,35 @@ public class Controls {
     }
 }
 
-public enum WorldEventType { DAMAGE, REMOVE, PHASE, SCRIPT, SPAWNED, PICKED_UP }
+public enum WorldEventType { DAMAGE, HIT, EFFECT, REMOVE, PHASE, SCRIPT, SPAWNED, PICKED_UP }
+
+// How an attack hits.
+public class Hit {
+    // the name of its AttackDef; "" = an effect, which ignores defense and `safeTime`
+    public String attack = ""
+    public Boolean critical = false
+    public Vec2 push = Vec2(0.0, 0.0)
+    public Hit() {}
+}
+
+// A number that rises from who was hurt or healed.
+public class Popup {
+    public Vec2 position = Vec2(0.0, 0.0)
+    public String text = ""
+    public Color color = Color.WHITE
+    public Float32 age = 0.0
+    public Popup() {}
+}
+
+// An entity that is gone and whose clip "die" is still shown.
+public class Remains {
+    public String type = ""
+    public Vec2 position = Vec2(0.0, 0.0)
+    public Vec2 size = Vec2(0.0, 0.0)
+    public Direction facing = Direction.DOWN
+    public Float32 age = 0.0
+    public Remains() {}
+}
 
 // What a script asked for and what happens after it.
 public class WorldEvent {
@@ -72,6 +102,7 @@ public class WorldEvent {
     public Int64 by = 0
     public Int64 amount = 0
     public String text = ""
+    public Hit? hit
     public WorldEvent(WorldEventType type, Int64 id, Int64 by, Int64 amount, String text) {
         this.type = type
         this.id = id
@@ -95,6 +126,8 @@ public class World {
     public String? travelWorld
     public Vec2? travelPosition
     public Int64[] changedCells = []
+    public Popup[] popups = []
+    public Remains[] remains = []
     private Boolean[] solidCells = []
     private Random dice = new Random()
 
@@ -194,6 +227,9 @@ public class World {
         e.invulnerable = d.invulnerable
         e.solid = d.solid
         e.speed = d.speed
+        e.power = d.power
+        e.defense = d.defense
+        e.critChance = d.critChance
         e.items = d.items.clone()
         e.props = d.props.clone()
         e.id = this.takeId()
@@ -219,14 +255,155 @@ public class World {
         events.add(new WorldEvent(WorldEventType.DAMAGE, id, by, amount, ""))
     }
 
+    // ------------------------------------------------------------------ combat
+    // the attack of the item in its hand, or else the first one of its definition; "" = none
+    public function String attackOf(&Entity e) {
+        if (e.selected >= 0 and e.selected < e.items.length()) {
+            &String held = e.items[e.selected].item
+            if (defs.items.containsKey(held) and not defs.items[held].attack.isEmpty()) {
+                return defs.items[held].attack.clone()
+            }
+        }
+        if (defs.entities.containsKey(e.type) and not defs.entities[e.type].attacks.isEmpty()) {
+            return defs.entities[e.type].attacks[0].clone()
+        }
+        return ""
+    }
+
+    // begins an attack (attacks/*.json) in the direction it faces; false when it cannot now:
+    // it is attacking or stunned, has to wait, or has no ammunition
+    public function Boolean attack(*Entity e, &String attack) {
+        return this.beginAttack(e, attack, e.ahead())
+    }
+
+    // like attack(), towards a place
+    public function Boolean attackAt(*Entity e, &String attack, Vec2 target) {
+        Vec2 way = (target - e.position).normalized()
+        return this.beginAttack(e, attack, way.length() == 0.0 ? e.ahead() : way)
+    }
+
+    public function Boolean canAttack(&Entity e, &String attack) {
+        if (attack.isEmpty() or e.isAttacking() or e.cooldowns.containsKey(attack) or Combat.isStunned(defs, e)) {
+            return false
+        }
+        if (not defs.attacks.containsKey(attack)) {
+            throw IllegalArgumentException(f"there is no attack \"{attack}\"")
+        }
+        &AttackDef a = defs.attacks[attack]
+        return a.ammo.isEmpty() or e.countItem(a.ammo) > 0
+    }
+
+    private function Boolean beginAttack(*Entity e, &String attack, Vec2 aim) {
+        if (not this.canAttack(e, attack)) {
+            return false
+        }
+        AttackState s = new AttackState()
+        s.id = attack.clone()
+        s.aim = aim
+        e.attack = s
+        e.face(aim)
+        // the clip begins again
+        e.shown = ""
+        return true
+    }
+
+    // sends the projectiles of an attack on their way without an attacker, e.g. from a trap;
+    // `by` = who gets the credit, or 0
+    public function void shoot(&String attack, Vec2 from, Vec2 direction, Int64 by) {
+        if (not defs.attacks.containsKey(attack)) {
+            throw IllegalArgumentException(f"there is no attack \"{attack}\"")
+        }
+        Projectile p = new Projectile()
+        p.attack = attack.clone()
+        p.by = by
+        p.position = from
+        Int64 i = this.indexOf(by)
+        if (i >= 0) {
+            p.byType = state.entities[i].type.clone()
+        }
+        this.launch(p, direction.normalized())
+    }
+
+    // for the engine: all shots of the attack of `like`, spread around a direction
+    public function void launch(&Projectile like, Vec2 direction) {
+        Int64 shots = defs.attacks[like.attack].shots.clamp(1, 100)
+        Float32 spread = defs.attacks[like.attack].spread
+        for (Int64 i = 0; i < shots; i += 1) {
+            Float32 degrees = (i.castTo(Float32) - (shots - 1).castTo(Float32) / 2.0) * spread
+            Float32 a = degrees * 3.14159265 / 180.0
+            Projectile p = like.clone()
+            p.id = this.takeId()
+            p.direction = Vec2(direction.x * a.cosine() - direction.y * a.sine(), direction.x * a.sine() + direction.y * a.cosine())
+            state.projectiles.add(p)
+        }
+    }
+
+    // gives an entity an effect (effects/*.json) in the name of the entity `by` (0 = nobody)
+    public function void addEffect(Int64 id, &String effect, Int64 by) {
+        if (not defs.effects.containsKey(effect)) {
+            throw IllegalArgumentException(f"there is no effect \"{effect}\"")
+        }
+        events.add(new WorldEvent(WorldEventType.EFFECT, id, by, 1, effect.clone()))
+    }
+
+    // takes an effect away; "" = all of them
+    public function void removeEffect(Int64 id, &String effect) {
+        events.add(new WorldEvent(WorldEventType.EFFECT, id, 0, 0, effect.clone()))
+    }
+
+    // a short text that rises from a place, like the damage numbers (letters and digits only)
+    public function void popup(&String text, Vec2 position, Color color) {
+        Popup p = new Popup()
+        p.text = text.clone()
+        p.position = position
+        p.color = color
+        popups.add(p)
+    }
+
+    // whether a projectile is stopped here
+    public function Boolean stopsProjectiles(Rect area) {
+        if (not this.isAreaSolid(area)) {
+            return false
+        }
+        for (Int64 y = this.cell(area.y); y <= this.cell(area.y + area.height - 0.01); y += 1) {
+            for (Int64 x = this.cell(area.x); x <= this.cell(area.x + area.width - 0.01); x += 1) {
+                if (this.isSolid(x, y) and not this.isLow(x, y)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // solid only because of blocks that are low
+    private function Boolean isLow(Int64 x, Int64 y) {
+        if (not map.contains(x, y) or map.collision[y * map.width + x] == 1) {
+            return false
+        }
+        for (Int64 l = 0; l < map.layers.length(); l += 1) {
+            if (not map.layers[l].above) {
+                String b = map.blockAt(l, x, y)
+                if (not b.isEmpty() and defs.blocks.containsKey(b) and defs.blocks[b].solid and not defs.blocks[b].low) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     // ------------------------------------------------------------------ movement
     // moves by `step` pixels as far as solid blocks and entities allow; false when something
-    // was in the way
+    // was in the way. It gets less far while it attacks or is slowed down by an effect.
     public function Boolean move(*Entity e, Vec2 step) {
-        if (step.x == 0.0 and step.y == 0.0) {
+        if ((step.x == 0.0 and step.y == 0.0) or e.pace <= 0.0) {
             return true
         }
         e.moving = true
+        return this.shift(e, step * e.pace)
+    }
+
+    // like move(), but not by walking: always the whole way
+    public function Boolean shift(*Entity e, Vec2 step) {
         Float32 longest = step.x.abs() > step.y.abs() ? step.x.abs() : step.y.abs()
         Int64 parts = (longest / 6.0).ceil().castTo(Int64).clamp(1, 1000)
         Boolean free = true

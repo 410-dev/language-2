@@ -138,18 +138,28 @@ fn game_library() {
     assert!(pictures.windows(2).all(|p| p[0] == p[1]), "the backends draw different pictures");
 }
 
-/// Plays a scripted game with the `game.world` engine (spec 14.19), without a window.
+/// Plays scripted games with the `game.world` engine (spec 14.19), without a window.
 #[test]
 fn game_world() {
+    play_without_window("world");
+}
+
+/// Attacks, projectiles, effects and clips of the same engine.
+#[test]
+fn game_combat() {
+    play_without_window("combat");
+}
+
+fn play_without_window(name: &str) {
     let dir = root().join("game");
-    let want = std::fs::read_to_string(dir.join("world.out")).unwrap().replace("\r\n", "\n");
+    let want = std::fs::read_to_string(dir.join(format!("{}.out", name))).unwrap().replace("\r\n", "\n");
     for backend in ["interpreter", "bytecode", "compiler"] {
         if backend == "compiler" && !native_available() {
             continue;
         }
-        let project = std::env::temp_dir().join(format!("l2-world-{}-{}", backend, std::process::id()));
+        let project = std::env::temp_dir().join(format!("l2-{}-{}-{}", name, backend, std::process::id()));
         std::fs::create_dir_all(&project).unwrap();
-        let out = Command::new(bin()).args(["run", "--backend", backend, "world.l2"]).arg(&project).current_dir(&dir).output().unwrap();
+        let out = Command::new(bin()).args(["run", "--backend", backend]).arg(format!("{}.l2", name)).arg(&project).current_dir(&dir).output().unwrap();
         let _ = std::fs::remove_dir_all(&project);
         assert!(out.status.success(), "[{}] {}", backend, String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want, "[{}]", backend);

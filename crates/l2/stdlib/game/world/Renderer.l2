@@ -211,6 +211,78 @@ public class Renderer {
         win.draw(image, source, target, 0.0, tint)
     }
 
+    // ------------------------------------------------------------------ clips
+    // the image of a clip; without such a clip, the entity's own
+    public function Texture clipImage(&Definitions defs, &String type, &String clip) {
+        if (Combat.hasClip(defs, type, clip) and not defs.entities[type].clips[clip].texture.isEmpty()) {
+            return images.get(defs.entities[type].clips[clip].texture)
+        }
+        return images.get(defs.entities.containsKey(type) ? defs.entities[type].texture.clone() : "")
+    }
+
+    // the part of clipImage() to show after `time` seconds
+    public function Rect clipSource(&Definitions defs, &String type, &String clip, Direction facing, Float32 time) {
+        if (not Combat.hasClip(defs, type, clip)) {
+            Vec2 s = this.spriteSize(defs, type)
+            Boolean rows = defs.entities.containsKey(type) and defs.entities[type].directions
+            return Rect(0.0, rows ? facing.value().castTo(Float32) * s.y : 0.0, s.x, s.y)
+        }
+        &EntityDef d = defs.entities[type]
+        &ClipDef c = d.clips[clip]
+        Int64 column = c.frames[c.frameAt(time)].column
+        return this.cellSource(d, c, facing, column)
+    }
+
+    // the picture in a column of the image of a clip
+    public function Rect cellSource(&EntityDef d, &ClipDef c, Direction facing, Int64 column) {
+        Boolean own = not c.texture.isEmpty()
+        Texture image = images.get(own ? c.texture.clone() : d.texture.clone())
+        Int64 columns = (own ? c.columns : d.frames).clamp(1, 1000)
+        Boolean directions = own ? c.directions : d.directions
+        Float32 w = (image.width() / columns).castTo(Float32)
+        Float32 h = (image.height() / (directions ? 4 : 1)).castTo(Float32)
+        Int64 row = directions ? facing.value().castTo(Int64) : 0
+        return Rect(column.clamp(0, columns - 1).castTo(Float32) * w, row.castTo(Float32) * h, w, h)
+    }
+
+    // like spriteArea(), for a picture of a clip
+    public function Rect clipArea(&Definitions defs, &String type, &String clip, Rect source, Vec2 position, Vec2 size) {
+        Vec2 by = Combat.hasClip(defs, type, clip) ? defs.entities[type].clips[clip].offset : Vec2(0.0, 0.0)
+        return Rect(position.x - source.width / 2.0 + by.x, position.y + size.y / 2.0 - source.height + by.y, source.width, source.height)
+    }
+
+    private function void drawProjectile(*Window win, &Definitions defs, &Projectile p, Camera camera) {
+        if (not defs.attacks.containsKey(p.attack)) {
+            return
+        }
+        &ProjectileDef d = defs.attacks[p.attack].projectile
+        if (d.texture.isEmpty()) {
+            win.fillCircle(camera.toScreen(p.position), (d.size.x + d.size.y) / 4.0 * camera.zoom, d.color)
+            return
+        }
+        Texture image = images.get(d.texture)
+        Int64 frames = d.frames.clamp(1, 1000)
+        Float32 w = (image.width() / frames).castTo(Float32)
+        Float32 h = image.height().castTo(Float32)
+        Int64 frame = (p.age / d.frameTime.clamp(0.01, 100.0)).castTo(Int64) % frames
+        Float64 degrees = d.rotate ? (p.direction.y.castTo(Float64)).arcTangent2(p.direction.x.castTo(Float64)) * 180.0 / 3.141592653589793 : 0.0
+        win.draw(image, Rect(frame.castTo(Float32) * w, 0.0, w, h), camera.rectToScreen(Rect(p.position.x - w / 2.0, p.position.y - h / 2.0, w, h)), degrees, Color.WHITE)
+    }
+
+    // red while it is hurt, in the color of an effect it has
+    private function Color tintOf(&Definitions defs, &Entity e) {
+        if (e.safeTime > 0.0 and (e.safeTime * 20.0).castTo(Int64) % 2 == 0) {
+            return Color(255, 110, 110, 255)
+        }
+        for (s in e.effects) {
+            if (defs.effects.containsKey(s.effect)) {
+                Color c = defs.effects[s.effect].color
+                return Color((c.red.castTo(Int64) / 2 + 127).castTo(UInt8), (c.green.castTo(Int64) / 2 + 127).castTo(UInt8), (c.blue.castTo(Int64) / 2 + 127).castTo(UInt8), 255)
+            }
+        }
+        return Color.WHITE
+    }
+
     // the whole world as it is now
     public function void drawWorld(*Window win, *World world, Camera camera) {
         for (cell in world.changedCells) {
@@ -223,6 +295,12 @@ public class Renderer {
             Rect target = camera.rectToScreen(Rect(d.position.x - 6.0, d.position.y - 6.0 + bob, 12.0, 12.0))
             if (target.intersects(camera.view)) {
                 this.drawItem(win, world.defs, d.item, target)
+            }
+        }
+        for (r in world.remains) {
+            if (Combat.hasClip(world.defs, r.type, "die")) {
+                Rect source = this.clipSource(world.defs, r.type, "die", r.facing, r.age)
+                win.draw(this.clipImage(world.defs, r.type, "die"), source, camera.rectToScreen(this.clipArea(world.defs, r.type, "die", source, r.position, r.size)))
             }
         }
         // entities further down stand in front
@@ -238,11 +316,22 @@ public class Renderer {
             &Entity e = world.state.entities[i]
             Float32 time = world.defs.entities.containsKey(e.type) ? world.defs.entities[e.type].frameTime : 0.15
             Int64 frame = e.moving ? (e.age / time.clamp(0.01, 100.0)).castTo(Int64) : 0
-            Color tint = e.safeTime > 0.0 and (e.safeTime * 20.0).castTo(Int64) % 2 == 0 ? Color(255, 110, 110, 255) : Color.WHITE
+            Color tint = this.tintOf(world.defs, e)
+            if (Combat.hasClip(world.defs, e.type, e.shown)) {
+                Rect source = this.clipSource(world.defs, e.type, e.shown, e.facing, e.clipTime)
+                Rect place = camera.rectToScreen(this.clipArea(world.defs, e.type, e.shown, source, e.position, e.size))
+                if (place.intersects(camera.view)) {
+                    win.draw(this.clipImage(world.defs, e.type, e.shown), source, place, 0.0, tint)
+                }
+                continue
+            }
             Rect target = camera.rectToScreen(this.spriteArea(world.defs, e.type, e.position, e.size))
             if (target.intersects(camera.view)) {
                 this.drawEntity(win, world.defs, e.type, e.facing, frame, target, tint)
             }
+        }
+        for (p in world.state.projectiles) {
+            this.drawProjectile(win, world.defs, p, camera)
         }
         this.drawBlocks(win, world.map, world.defs, true, camera)
         for (i in order) {
@@ -255,6 +344,24 @@ public class Renderer {
             }
             if (world.settings.showBoxes) {
                 win.drawRect(camera.rectToScreen(e.box()), Color.YELLOW)
+                if (world.defs.attacks.containsKey(e.attack.id) and world.defs.attacks[e.attack.id].kind == AttackKind.MELEE) {
+                    win.drawRect(camera.rectToScreen(world.defs.attacks[e.attack.id].hitBox(e.position, e.attack.aim)), Combat.isStriking(world.defs, e) ? Color.RED : Color(240, 160, 60, 255))
+                }
+            }
+        }
+        if (world.settings.showBoxes) {
+            for (p in world.state.projectiles) {
+                if (world.defs.attacks.containsKey(p.attack)) {
+                    win.drawRect(camera.rectToScreen(Combat.boxOf(world.defs.attacks[p.attack], p)), Color.RED)
+                }
+            }
+        }
+        if (world.settings.showDamage) {
+            for (p in world.popups) {
+                Vec2 at = camera.toScreen(Vec2(p.position.x, p.position.y - p.age * 18.0))
+                Float32 x = at.x - p.text.length().castTo(Float32) * 8.0
+                win.drawText(p.text, Vec2(x + 2.0, at.y + 2.0), 2.0, Color(0, 0, 0, 200))
+                win.drawText(p.text, Vec2(x, at.y), 2.0, p.color)
             }
         }
     }

@@ -169,6 +169,7 @@ pub const STDLIB: &[(&str, &str)] = &[
     ("game.world.States", include_str!("../stdlib/game/world/States.l2")),
     ("game.world.Scripts", include_str!("../stdlib/game/world/Scripts.l2")),
     ("game.world.World", include_str!("../stdlib/game/world/World.l2")),
+    ("game.world.Combat", include_str!("../stdlib/game/world/Combat.l2")),
     ("game.world.Renderer", include_str!("../stdlib/game/world/Renderer.l2")),
     ("game.world.EditorLink", include_str!("../stdlib/game/world/EditorLink.l2")),
     ("game.world.Game", include_str!("../stdlib/game/world/Game.l2")),

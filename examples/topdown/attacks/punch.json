@@ -1,0 +1,13 @@
+{
+  "name": "주먹",
+  "damage": 1,
+  "reach": 12,
+  "width": 14,
+  "depth": 12,
+  "active": 0.08,
+  "recovery": 0.08,
+  "cooldown": 0.1,
+  "knockback": 8,
+  "moveFactor": 0.4,
+  "clip": "punch"
+}

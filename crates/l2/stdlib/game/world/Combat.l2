@@ -1,0 +1,324 @@
+@using sdk 1
+
+// game.world.Combat: how attacks, projectiles, effects and clips go on from step to step (spec
+// 14.19). game.world.Game calls it; scripts use the methods of World and Entity instead.
+//
+// Nobody is hurt here: a hit becomes an event of the world, which Game carries out.
+
+using game.*
+
+public class Combat {
+    // ------------------------------------------------------------------ numbers with effects
+    public static function Boolean isStunned(&Definitions defs, &Entity e) {
+        return e.effects.any((s) -> defs.effects.containsKey(s.effect) and defs.effects[s.effect].stun)
+    }
+
+    public static function Int64 powerOf(&Definitions defs, &Entity e) {
+        Int64 n = e.power
+        for (s in e.effects) {
+            if (defs.effects.containsKey(s.effect)) {
+                n += defs.effects[s.effect].power * s.stacks
+            }
+        }
+        return n
+    }
+
+    public static function Int64 defenseOf(&Definitions defs, &Entity e) {
+        Int64 n = e.defense
+        for (s in e.effects) {
+            if (defs.effects.containsKey(s.effect)) {
+                n += defs.effects[s.effect].defense * s.stacks
+            }
+        }
+        return n
+    }
+
+    private static function Float32 paceOf(&Definitions defs, &Entity e) {
+        if (Combat.isStunned(defs, e)) {
+            return 0.0
+        }
+        Float32 n = 1.0
+        for (s in e.effects) {
+            if (defs.effects.containsKey(s.effect)) {
+                n *= defs.effects[s.effect].speedFactor.clamp(0.0, 100.0)
+            }
+        }
+        if (defs.attacks.containsKey(e.attack.id)) {
+            n *= defs.attacks[e.attack.id].moveFactor.clamp(0.0, 100.0)
+        }
+        return n
+    }
+
+    // ------------------------------------------------------------------ one step of an entity
+    // before its script runs. `e` is not in the world, as in scripts.
+    public static function void update(*World world, *Entity e, Float32 dt) {
+        Dictionary[String, Float32] waiting = {}
+        for (k, t in e.cooldowns.kv()) {
+            if (t > dt) {
+                waiting[k.clone()] = t - dt
+            }
+        }
+        e.cooldowns = waiting
+        Combat.updateEffects(world, e, dt)
+        if (e.push.x != 0.0 or e.push.y != 0.0) {
+            Vec2 step = e.push * (dt * 14.0).clamp(0.0, 1.0)
+            e.push = e.push - step
+            if (not world.shift(e, step) or e.push.length() < 0.2) {
+                e.push = Vec2(0.0, 0.0)
+            }
+        }
+        if (e.isAttacking()) {
+            if (not world.defs.attacks.containsKey(e.attack.id)) {
+                e.attack = new AttackState()
+            } else if (Combat.isStunned(world.defs, e)) {
+                Combat.endAttack(world, e)
+            } else {
+                Combat.updateAttack(world, e, dt)
+            }
+        }
+        e.pace = Combat.paceOf(world.defs, e)
+    }
+
+    private static function void updateEffects(*World world, *Entity e, Float32 dt) {
+        for (Int64 i = e.effects.length() - 1; i >= 0; i -= 1) {
+            String id = e.effects[i].effect.clone()
+            if (not world.defs.effects.containsKey(id)) {
+                e.effects.remove(i)
+                continue
+            }
+            Int64 damage = world.defs.effects[id].damage * e.effects[i].stacks
+            Float32 interval = world.defs.effects[id].interval.clamp(0.05, 100000.0)
+            // no more than what is left of its time
+            Float32 passed = dt < e.effects[i].left ? dt : e.effects[i].left
+            e.effects[i].left -= dt
+            e.effects[i].next -= passed
+            for (; damage != 0 and e.effects[i].next <= 0.0001;) {
+                e.effects[i].next += interval
+                WorldEvent x = new WorldEvent(WorldEventType.HIT, e.id, e.effects[i].by, damage, id.clone())
+                x.hit = new Hit()
+                world.events.add(x)
+            }
+            if (e.effects[i].left <= 0.0) {
+                e.effects.remove(i)
+            }
+        }
+    }
+
+    // gives an effect, or starts it again
+    public static function void addEffect(&Definitions defs, *Entity e, &String effect, Int64 by) {
+        &EffectDef d = defs.effects[effect]
+        Int64 at = e.effects.findIndex((s) -> s.effect == effect)
+        if (at >= 0) {
+            e.effects[at].left = d.duration
+            e.effects[at].by = by
+            e.effects[at].stacks = (e.effects[at].stacks + 1).clamp(1, d.maxStacks.clamp(1, 1000000))
+            return
+        }
+        EffectState s = new EffectState()
+        s.effect = effect.clone()
+        s.left = d.duration
+        s.next = d.interval.clamp(0.05, 100000.0)
+        s.by = by
+        e.effects.add(s)
+    }
+
+    // ------------------------------------------------------------------ attacks
+    // the clip that belongs to an attack; "" when the entity has none
+    public static function String clipOfAttack(&Definitions defs, &String type, &String attack) {
+        if (not defs.attacks.containsKey(attack) or not defs.entities.containsKey(type)) {
+            return ""
+        }
+        String name = defs.attacks[attack].clip.isEmpty() ? "attack" : defs.attacks[attack].clip.clone()
+        return Combat.hasClip(defs, type, name) ? name : ""
+    }
+
+    // when an attack strikes, in seconds from its beginning
+    public static function Float32[] strikesOf(&Definitions defs, &String type, &String attack) {
+        Float32[] at = Float32.array()
+        String clip = Combat.clipOfAttack(defs, type, attack)
+        if (not clip.isEmpty()) {
+            &ClipDef c = defs.entities[type].clips[clip]
+            for (Int64 i = 0; i < c.frames.length(); i += 1) {
+                if (c.frames[i].event == "hit") {
+                    at.add(c.startOf(i))
+                }
+            }
+        }
+        if (at.isEmpty()) {
+            at.add(defs.attacks[attack].windup.clamp(0.0, 1000.0))
+        }
+        return at
+    }
+
+    // whether the attack hits right now
+    public static function Boolean isStriking(&Definitions defs, &Entity e) {
+        if (not defs.attacks.containsKey(e.attack.id) or e.attack.strikes == 0) {
+            return false
+        }
+        Float32[] at = Combat.strikesOf(defs, e.type, e.attack.id)
+        Int64 last = e.attack.strikes.clamp(1, at.length()) - 1
+        return e.attack.time <= at[last] + defs.attacks[e.attack.id].active
+    }
+
+    private static function void updateAttack(*World world, *Entity e, Float32 dt) {
+        AttackDef a = world.defs.attacks[e.attack.id].clone()
+        Float32[] at = Combat.strikesOf(world.defs, e.type, e.attack.id)
+        e.attack.time += dt
+        Boolean now = Combat.isStriking(world.defs, e)
+        for (; e.attack.strikes < at.length() and at[e.attack.strikes] <= e.attack.time;) {
+            // every strike hits at least once, however short it is
+            e.attack.strikes += 1
+            e.attack.struck = Int64.array()
+            now = true
+            if (a.kind == AttackKind.PROJECTILE and (a.ammo.isEmpty() or e.takeItem(a.ammo, 1))) {
+                Projectile p = new Projectile()
+                p.attack = a.id.clone()
+                p.by = e.id
+                p.byType = e.type.clone()
+                p.position = e.position
+                p.power = Combat.powerOf(world.defs, e)
+                p.critChance = e.critChance
+                world.launch(p, e.attack.aim)
+            }
+        }
+        if (now and a.kind == AttackKind.MELEE) {
+            for (id in world.entitiesIn(a.hitBox(e.position, e.attack.aim))) {
+                if (e.attack.struck.contains(id) or (not a.hitsOwnType and world.entity(id).type == e.type)) {
+                    continue
+                }
+                e.attack.struck.add(id)
+                Combat.strike(world, a, id, e.id, Combat.powerOf(world.defs, e), e.critChance, e.attack.aim)
+            }
+        }
+        if (e.attack.strikes >= at.length() and e.attack.time >= at[at.length() - 1] + a.active + a.recovery) {
+            Combat.endAttack(world, e)
+        }
+    }
+
+    private static function void endAttack(*World world, *Entity e) {
+        Float32 wait = world.defs.attacks[e.attack.id].cooldown
+        if (wait > 0.0) {
+            e.cooldowns[e.attack.id.clone()] = wait
+        }
+        e.attack = new AttackState()
+    }
+
+    private static function void strike(*World world, &AttackDef a, Int64 target, Int64 by, Int64 power, Float32 critChance, Vec2 aim) {
+        Hit h = new Hit()
+        h.attack = a.id.clone()
+        Float32 chance = a.critChance + critChance
+        h.critical = chance > 0.0 and world.random() < chance
+        h.push = aim * a.knockback
+        Int64 damage = a.damage + power
+        if (h.critical) {
+            damage = (damage.castTo(Float32) * a.critFactor).round().castTo(Int64)
+        }
+        WorldEvent x = new WorldEvent(WorldEventType.HIT, target, by, damage.clamp(0, 1000000000), a.id.clone())
+        x.hit = h
+        world.events.add(x)
+    }
+
+    // ------------------------------------------------------------------ projectiles
+    public static function void moveProjectiles(*World world, Float32 dt) {
+        Projectile[] flying = world.state.projectiles.clone()
+        Projectile[] left = []
+        for (p in flying) {
+            if (world.defs.attacks.containsKey(p.attack)) {
+                Projectile q = p.clone()
+                if (Combat.fly(world, *q, dt)) {
+                    left.add(q)
+                }
+            }
+        }
+        world.state.projectiles = left
+    }
+
+    // moves one; false when it is gone
+    private static function Boolean fly(*World world, *Projectile p, Float32 dt) {
+        AttackDef a = world.defs.attacks[p.attack].clone()
+        Float32 way = (a.projectile.speed * dt).clamp(0.0, 10000.0)
+        // in short steps, so that it does not jump over anything
+        Int64 parts = (way / 4.0).ceil().castTo(Int64).clamp(1, 1000)
+        p.age += dt
+        for (Int64 i = 0; i < parts; i += 1) {
+            p.position = p.position + p.direction * (way / parts.castTo(Float32))
+            Rect box = Combat.boxOf(a, p)
+            if (not a.projectile.throughWalls and world.stopsProjectiles(box)) {
+                return false
+            }
+            for (id in world.entitiesIn(box)) {
+                if (id == p.by or p.struck.contains(id) or (not a.hitsOwnType and world.entity(id).type == p.byType)) {
+                    continue
+                }
+                p.struck.add(id)
+                Combat.strike(world, a, id, p.by, p.power, p.critChance, p.direction)
+                if (p.struck.length() > a.projectile.pierce) {
+                    return false
+                }
+            }
+        }
+        p.travelled += way
+        return p.travelled < a.projectile.range
+    }
+
+    public static function Rect boxOf(&AttackDef a, &Projectile p) {
+        Vec2 s = a.projectile.size
+        return Rect(p.position.x - s.x / 2.0, p.position.y - s.y / 2.0, s.x, s.y)
+    }
+
+    // ------------------------------------------------------------------ clips
+    public static function Boolean hasClip(&Definitions defs, &String type, &String clip) {
+        return not clip.isEmpty() and defs.entities.containsKey(type) and defs.entities[type].clips.containsKey(clip) and not defs.entities[type].clips[clip].frames.isEmpty()
+    }
+
+    // which clip an entity shows now; "" = the pictures of its definition
+    public static function String clipOf(&Definitions defs, &Entity e) {
+        if (Combat.hasClip(defs, e.type, e.clip)) {
+            return e.clip.clone()
+        }
+        if (e.isAttacking()) {
+            String attack = Combat.clipOfAttack(defs, e.type, e.attack.id)
+            if (not attack.isEmpty()) {
+                return attack
+            }
+        }
+        String basic = e.moving ? "walk" : "idle"
+        return Combat.hasClip(defs, e.type, basic) ? basic : ""
+    }
+
+    // after the script of an entity: goes on with its clip; returns the events of the frames
+    // that begin
+    public static function String[] animate(&Definitions defs, *Entity e, Float32 dt) {
+        String[] events = []
+        String name = Combat.clipOf(defs, e)
+        Float32 before = e.clipTime
+        if (name != e.shown) {
+            e.shown = name.clone()
+            e.clipTime = 0.0
+            before = -1.0
+        } else {
+            e.clipTime += dt
+        }
+        if (name.isEmpty()) {
+            return events
+        }
+        &ClipDef c = defs.entities[e.type].clips[name]
+        Float32 all = c.length()
+        // a clip that repeats begins again within this step
+        Boolean around = c.loop and e.clipTime >= all
+        if (around) {
+            e.clipTime -= (e.clipTime / all).floor() * all
+        }
+        for (Int64 i = 0; i < c.frames.length(); i += 1) {
+            Float32 start = c.startOf(i)
+            Boolean begins = around ? start > before or start <= e.clipTime : start > before and start <= e.clipTime
+            if (begins and not c.frames[i].event.isEmpty() and c.frames[i].event != "hit") {
+                events.add(c.frames[i].event.clone())
+            }
+        }
+        if (not c.loop and e.clipTime >= all and e.clip == name) {
+            e.clip = ""
+        }
+        return events
+    }
+}
