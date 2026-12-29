@@ -591,6 +591,9 @@ public class CodeView {
         else if (head.containsMatch("(dropItem|addItem|takeItem|countItem|itemName|ItemStack)\\([^()]*$") or head.containsMatch("\\.item\\s*[=!]=\\s*$")) { kinds = ["items"] }
         else if (head.containsMatch("setBlock\\(.*$") or head.containsMatch("block\\([^()]*\\)\\s*[=!]=\\s*$")) { kinds = ["blocks"] }
         else if (head.containsMatch("travel\\([^()]*$")) { kinds = ["worlds"] }
+        else if (head.containsMatch("(attack|attackAt|canAttack|shoot)\\(.*$")) { kinds = ["attacks"] }
+        else if (head.containsMatch("(addEffect|removeEffect|hasEffect)\\([^\"]*$")) { kinds = ["effects"] }
+        else if (head.containsMatch("\\.play\\([^()]*$")) { kinds = ["clips"] }
         else if (head.containsMatch("props\\[\\s*$")) { kinds = ["props"] }
         String[] out = []
         for (k in kinds) {

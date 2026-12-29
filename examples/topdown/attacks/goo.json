@@ -6,10 +6,7 @@
   "cooldown": 2.5,
   "knockback": 0,
   "moveFactor": 0,
-  "effects": [
-    "poison",
-    "sticky"
-  ],
+  "effects": ["poison", "sticky"],
   "effectChance": 0.7,
   "clip": "spit",
   "shots": 3,
@@ -19,10 +16,7 @@
     "frames": 2,
     "frameTime": 0.15,
     "rotate": false,
-    "size": {
-      "x": 6,
-      "y": 6
-    },
+    "size": {"x": 6, "y": 6},
     "speed": 95,
     "range": 170
   }

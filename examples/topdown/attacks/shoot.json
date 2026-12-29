@@ -11,10 +11,7 @@
   "ammo": "arrow",
   "projectile": {
     "texture": "textures/arrow_shot.png",
-    "size": {
-      "x": 5,
-      "y": 5
-    },
+    "size": {"x": 5, "y": 5},
     "speed": 220,
     "range": 200
   }

@@ -5,7 +5,7 @@ double 284 705
 wait 3
 click 376 705
 wait 3
-click 1240 264
+click 1240 298
 wait 2
 text 11
 wait 4
@@ -17,6 +17,18 @@ press 700 400
 move 800 400
 wait 2
 release 800 400
+wait 3
+click 254 652
+wait 2
+double 652 705
+wait 3
+click 744 705
+wait 3
+click 1240 363
+wait 2
+text 9
+wait 4
+key ENTER
 wait 3
 down LEFT_CTRL
 key S

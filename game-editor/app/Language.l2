@@ -106,6 +106,7 @@ public class Language {
     // reads the names of the project's entities, items, blocks, worlds, images and values
     public function void loadNames() {
         String[] props = []
+        String[] clips = []
         for (kind in Project.KINDS) {
             String dir = Path.join(root, kind)
             String[] ids = []
@@ -115,8 +116,12 @@ public class Language {
                         ids.add(f.substring(0, f.length() - 5))
                         if (kind != "worlds") {
                             try {
-                                for (k in Node.parse(File.readText(Path.join(dir, f))).get("props").keys) {
+                                Node n = Node.parse(File.readText(Path.join(dir, f)))
+                                for (k in n.get("props").keys) {
                                     if (not props.contains(k)) { props.add(k) }
+                                }
+                                for (k in n.get("clips").keys) {
+                                    if (not clips.contains(k)) { clips.add(k) }
                                 }
                             } catch (RuntimeException e) {
                                 // a broken file: reported by the editor's main window
@@ -128,6 +133,7 @@ public class Language {
             names[kind] = ids
         }
         names["props"] = props
+        names["clips"] = clips
         String[] images = []
         if (Directory.exists(Path.join(root, "textures"))) {
             for (f in Directory.list(Path.join(root, "textures"))) { images.add("textures/" + f) }

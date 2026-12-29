@@ -1,5 +1,1 @@
-{
-  "name": "화살",
-  "texture": "textures/arrow.png",
-  "maxStack": 99
-}
+{"name": "화살", "texture": "textures/arrow.png", "maxStack": 99}

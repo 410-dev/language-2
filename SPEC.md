@@ -1601,6 +1601,8 @@ entities/slime.json   entities/Slime.l2   EntityDef,  class Slime extends Entity
 items/potion.json     items/Potion.l2     ItemDef,    class Potion extends ItemScript
 blocks/chest.json     blocks/Chest.l2     BlockDef,   class Chest extends BlockScript
 worlds/village.json   worlds/Village.l2   WorldDef,   class Village extends WorldScript
+attacks/slash.json                        AttackDef   엔티티와 아이템(무기)이 이름으로 쓰는 공격
+effects/poison.json                       EffectDef   공격이 남기는 상태이상
 textures/*.png        main.l2             스크립트를 등록하는 엔트리 파일 (에디터가 만든다)
 ```
 ```
@@ -1615,12 +1617,18 @@ public class Slime extends EntityScript {
 ```
 - **정의와 상태**: `*Def`는 파일에서 읽어 실행 중에 바뀌지 않는다. 바뀌는 값은 `Entity`, `WorldState`(엔티티, 떨어진 아이템, 바뀐 블록, 실행된 트리거), `PhaseState`, `GameState`(플래그, 다녀온 월드), `SettingState`다. 월드를 떠나면 `WorldState`가 `GameState.worlds`에 남고, 돌아오면 그대로 이어진다.
 - **스크립트**: 필요한 메서드만 재정의한다. 객체 하나가 그 종류의 모든 엔티티에 쓰이므로 엔티티마다 다른 값은 `self.props`에 둔다.
-  - `EntityScript`: `define`, `spawned`, `update`, `interact`, `touch`, `damaged`, `died`
+  - `EntityScript`: `define`, `spawned`, `update`, `interact`, `touch`, `hit`(자기 공격이 맞았다), `animationEvent`, `damaged`, `died`
   - `ItemScript`: `define`, `use`, `useOn`, `useOnBlock`, `pickedUp`
   - `BlockScript`: `define`, `interact`, `stepped`
   - `WorldScript`: `started`, `update`, `entityDied`, `phaseChanged`, `action`
-- **World**: 다른 엔티티는 ID로 다룬다. `entity(id)`(`*Entity`), `has`, `find(type)`, `nearest`, `entitiesIn(rect)`, `player()`, `spawn`, `remove`, `damage(id, amount, by)`, `move(self, step)`, `moveTowards`, `block`, `setBlock`, `blockData`, `isSolid`, `dropItem`, `say`, `flag`/`setFlag`, `phase`/`setPhase`, `travel`, `isDown`/`isPressed`, `moveInput()`, `random()`, `log`.
+- **World**: 다른 엔티티는 ID로 다룬다. `entity(id)`(`*Entity`), `has`, `find(type)`, `nearest`, `entitiesIn(rect)`, `player()`, `spawn`, `remove`, `damage(id, amount, by)`, `move(self, step)`, `moveTowards`, `block`, `setBlock`, `blockData`, `isSolid`, `dropItem`, `say`, `flag`/`setFlag`, `phase`/`setPhase`, `travel`, `isDown`/`isPressed`, `moveInput()`, `random()`, `log`. 전투: `attack(self, id)`, `attackAt(self, id, target)`, `attackOf(self)`, `canAttack`, `shoot(id, from, direction, by)`, `addEffect`/`removeEffect(id, effect)`, `popup`.
 - 스크립트가 도는 동안 `self`는 월드에서 빠져 있어 `world.has(self.id)`는 `false`다. `damage`와 `remove`는 스크립트가 끝난 뒤 적용되므로 `self`에도 쓸 수 있다.
+- **공격**(`AttackDef`): 준비(`windup`) → 판정(`active`) → 마무리(`recovery`) → 재사용 대기(`cooldown`) 순서로 진행한다. `world.attack(self, world.attackOf(self))`는 손에 든 아이템의 `attack`, 없으면 엔티티의 첫 `attacks`를 쓰고, 지금 할 수 없으면 `false`를 돌려준다.
+  - `MELEE`는 공격자에서 `reach`만큼 떨어진 `width` x `depth` 상자에 든 엔티티를 타격마다 한 번 맞힌다. `PROJECTILE`은 `shots`개를 `spread`도 간격으로 쏘고 `ammo` 아이템을 하나 쓴다. 투사체는 막힌 블록에서 사라지며(`low` 블록은 지나간다), `pierce`개까지 관통한다.
+  - 피해 = (`damage` + 공격자의 `power`) x 치명타(`critChance`, `critFactor`) - 맞은 쪽의 `defense`, 최소 1. 맞으면 `knockback`만큼 밀려나고 `safeTime` 동안 다시 맞지 않는다. `hitsOwnType`이 아니면 같은 종류끼리는 맞지 않는다. `world.damage()`도 방어력의 영향을 받는다.
+  - 공격하는 동안 `move`는 `moveFactor`만큼만 움직이고 방향은 바뀌지 않는다.
+- **상태이상**(`EffectDef`): `duration` 동안 `interval`마다 `damage`(방어력과 무적 시간을 무시하며 음수면 회복), 속도 배율, 공격력·방어력 증감, `stun`(스크립트의 `update`를 부르지 않는다). 다시 걸리면 시간이 처음부터 시작하고 `maxStacks`까지 중첩된다. 지속 피해의 `damaged`는 `by`가 0이다.
+- **클립**(`EntityDef.clips`): 이름 있는 애니메이션. 프레임마다 그림 번호(`column`), 시간, 이벤트가 있다. 엔진이 `idle`, `walk`, `attack`(또는 공격의 `clip`), `hurt`, `die`를 알아서 재생하고, 그 밖의 것은 `self.play(name)`으로 재생한다. 클립이 없으면 `frames`가 걸을 때 차례로 보인다. 공격 클립에 이벤트 `hit`이 있으면 `windup` 대신 그 프레임에서 타격한다(여러 번이면 여러 번). 다른 이름은 `animationEvent`가 받는다. `offset`은 발 아래까지 그려진 그림을 내린다.
 - **트리거**: 이벤트(`ENTER`, `LEAVE`, `INTERACT`, `START`, `ENTITY_DIED`, `PHASE`)가 일어나고 조건이 모두 맞으면 동작들을 실행한다. 복잡한 일은 동작 `SCRIPT`로 `WorldScript.action(name)`을 부른다.
 - **실행**: `language-2 run main.l2`(프로젝트 폴더에서). 방향키·WASD 이동, E 상호작용, 숫자 키로 고르고 F 사용, F5 저장, F9 불러오기, F11 전체 화면. `--world`, `--at x y`로 시작 위치를 정한다.
 

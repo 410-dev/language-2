@@ -1,0 +1,93 @@
+@using sdk 1
+@compiler(MemoryManagement=manual)
+@runtime bytecode interpreter compiler
+// The game editor's project files, changed by two windows at once. Runs next to game-editor/app
+// (crates/l2/tests/programs.rs), without a window; the argument is a copy of examples/topdown.
+using stdio as stdio
+using io.*
+using app.*
+
+function String? set(Project p, String key, String field, Node value) {
+    Node n = p.nodes[key].copy()
+    n.put(field, value)
+    return p.setNode(key, n, field, "")
+}
+
+function String show(Project p) {
+    Node n = p.nodes["entities/slime"]
+    return f"health {n.get("health").integer}, speed {n.get("speed").write(-1)}, clips {n.get("clips").keys}"
+}
+
+function void dropClip(Project p, String clip) {
+    Node n = p.nodes["entities/slime"].copy()
+    Node clips = n.get("clips")
+    clips.removeAt(clips.indexOf(clip))
+    p.setNode("entities/slime", n, "clips", "")
+}
+
+function void main(String[] args) {
+    String root = args[0]
+    // `a` is the main window, `b` the animation editor
+    Project a = new Project(root)
+    a.load()
+    Project b = new Project(root)
+    b.load()
+    a.log = []
+
+    // each changes something else; `a` has not saved yet
+    set(a, "entities/slime", "health", Node.ofInteger(77))
+    dropClip(b, "hurt")
+    b.saveAll()
+    a.watch()
+    stdio.println(f"merged: {show(a)}, unsaved {a.dirty}")
+    a.undo()
+    stdio.println(f"undone: {show(a)}")
+    a.redo()
+    a.saveAll()
+    b.watch()
+    stdio.println(f"the other: {show(b)}, unsaved {b.dirty}")
+    b.undo()
+    stdio.println(f"the other, undone: {show(b)}")
+    b.redo()
+
+    // saved right after the other window, before looking at the files
+    b.saveAll()
+    set(a, "entities/slime", "speed", Node.ofInteger(5))
+    dropClip(b, "die")
+    b.saveAll()
+    a.saveAll()
+    stdio.println(f"at once: {show(a)}")
+
+    // both change the same value: the own one stays, and the console tells
+    set(a, "entities/slime", "health", Node.ofInteger(1))
+    set(b, "entities/slime", "health", Node.ofInteger(2))
+    b.saveAll()
+    a.watch()
+    stdio.println(f"conflict: {show(a)}")
+    for (l in a.log) { stdio.println(l.text) }
+    a.saveAll()
+
+    // new names are used everywhere
+    a.rename("attacks", "goo", "slime_ball")
+    a.rename("effects", "poison", "venom")
+    a.rename("items", "arrow", "bolt")
+    a.rename("attacks", "slash", "cut")
+    stdio.println(f"{a.nodes["entities/slime_king"].get("attacks").write(-1)} {a.nodes["attacks/slime_ball"].get("effects").write(-1)} {a.nodes["attacks/shoot"].get("ammo").text} {a.nodes["items/sword"].get("attack").text}")
+    stdio.println(f"{a.uses("effects", "venom")} {a.uses("attacks", "cut")} {a.uses("attacks", "bump")} {a.hasScript("attacks", "cut")} {a.dirty}")
+    a.delete("effects", "venom")
+    stdio.println(f"{a.ids("effects")} {a.defs.effects.containsKey("venom")}")
+
+    // the image of the king's pictures: 1 is removed, 6 goes to the front, one is new
+    SheetUses s = new SheetUses(root, Path.join(root, "textures", "slime_king.png"), [])
+    stdio.println(f"{s.columns} x {s.rows}")
+    stdio.println(f"{s.update([10, 11, 12, 13, 14, 15, 16], [16, 10, 12, 20, 13, 14, 15])}")
+    Node king = Node.parse(File.readText(Path.join(root, "entities/slime_king.json")))
+    for (i, k in king.get("clips").keys.kv()) {
+        stdio.println(f"{k} {king.get("clips").items[i].get("frames").items.map((f) -> f.get("column").integer)}")
+    }
+    // an image that only a script names, and one of a clip
+    stdio.println(f"{new SheetUses(root, Path.join(root, "textures", "slime.png"), []).columns} {new SheetUses(root, Path.join(root, "textures", "slime.png"), ["slime"]).columns}")
+    SheetUses c = new SheetUses(root, Path.join(root, "textures", "player_slash.png"), [])
+    stdio.println(f"{c.columns} x {c.rows} {c.update([1, 2, 3, 4], [1, 2, 3, 4, 5])} {Node.parse(File.readText(Path.join(root, "entities/player.json"))).get("frames").integer}")
+    stdio.println(SheetUses.projectOf(Path.join(root, "textures", "slime.png")) == root)
+}

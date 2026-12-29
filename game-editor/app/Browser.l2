@@ -343,7 +343,7 @@ public class Browser {
                 this.openCreate(ui, here)
             }
         }
-        String where = tab == 0 ? here.path : here.key.replace("def:", "").replace("/", " › ").replace("objects", "객체").replace("worlds", "월드").replace("entities", "엔티티").replace("items", "아이템").replace("blocks", "블록").replace("triggers", "트리거")
+        String where = tab == 0 ? here.path : here.key.replace("def:", "").replace("/", " › ").replace("objects", "객체").replace("worlds", "월드").replace("entities", "엔티티").replace("items", "아이템").replace("blocks", "블록").replace("triggers", "트리거").replace("attacks", "공격").replace("effects", "효과")
         ui.label(Rect(bar.x + 44.0, bar.y, x - bar.x - 50.0, 30.0), where, Theme.DIM)
     }
 
@@ -524,6 +524,8 @@ public class Browser {
                 return "월드"
             case e.kind == "trigger":
                 return "트리거"
+            case e.kind == "attacks" or e.kind == "effects":
+                return Project.kindName(e.kind)
             default:
                 return "블록"
         }
@@ -580,6 +582,12 @@ public class Browser {
             ui.fill(Rect(r.x + s * 0.06, r.y + s * 0.14, s * 0.88, s * 0.72), Color(84, 146, 80, 255))
             ui.fill(Rect(r.x + s * 0.06, r.y + s * 0.5, s * 0.5, s * 0.36), Color(72, 122, 190, 255))
             ui.fill(Rect(r.x + s * 0.6, r.y + s * 0.26, s * 0.2, s * 0.2), Color(150, 116, 80, 255))
+        } else if (kind == "attacks" and p.defs.attacks.containsKey(id)) {
+            this.attackThumb(ui, r, id)
+        } else if (kind == "effects" and p.defs.effects.containsKey(id)) {
+            Float32 s = r.width
+            ui.win.fillCircle(Vec2(r.x + s * 0.5, r.y + s * 0.6), s * 0.3, p.defs.effects[id].color)
+            ui.win.fillCircle(Vec2(r.x + s * 0.5, r.y + s * 0.32), s * 0.16, p.defs.effects[id].color)
         } else if (kind == "trigger") {
             ui.fill(r, Color(240, 190, 60, 50))
             ui.frame(r, Theme.WARN)
@@ -591,6 +599,31 @@ public class Browser {
                 String x = (Path.extension(e.path) ?? "").toUpperCase()
                 ui.smallText(x, r.x + (s - ui.small.measure(x)) / 2.0, r.y + s * 0.34, Theme.TEXT)
             }
+        }
+    }
+
+    // the weapon that uses an attack, or its projectile, or a blow
+    private function void attackThumb(Ui ui, Rect r, String id) {
+        Project p = app.project
+        for (item, d in p.defs.items.kv()) {
+            if (d.attack == id) {
+                app.map.renderer.drawItem(ui.win, p.defs, item, r)
+                return
+            }
+        }
+        ProjectileDef shot = p.defs.attacks[id].projectile
+        if (p.defs.attacks[id].kind == AttackKind.PROJECTILE and not shot.texture.isEmpty()) {
+            Texture t = app.images().get(shot.texture)
+            Float32 w = (t.width() / shot.frames.clamp(1, 1000)).castTo(Float32)
+            Float32 h = t.height().castTo(Float32)
+            Float32 k = r.width * 0.7 / (w > h ? w : h)
+            ui.win.draw(t, Rect(0.0, 0.0, w, h), Rect(r.x + (r.width - w * k) / 2.0, r.y + (r.height - h * k) / 2.0, w * k, h * k))
+            return
+        }
+        for (Int64 i = 0; i < 3; i += 1) {
+            Float32 n = i.castTo(Float32)
+            Float32 s = r.width
+            ui.win.drawLine(Vec2(r.x + s * (0.2 + n * 0.2), r.y + s * 0.85), Vec2(r.x + s * (0.4 + n * 0.2), r.y + s * 0.15), Theme.WARN)
         }
     }
 
@@ -653,6 +686,8 @@ public class Browser {
             this.item("열기", "open")
             if (k == "entities" or k == "items" or k == "blocks" or k == "worlds") { this.item("코드 편집", "code") }
             if (k == "placement") { this.item("코드 편집", "code") }
+            if (k == "entities" or k == "placement") { this.item("애니메이션 편집", "clips") }
+            if (k == "entities" or k == "items" or k == "blocks") { this.item("그림 편집", "picture") }
             if (k == "file" and e.path.endsWith(".png")) { this.item("이미지 편집", "image") }
             Boolean fixed = k == "group" or k == "part" or k == "objects" or k == "blockgroup" or (k == "worlds" and e.selection == null) or (k == "cell")
             if (not fixed) {
@@ -748,6 +783,10 @@ public class Browser {
                 this.open(e)
             case action == "code":
                 app.openCodeOf(e.selection!)
+            case action == "clips":
+                app.openAnimation(e.selection!, "")
+            case action == "picture":
+                app.openPictureOf(e.selection!)
             case action == "image":
                 app.openImage(e.path)
             case action == "new":
@@ -764,7 +803,8 @@ public class Browser {
                 String text = "\"" + e.label + "\""
                 if (e.selection != null and e.selection!.isDefinition()) {
                     Int64 n = app.project.uses(e.kind, e.selection!.id)
-                    text += n > 0 ? f"\n월드에서 {n}번 쓰이고 있습니다. 그 자리는 분홍색으로 표시됩니다." : ""
+                    Boolean combat = e.kind == "attacks" or e.kind == "effects"
+                    text += n == 0 ? "" : (combat ? f"\n다른 정의에서 {n}번 쓰이고 있습니다." : f"\n월드에서 {n}번 쓰이고 있습니다. 그 자리는 분홍색으로 표시됩니다.")
                     text += "\n파일은 프로젝트의 .trash 폴더로 옮겨집니다."
                 } else if (e.kind == "file" or e.kind == "dir") {
                     text += "\n프로젝트의 .trash 폴더로 옮겨집니다."

@@ -1,0 +1,143 @@
+@using sdk 1
+
+// app.SheetUses: which definitions of a project show an image, how they divide it into pictures,
+// and what has to change in them when pictures are added, moved or removed. Works on the files,
+// so that the image editor does not have to know the rest of the project; the other windows
+// notice the change.
+
+using game.world.*
+using io.*
+using app.*
+
+public class SheetUses {
+    private String root
+    // the image as definitions name it, e.g. "textures/slime.png"
+    private String image
+    // entities whose script registers the image
+    private String[] entities
+    // how the image is divided; 0 = no definition says it
+    public Int64 columns = 0
+    public Int64 rows = 1
+
+    public SheetUses(String root, String path, String[] entities) {
+        this.root = root
+        String base = Path.normalize(root) + Path.separator()
+        this.image = path.startsWith(base) ? path.substring(base.length(), path.length()) : ""
+        this.entities = entities
+        this.look()
+    }
+
+    // the project an image belongs to: the closest directory above it with a project.json
+    public static function String projectOf(String path) {
+        String? dir = Path.parent(path)
+        for (Int64 n = 0; n < 4 and dir != null; n += 1) {
+            if (File.exists(Path.join(dir!, "project.json"))) { return dir! }
+            dir = Path.parent(dir!)
+        }
+        return ""
+    }
+
+    private function Node? read(String kind, String id) {
+        try {
+            return Node.parse(File.readText(Path.join(root, kind, id + ".json")))
+        } catch (RuntimeException e) {
+            // the main window reports broken files
+            return null
+        }
+    }
+
+    private function Boolean isOwn(String id, Node entity) {
+        String t = entity.get("texture").text
+        return t == image or (t.isEmpty() and entities.contains(id))
+    }
+
+    private function void look() {
+        if (image.isEmpty()) {
+            return
+        }
+        for (id in Game.names(root, "blocks")) {
+            Node? b = this.read("blocks", id)
+            if (b != null and b!.get("texture").text == image) { columns = b!.get("frames").integer.clamp(1, 1000) }
+        }
+        for (id in Game.names(root, "attacks")) {
+            Node? a = this.read("attacks", id)
+            if (a != null and a!.get("projectile").get("texture").text == image) { columns = a!.get("projectile").get("frames").integer.clamp(1, 1000) }
+        }
+        for (id in Game.names(root, "entities")) {
+            Node? e = this.read("entities", id)
+            if (e == null) { continue }
+            for (c in e!.get("clips").items) {
+                if (c.get("texture").text == image) {
+                    columns = c.get("columns").integer.clamp(1, 1000)
+                    rows = c.get("directions").on ? 4 : 1
+                }
+            }
+            if (this.isOwn(id, e!)) {
+                columns = e!.get("frames").integer.clamp(1, 1000)
+                rows = e!.get("directions").on ? 4 : 1
+            }
+        }
+    }
+
+    // The pictures were `before` and are `after` now: each number stands for one picture. Returns
+    // the definitions that were changed.
+    public function String[] update(Int64[] before, Int64[] after) {
+        String[] changed = []
+        if (image.isEmpty() or before == after) {
+            return changed
+        }
+        Node count = Node.ofInteger(after.length())
+        for (id in Game.names(root, "blocks")) {
+            Node? b = this.read("blocks", id)
+            if (b != null and b!.get("texture").text == image) {
+                b!.put("frames", count.copy())
+                this.write("blocks", id, b!)
+                changed.add(id)
+            }
+        }
+        for (id in Game.names(root, "attacks")) {
+            Node? a = this.read("attacks", id)
+            if (a != null and a!.get("projectile").get("texture").text == image) {
+                a!.get("projectile").put("frames", count.copy())
+                this.write("attacks", id, a!)
+                changed.add(id)
+            }
+        }
+        for (id in Game.names(root, "entities")) {
+            Node? e = this.read("entities", id)
+            if (e == null) { continue }
+            Boolean own = this.isOwn(id, e!)
+            Boolean touched = own
+            if (own) { e!.put("frames", count.copy()) }
+            for (c in e!.get("clips").items) {
+                String t = c.get("texture").text
+                if (t != image and not (t.isEmpty() and own)) { continue }
+                if (t == image) { c.put("columns", count.copy()) }
+                this.renumber(c.get("frames"), before, after)
+                touched = true
+            }
+            if (touched) {
+                this.write("entities", id, e!)
+                changed.add(id)
+            }
+        }
+        return changed
+    }
+
+    // frames whose picture is gone go with it
+    private function void renumber(Node frames, Int64[] before, Int64[] after) {
+        for (Int64 i = frames.items.length() - 1; i >= 0; i -= 1) {
+            Int64 old = frames.items[i].get("column").integer
+            Int64 now = old >= 0 and old < before.length() ? after.indexOf(before[old]) : -1
+            if (now < 0) {
+                frames.removeAt(i)
+            } else {
+                frames.items[i].put("column", Node.ofInteger(now))
+            }
+        }
+    }
+
+    private function void write(String kind, String id, Node n) {
+        File.writeText(Path.join(root, kind, id + ".json"), n.write(0) + "\n")
+    }
+}

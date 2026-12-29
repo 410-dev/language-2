@@ -423,7 +423,7 @@ public class App {
         if (s.kind == "project") {
             return project.nodes["project"].copy()
         }
-        if (s.kind == "entities" or s.kind == "items" or s.kind == "blocks") {
+        if (s.isDefinition() and s.kind != "worlds") {
             String key = s.kind + "/" + s.id
             return project.nodes.containsKey(key) ? project.nodes[key].copy() : null
         }
@@ -472,7 +472,7 @@ public class App {
 
     // takes over a tree changed in the form; returns the reason when it is not valid
     public function String? store(Selection s, Node n, String what) {
-        if (s.kind == "project" or s.kind == "entities" or s.kind == "items" or s.kind == "blocks") {
+        if (s.kind == "project" or (s.isDefinition() and s.kind != "worlds")) {
             return project.setNode(s.kind == "project" ? "project" : s.kind + "/" + s.id, n, what, "")
         }
         String json = n.write(-1)
@@ -559,7 +559,7 @@ public class App {
             kind = "worlds"
             id = s.world
         }
-        if (id.isEmpty() or not Project.KINDS.contains(kind)) {
+        if (id.isEmpty() or not Project.SCRIPTED.contains(kind)) {
             return ""
         }
         return project.scriptPath(kind, id)
@@ -622,16 +622,8 @@ public class App {
 
     // starts another window of the editor; it goes on when this one is closed
     private function void openWindow(String program, String[] args) {
-        String here = Path.parent(System.program() ?? "game-editor/Editor.l2") ?? "."
-        String[] all = ["run", "--backend", "bytecode", Path.join(here, program)]
-        all.addAll(args)
-        try {
-            Process p = Process.start(Project.command(all), project.root)
-            p.detach()
-            ui.say("새 창에서 엽니다…", Theme.TEXT)
-        } catch (IOException e) {
-            ui.say("창을 열 수 없습니다: " + e.getMessage(), Theme.BAD)
-        }
+        String? problem = Project.openWindow(program, args, project.root)
+        ui.say(problem ?? "새 창에서 엽니다…", problem == null ? Theme.TEXT : Theme.BAD)
     }
 
     public function void openCode(String path, Int64 line) {
@@ -639,7 +631,51 @@ public class App {
     }
 
     public function void openImage(String path) {
-        this.openWindow("ImageEditor.l2", [path])
+        String[] args = [path, "--project", project.root]
+        String name = project.isInside(path) ? path.substring(Path.normalize(project.root).length() + 1, path.length()) : ""
+        for (id, d in project.defs.entities.kv()) {
+            // the script may have registered the texture, which the files do not tell
+            if (d.texture == name and not name.isEmpty()) { args.addAll(["--entity", id]) }
+        }
+        this.openWindow("ImageEditor.l2", args)
+    }
+
+    public function void openPictureOf(Selection s) {
+        String image = this.textureOf(s)
+        if (image.isEmpty() or not File.exists(Path.join(project.root, image))) {
+            ui.say("먼저 텍스처를 정하세요.", Theme.WARN)
+            return
+        }
+        this.openImage(Path.join(project.root, image))
+    }
+
+    // the clips of an entity in their own window; `clip` = the one to show first
+    public function void openAnimation(Selection s, String clip) {
+        String id = s.id
+        if (s.kind == "placement") {
+            Placement? p = this.placementOf(s)
+            id = p == null ? "" : p!.entity
+        }
+        if (not project.nodes.containsKey("entities/" + id)) {
+            ui.say("이 엔티티의 JSON 파일이 없습니다.", Theme.WARN)
+            return
+        }
+        // the other window reads the files
+        ui.commitFocus()
+        project.saveAll()
+        this.openWindow("AnimationEditor.l2", [project.root, id, clip])
+    }
+
+    // the names of all clips of the project
+    public function String[] clipNames() {
+        String[] out = []
+        for (_, d in project.defs.entities.kv()) {
+            for (name, _ in d.clips.kv()) {
+                if (not out.contains(name)) { out.add(name) }
+            }
+        }
+        out.sort()
+        return out
     }
 
     // "error ... --> /path/file.l2:12:5" in the console

@@ -3,7 +3,8 @@
 // app.Selection: what is chosen in the editor: a definition, a world, or something in a world.
 
 public class Selection {
-    // "" | "project" | "entities" | "items" | "blocks" | "worlds" (definitions; `id`)
+    // "" | "project" | "entities" | "items" | "blocks" | "worlds" | "attacks" |
+    // "effects" (definitions; `id`)
     // "placement" | "drop" | "trigger" (`world`, number `n`) | "cell" (`world`, `x`, `y`)
     // "stack" (item `index` of `holder`) | "start" (`world`) | "file" (`path`)
     public String kind = ""
@@ -59,7 +60,7 @@ public class Selection {
     }
 
     public function Boolean isDefinition() {
-        return kind == "entities" or kind == "items" or kind == "blocks" or kind == "worlds"
+        return kind == "entities" or kind == "items" or kind == "blocks" or kind == "worlds" or kind == "attacks" or kind == "effects"
     }
 
     // names it uniquely

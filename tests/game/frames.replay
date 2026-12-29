@@ -1,0 +1,19 @@
+wait 5
+click 206 700
+wait 2
+key DELETE
+wait 2
+press 130 700
+move 300 700
+move 530 700
+wait 2
+release 530 700
+wait 3
+key O
+click 460 330
+wait 3
+down LEFT_CTRL
+key S
+up LEFT_CTRL
+wait 3
+quit

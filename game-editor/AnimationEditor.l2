@@ -1,0 +1,40 @@
+@using sdk 1
+@compiler(MemoryManagement=manual)
+@runtime bytecode interpreter compiler
+
+// The animation editor in its own window. Run:
+//     language-2 run --backend bytecode game-editor/AnimationEditor.l2 <project directory> [entity] [clip]
+
+using stdio as stdio
+using game.*
+using io.*
+using app.*
+
+function void main(String[] args) {
+    if (args.isEmpty() or not File.exists(Path.join(args[0], "project.json"))) {
+        stdio.println("usage: AnimationEditor.l2 <project directory> [entity] [clip]")
+        return
+    }
+    Replay? replay = null
+    String entity = args.length() > 1 and not args[1].startsWith("--") ? args[1] : ""
+    String clip = args.length() > 2 and not args[1].startsWith("--") and not args[2].startsWith("--") ? args[2] : ""
+    for (Int64 i = 0; i + 1 < args.length(); i += 1) {
+        if (args[i] == "--replay") { replay = new Replay(args[i + 1]) }
+    }
+    Window win = new Window("애니메이션 편집기", 1180, 760, true)
+    win.setMinimumSize(900, 600)
+    AnimationView view = new AnimationView(win, Path.normalize(Path.absolute(args[0])), entity, clip)
+    for (;;) {
+        if (not view.ui.busy and replay == null) { win.waitForInput(120) }
+        Float32 dt = win.beginFrame()
+        if (not win.isOpen()) {
+            if (view.mayClose()) { break }
+            win.keepOpen()
+        }
+        if (replay != null and not replay!.feed(win.input())) { break }
+        view.update(dt)
+        if (replay != null) { replay!.picture(win) }
+        win.endFrame()
+        if (view.closing) { break }
+    }
+}

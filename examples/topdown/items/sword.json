@@ -1,6 +1,1 @@
-{
-  "name": "검",
-  "texture": "textures/sword.png",
-  "maxStack": 1,
-  "attack": "slash"
-}
+{"name": "검", "texture": "textures/sword.png", "maxStack": 1, "attack": "slash"}

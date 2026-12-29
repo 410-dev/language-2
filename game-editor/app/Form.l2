@@ -46,7 +46,13 @@ public class Form {
         "playerStart": "시작 위치", "startPhase": "시작 phase", "startWorld": "시작 월드", "player": "플레이어", "tileSize": "블록 크기", "zoom": "확대", "windowWidth": "창 너비",
         "windowHeight": "창 높이", "state": "상태", "selected": "선택한 칸", "entities": "엔티티", "blocks": "블록 데이터", "changes": "바뀐 블록", "fired": "실행된 트리거", "phase": "phase",
         "values": "값", "flags": "플래그", "worlds": "다녀온 월드", "time": "시간", "playTime": "플레이 시간", "world": "월드", "game": "게임", "settings": "설정", "lifetime": "남은 수명",
-        "safeTime": "무적 시간", "volume": "음량", "showHealth": "체력 표시", "showBoxes": "충돌 상자 표시", "fullscreen": "전체 화면", "x": "x", "y": "y", "id": "ID", "layers": "레이어", "above": "위에 그림"
+        "safeTime": "무적 시간", "volume": "음량", "showHealth": "체력 표시", "showBoxes": "충돌 상자 표시", "fullscreen": "전체 화면", "x": "x", "y": "y", "id": "ID", "layers": "레이어", "above": "위에 그림",
+        "low": "투사체 통과", "power": "공격력", "defense": "방어력", "critChance": "치명타 확률", "critFactor": "치명타 배율", "attack": "공격", "attacks": "공격", "effects": "효과", "clip": "클립",
+        "kind": "방식", "damage": "피해", "windup": "준비 시간", "active": "판정 시간", "recovery": "마무리 시간", "cooldown": "재사용 대기", "reach": "판정 거리", "depth": "판정 깊이", "knockback": "밀어내기",
+        "moveFactor": "공격 중 이동", "hitsOwnType": "같은 종류도 맞음", "effectChance": "효과 확률", "shots": "발사 수", "spread": "퍼짐 각도", "ammo": "소모 아이템", "projectile": "투사체", "rotate": "방향으로 회전",
+        "range": "사거리", "pierce": "관통 수", "throughWalls": "벽 통과", "color": "색", "duration": "지속 시간", "interval": "피해 간격", "speedFactor": "속도 배율", "stun": "기절", "maxStacks": "최대 중첩",
+        "effect": "효과", "left": "남은 시간", "next": "다음 피해까지", "stacks": "중첩", "by": "건 엔티티", "cooldowns": "공격 대기", "push": "밀리는 거리", "aim": "공격 방향", "strikes": "타격 횟수",
+        "struck": "맞은 엔티티", "projectiles": "날아가는 투사체", "byType": "쏜 종류", "direction": "방향", "travelled": "날아간 거리", "age": "나이", "showDamage": "피해 숫자 표시"
     }
 
     public static function String nameOf(String key) {
@@ -72,8 +78,24 @@ public class Form {
 
     private FormRow[] rows = []
 
+    // values that are edited elsewhere, or mean nothing for this kind of attack
+    private function Boolean isHidden(Node node, String key, Int64 depth) {
+        if (depth > 0 or id == "live") {
+            return false
+        }
+        if (node.has("clips") and key == "clips") {
+            return true
+        }
+        if (node.has("windup")) {
+            Boolean shot = node.get("kind").text == "PROJECTILE"
+            return shot ? ["reach", "width", "depth"].contains(key) : ["shots", "spread", "ammo", "projectile"].contains(key)
+        }
+        return false
+    }
+
     private function void collect(Node node, Int64 depth, String[] path, Boolean open) {
         for (Int64 i = 0; i < node.items.length(); i += 1) {
+            if (node.kind == NodeKind.OBJECT and this.isHidden(node, node.keys[i], depth)) { continue }
             FormRow r = new FormRow()
             r.depth = depth
             r.node = node.items[i]
@@ -118,7 +140,20 @@ public class Form {
         if (r.open or r.node.kind != NodeKind.TEXT) {
             return null
         }
+        String list = r.path.length() >= 2 ? r.path[r.path.length() - 2] : ""
         switch (key) {
+            case r.parent!.kind == NodeKind.LIST and (list == "attacks" or list == "effects"):
+                return p.ids(list)
+            case key == "attack":
+                return this.orNone(p.ids("attacks"))
+            case key == "effect":
+                return p.ids("effects")
+            case key == "ammo":
+                return this.orNone(p.ids("items"))
+            case key == "kind":
+                return AttackKind.values().map((v) -> v.name())
+            case key == "clip":
+                return this.orNone(app.clipNames())
             case key == "facing":
                 return Direction.values().map((v) -> v.name())
             case key == "event":
@@ -155,6 +190,12 @@ public class Form {
         }
     }
 
+    private function String[] orNone(String[] names) {
+        String[] all = [""]
+        all.addAll(names)
+        return all
+    }
+
     // what a new element of a list looks like
     private function Node template(FormRow list) {
         String key = list.path[list.path.length() - 1]
@@ -165,6 +206,9 @@ public class Form {
             case key == "items":
                 String[] ids = app.project.ids("items")
                 return Node.parse(new ItemStack(ids.isEmpty() ? "" : ids[0], 1).toJson())
+            case key == "attacks" or key == "effects":
+                String[] ids = app.project.ids(key)
+                return Node.ofText(ids.isEmpty() ? "" : ids[0])
             case key == "conditions":
                 return Node.parse(new Condition().toJson())
             case key == "actions":

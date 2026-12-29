@@ -240,6 +240,8 @@ cargo test
 
 - `interpreter`, `bytecode_vm`, `native_compiler`: `tests/programs`의 모든 프로그램을 각 백엔드로 실행해 stdout/stderr/종료 코드를 비교 (네이티브 툴체인이 없으면 건너뜀)
 - `game_library`: `tests/game`의 장면을 화면 없이(SDL dummy 드라이버) 그려 세 백엔드의 출력과 그림을 비교 (SDL 3.4가 없으면 건너뜀)
+- `game_world`, `game_combat`: `game.world` 엔진으로 정해진 입력의 게임을 창 없이 실행해 세 백엔드의 출력을 비교
+- `game_editor`, `game_animation_editor`, `game_frame_editor`: 녹화한 입력(`tests/game/*.replay`)으로 에디터의 각 창을 조작하고 저장된 파일을 확인. `game_editor_files`: 두 창이 같은 정의를 고칠 때의 병합
 - `compile_errors`: `tests/errors`의 각 파일이 기대한 메시지로 컴파일에 실패하는지 확인
 - manual 모드의 해제 후 접근은 네이티브에서 정의되지 않은 동작이므로 차분 테스트에서 제외합니다 (사양 15.3).
 - `tools/fuzz_mutate.py <seed> <count> [native]`: 테스트 프로그램을 무작위로 변형해 컴파일러 패닉과 백엔드 간 출력 차이를 찾는 퍼저

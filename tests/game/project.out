@@ -1,0 +1,21 @@
+merged: health 77, speed 28.0, clips ["idle", "walk", "attack", "die"], unsaved ["entities/slime"]
+undone: health 6, speed 28.0, clips ["idle", "walk", "attack", "die"]
+the other: health 77, speed 28.0, clips ["idle", "walk", "attack", "die"], unsaved []
+the other, undone: health 77, speed 28.0, clips ["idle", "walk", "attack", "hurt", "die"]
+at once: health 77, speed 5, clips ["idle", "walk", "attack"]
+conflict: health 1, speed 5.0, clips ["idle", "walk", "attack"]
+entities/slime.json: "체력"이(가) 밖에서도 바뀌었습니다. 이 창의 값을 유지합니다
+["slam","slime_ball"] ["venom","sticky"] bolt cut
+1 1 1 false []
+["sticky"] false
+7 x 1
+["slime_king"]
+idle [1]
+walk [1]
+slam [2, 4, 2, 1]
+spit [2, 1]
+hurt [5]
+die [5, 6, 0]
+0 7
+4 x 4 ["player"] 4
+true

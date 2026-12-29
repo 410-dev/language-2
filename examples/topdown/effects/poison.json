@@ -1,11 +1,6 @@
 {
   "name": "독",
-  "color": {
-    "red": 150,
-    "green": 214,
-    "blue": 80,
-    "alpha": 255
-  },
+  "color": {"red": 150, "green": 214, "blue": 80, "alpha": 255},
   "duration": 3,
   "damage": 1,
   "interval": 1

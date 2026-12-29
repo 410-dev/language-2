@@ -178,32 +178,93 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
-/// Uses the game editor with recorded input on a copy of the example game: changes a value,
-/// paints blocks, saves, and plays. Skipped where SDL 3 or a font is missing.
+/// The editor's project files, changed by two windows at once: no window is opened.
 #[test]
-fn game_editor() {
+fn game_editor_files() {
     let repo = root().join("..");
-    let project = std::env::temp_dir().join(format!("l2-editor-{}", std::process::id()));
+    let temp = std::env::temp_dir().join(format!("l2-project-{}", std::process::id()));
+    copy_dir(&repo.join("game-editor/app"), &temp.join("editor/app"));
+    copy_dir(&repo.join("examples/topdown"), &temp.join("topdown"));
+    std::fs::copy(root().join("game/project.l2"), temp.join("editor/project.l2")).unwrap();
+    let out = Command::new(bin()).args(["run", "--backend", "bytecode"]).arg(temp.join("editor/project.l2")).arg(temp.join("topdown")).output().unwrap();
+    let _ = std::fs::remove_dir_all(&temp);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let want = std::fs::read_to_string(root().join("game/project.out")).unwrap().replace("\r\n", "\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), want);
+}
+
+/// Runs a window of the editor with recorded input on a copy of the example game; `args` follow
+/// the program, with "@" for the copy. None where SDL 3 or a font is missing.
+fn use_editor(program: &str, replay: &str, args: &[&str]) -> Option<std::path::PathBuf> {
+    let repo = root().join("..");
+    let project = std::env::temp_dir().join(format!("l2-{}-{}", replay, std::process::id()));
     copy_dir(&repo.join("examples/topdown"), &project);
     let out = Command::new(bin())
         .args(["run", "--backend", "bytecode"])
-        .arg(repo.join("game-editor/Editor.l2"))
-        .arg(&project)
+        .arg(repo.join("game-editor").join(program))
+        .args(args.iter().map(|a| a.replace('@', project.to_str().unwrap())))
         .arg("--replay")
-        .arg(root().join("game/editor.replay"))
+        .arg(root().join(format!("game/{}.replay", replay)))
         .env("SDL_VIDEODRIVER", "dummy")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    let read = |f: &str| std::fs::read_to_string(project.join(f)).unwrap();
-    let (slime, village, before) = (read("entities/slime.json"), read("worlds/village.json"), std::fs::read_to_string(repo.join("examples/topdown/worlds/village.json")).unwrap());
-    let _ = std::fs::remove_dir_all(&project);
     if stderr.contains("SDL3'") || stderr.contains("no usable font") {
-        eprintln!("skipping the game editor test: SDL 3.4 or a font was not found");
-        return;
+        eprintln!("skipping the test of {}: SDL 3.4 or a font was not found", program);
+        let _ = std::fs::remove_dir_all(&project);
+        return None;
     }
     assert!(out.status.success(), "{}", stderr);
+    Some(project)
+}
+
+/// Uses the game editor: changes values of an entity and an attack, paints blocks, saves, and
+/// plays.
+#[test]
+fn game_editor() {
+    let Some(project) = use_editor("Editor.l2", "editor", &["@"]) else { return };
+    let read = |f: &str| std::fs::read_to_string(project.join(f)).unwrap();
+    let before = std::fs::read_to_string(root().join("../examples/topdown/worlds/village.json")).unwrap();
+    let (slime, village, slash) = (read("entities/slime.json"), read("worlds/village.json"), read("attacks/slash.json"));
+    let _ = std::fs::remove_dir_all(&project);
     assert!(slime.contains("\"health\": 11"), "{}", slime);
+    assert!(slash.contains("\"damage\": 9"), "{}", slash);
     let tile = |w: &str| w.matches(",6").count();
     assert!(tile(&village) > tile(&before), "no trees were painted");
+}
+
+/// Uses the animation editor: makes a frame longer, adds one, moves one, gives it an event,
+/// takes that back and does it again, and makes a new clip.
+#[test]
+fn game_animation_editor() {
+    let Some(project) = use_editor("AnimationEditor.l2", "animation", &["@", "player"]) else { return };
+    let player = std::fs::read_to_string(project.join("entities/player.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&project);
+    let slash = &player[player.find("\"slash\"").unwrap()..];
+    let frames: Vec<&str> = slash.lines().filter(|l| l.contains("\"column\"")).take(5).map(|l| l.trim().trim_end_matches(',')).collect();
+    let want = [
+        r#"{"column": 3, "time": 0.13, "event": ""}"#,
+        r#"{"column": 1, "time": 0.06, "event": "hit"}"#,
+        r#"{"column": 2, "time": 0.08, "event": ""}"#,
+        r#"{"column": 3, "time": 0.1, "event": ""}"#,
+        r#"{"column": 0, "time": 0.13, "event": "hit"}"#,
+    ];
+    assert_eq!(frames, want, "{}", player);
+    assert!(player.contains("\"attack\": {"), "{}", player);
+}
+
+/// Uses the image editor on a sheet of frames: removes one, moves one and draws. The clips of
+/// the entity follow.
+#[test]
+fn game_frame_editor() {
+    let Some(project) = use_editor("ImageEditor.l2", "frames", &["@/textures/slime.png", "--entity", "slime"]) else { return };
+    let slime = std::fs::read_to_string(project.join("entities/slime.json")).unwrap();
+    let png = std::fs::read(project.join("textures/slime.png")).unwrap();
+    let _ = std::fs::remove_dir_all(&project);
+    assert!(slime.contains("\"frames\": 6"), "{}", slime);
+    let columns: Vec<&str> = slime.lines().filter_map(|l| l.split("\"column\": ").nth(1)).map(|l| &l[..1]).collect();
+    // idle, walk, attack, hurt, die
+    assert_eq!(columns.join(""), "550152234", "{}", slime);
+    // the width in the header of the PNG file
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 96);
 }

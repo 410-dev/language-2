@@ -21,11 +21,13 @@ public class Inspector {
     public CodeView? code
     private String codePath = ""
     private Boolean onlySelected = true
+    private AttackView attack
 
     public Inspector(App app) {
         this.app = app
         this.form = new Form(app, "form")
         this.live = new Form(app, "live")
+        this.attack = new AttackView(app)
     }
 
     public function void update(Ui ui, Rect area) {
@@ -56,7 +58,15 @@ public class Inspector {
             ui.smallText("아래 브라우저나 맵에서 항목을 선택하세요.", body.x + 12.0, body.y + 42.0, Theme.DIM)
             return
         }
-        FormRow? changed = form.update(ui, Rect(body.x, body.y + 30.0, body.width, body.height - 30.0), node!, {})
+        Float32 top = body.y + 30.0
+        if (s.kind == "attacks" and app.project.defs.attacks.containsKey(s.id)) {
+            attack.update(ui, Rect(body.x, top, body.width, 236.0), s.id)
+            top += 236.0
+        } else if (s.kind == "entities") {
+            this.clips(ui, Rect(body.x, top, body.width, 34.0), s)
+            top += 34.0
+        }
+        FormRow? changed = form.update(ui, Rect(body.x, top, body.width, body.y + body.height - top), node!, {})
         if (changed != null) {
             String? problem = app.store(s, node!, changed!.label + " 바꾸기")
             if (problem != null) {
@@ -66,6 +76,13 @@ public class Inspector {
                 shownVersion = app.project.version
             }
         }
+    }
+
+    // the way to the animation editor
+    private function void clips(Ui ui, Rect r, Selection s) {
+        Int64 n = node!.get("clips").items.length()
+        if (ui.button(Rect(r.x + 10.0, r.y + 5.0, 150.0, 25.0), "애니메이션 편집", false)) { app.openAnimation(s, "") }
+        ui.smallLabel(Rect(r.x + 170.0, r.y, r.width - 180.0, r.height), n == 0 ? "클립 없음" : f"클립 {n}개: " + node!.get("clips").keys.join(", "), Theme.DIM)
     }
 
     // ------------------------------------------------------------------ code
