@@ -7,9 +7,14 @@ public class R implements Droppable { public String n
  public R(String n) { this.n = n }
  public function Int64 len() { return n.length() }
  @Override public function void drop() { stdio.println(f"  drop {n}") } }
+public struct P { public Int64 x }
 public class Button { public Function[(), void]? onClick }
 function Function[(), Int64] make(String n) { R r = new R(n)
  return move () -> r.len() }
+function Function[(), Int64] failing() { R r = new R("failing")
+ return move () -> { Int64 z = 0
+  return r.len() / z } }
+function Function[(), R] maker(String n) { return move () -> new R(n.clone()) }
 function void main() {
  stdio.println("1 basic")
  { R a = new R("a")
@@ -54,5 +59,32 @@ function void main() {
  { R[][] grid = [[new R("nested")]]
    for (r in grid[0]) { stdio.println(r.n) }
    stdio.println(grid[0].map((r) -> r.len())) }
+ stdio.println("10 called right away")
+ { stdio.println(make("ten")() + 1)
+   stdio.println("after the call")
+   R r = new R("moved out")
+   Function[(), Function[(), String]] outer = move () -> {
+    R inner = new R("inner")
+    return move () -> inner.n.clone() }
+   stdio.println(outer()())
+   for (Int64 i = 0; i < 2; i += 1) { stdio.println(make(f"loop{i}").run()) }
+   (move () -> { stdio.println(r.n) })()
+   try { stdio.println(failing()()) } catch (ArithmeticException e) { stdio.println(e.getMessage()) }
+   R made = maker("result")()
+   stdio.println(made.n) }
+ stdio.println("11 captured values start afresh")
+ { P p = P(4)
+   P? q = P(7)
+   Int64 k = 1
+   Function[(), String] f = move () -> { p.x += 1
+    q!.x += 1
+    k += 1
+    return f"{p.x} {q!.x} {k}" }
+   stdio.println(f() + " / " + f() + f" / {p.x}")
+   Function[(), Function[(), Int64]] nested = move () -> { p.x += 10
+    return move () -> { p.x += 100
+     return p.x } }
+   Function[(), Int64] n = nested()
+   stdio.println(n() + n() + nested()()) }
  stdio.println("end")
 }

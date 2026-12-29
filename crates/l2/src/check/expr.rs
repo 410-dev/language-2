@@ -1496,6 +1496,16 @@ impl<'a> Checker<'a> {
         };
         let owned = self.pop_scope();
         let ctx = self.fstack.pop().unwrap();
+        // captured structs are values: every call starts from the captured one, like numbers
+        let mut body_stmts = body_stmts;
+        for (_, inner, _) in ctx.captures.iter().filter(|c| !c.2) {
+            let ty = ctx.locals[*inner as usize].ty.clone();
+            if !matches!(ty, Type::Ref(..)) && self.value_class(&ty) == Some(false) {
+                let read = HExpr::new(H::Local(*inner), ty.clone(), span);
+                let copy = HExpr::new(H::Builtin(Builtin::Clone, vec![read]), ty, span);
+                body_stmts.insert(0, hir::Stmt { kind: StmtKind::Assign(Place::Local(*inner), copy), span });
+            }
+        }
         let ret = ctx.ret.clone().unwrap_or(Type::Void);
         let f = &mut self.funcs[fid as usize];
         f.params = pids;
@@ -1745,6 +1755,26 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Calls a function value. One made by the callee expression itself (`make()()`) is dropped
+    /// right after the call, together with what it captured (spec 9.6).
+    fn closure_call(&mut self, f: HExpr, args: Vec<HExpr>, ret: Type, span: Span) -> HExpr {
+        if self.manual() || !super::arrays::is_temporary(&f) {
+            return HExpr::new(H::CallClosure(Box::new(f), args), ret, span);
+        }
+        let fty = f.ty.clone();
+        let tmp = self.temp(fty.clone(), span);
+        let call = HExpr::new(H::CallClosure(Box::new(HExpr::new(H::Local(tmp), fty, span)), args), ret.clone(), span);
+        let stmt = |kind| hir::Stmt { kind, span };
+        let (run, result) = if ret == Type::Void {
+            (stmt(StmtKind::Expr(call)), H::Lit(Lit::Void))
+        } else {
+            let res = self.temp(ret.clone(), span);
+            (stmt(StmtKind::Let(res, Some(call))), if ret.is_copy() { H::Local(res) } else { H::Move(res) })
+        };
+        let body = stmt(StmtKind::Block { body: vec![stmt(StmtKind::Let(tmp, Some(f))), run], drops: vec![tmp] });
+        HExpr::new(H::Seq(vec![body], Box::new(HExpr::new(result, ret.clone(), span))), ret, span)
+    }
+
     fn call_value(&mut self, f: HExpr, args: &'a [ast::Arg], span: Span) -> HExpr {
         match f.ty.deref().clone() {
             Type::Func(ps, r) => {
@@ -1756,7 +1786,7 @@ impl<'a> Checker<'a> {
                     self.err(span, "named arguments cannot be used when calling a function value");
                 }
                 let out = self.check_args_against(&ps, args);
-                HExpr::new(H::CallClosure(Box::new(f), out), *r, span)
+                self.closure_call(f, out, *r, span)
             }
             Type::Error => f,
             other => {
@@ -2403,7 +2433,7 @@ impl<'a> Checker<'a> {
                     return HExpr::new(H::Lit(Lit::Null), r, span);
                 }
                 let out = self.check_args_against(&ps, args);
-                return HExpr::new(H::CallClosure(Box::new(recv), out), r, span);
+                return self.closure_call(recv, out, r, span);
             }
             Type::Error => return recv,
             _ => {}

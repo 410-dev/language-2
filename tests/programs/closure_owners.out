@@ -29,4 +29,23 @@ shared
 nested
 [6]
   drop nested
+10 called right away
+  drop ten
+4
+after the call
+  drop inner
+inner
+  drop loop0
+5
+  drop loop1
+5
+moved out
+  drop moved out
+  drop failing
+/ by zero
+result
+  drop result
+11 captured values start afresh
+5 8 2 / 5 8 2 / 4
+342
 end
