@@ -199,7 +199,7 @@ impl<'a> Checker<'a> {
         let g = &mut self.funcs[fid as usize];
         g.params = vec![0];
         g.locals = vec![local("args", &aty), local("f", &fty)];
-        g.captures = vec![Capture { inner: 1, by_ref: false }];
+        g.captures = vec![Capture { inner: 1, by_ref: false, owned: false }];
         g.body = body;
         HExpr::new(H::Lambda(fid, vec![CaptureSrc::Value(f)]), Type::Func(vec![aty], Box::new(Type::Dyn)), span)
     }

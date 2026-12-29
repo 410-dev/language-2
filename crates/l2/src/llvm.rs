@@ -296,6 +296,7 @@ declare ptr @l2_make_array(ptr, i32)
 declare ptr @l2_tuple_get(ptr, i32)
 declare ptr @l2_make_dict(ptr, i32)
 declare ptr @l2_closure_new(ptr, ptr, i32)
+declare void @l2_closure_own(ptr, i32)
 declare ptr @l2_closure_fn(ptr)
 declare ptr @l2_closure_cap(ptr, i32)
 declare ptr @l2_sb_new()
@@ -1866,6 +1867,9 @@ impl<'m, 'p, 'h> FnGen<'m, 'p, 'h> {
                 let c = self.call_val(Repr::Ptr, "l2_closure_new", &[format!("ptr @f.{}", f), format!("ptr {}", arr), format!("i32 {}", boxes.len())]);
                 for b in &boxes {
                     self.release(b);
+                }
+                for i in (0..caps.len()).filter(|i| self.m.p.funcs[*f as usize].captures[*i].owned) {
+                    self.line(&format!("call void @l2_closure_own(ptr {}, i32 {})", c, i));
                 }
                 V::new(Repr::Ptr, c, true)
             }

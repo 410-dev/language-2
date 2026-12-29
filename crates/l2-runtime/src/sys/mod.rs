@@ -286,7 +286,7 @@ impl SysOp {
         use SysOp::*;
         match self {
             cellNew | mutexNew | sharedNew => Some(0),
-            cellSet | promiseComplete | promiseFail | chanSend | mutexUnlock | mutexSet | sharedPut => Some(1),
+            cellSet | promiseComplete | promiseFail | threadSpawn | chanSend | mutexUnlock | mutexSet | sharedPut => Some(1),
             _ => None,
         }
     }

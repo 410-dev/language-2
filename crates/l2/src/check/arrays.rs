@@ -27,6 +27,21 @@ pub const ARRAY_METHODS: &[&str] = &[
     "add", "append", "push", "addAll", "pop", "clear", "slice", "indexOf", "lastIndexOf", "concat", "join", "map", "filter", "reduce", "forEach", "find", "findIndex", "any", "all", "count", "sortBy", "swap", "__permute",
 ];
 
+/// Whether `e` makes a new value, rather than reading one that something else owns: a variable,
+/// a field, or an element of a collection.
+pub fn is_temporary(e: &HExpr) -> bool {
+    if matches!(e.ty, Type::Ref(..)) {
+        return false;
+    }
+    match &e.kind {
+        H::Local(_) | H::Field(..) | H::Global(_) | H::Deref(_) | H::Unwrap(_) | H::TupleGet(..) => false,
+        H::Builtin(Builtin::ArrAt | Builtin::ArrFirst | Builtin::ArrLast | Builtin::DictGet | Builtin::SharedGet, _) => false,
+        H::NonNull(x) | H::Convert(x) => is_temporary(x),
+        H::Ternary(_, a, b) | H::Coalesce(a, b) => is_temporary(a) && is_temporary(b),
+        _ => true,
+    }
+}
+
 impl<'a> Checker<'a> {
     fn lit_i64(&self, v: i128, span: Span) -> HExpr {
         HExpr::new(H::Lit(Lit::Int(v)), Type::int64(), span)
@@ -175,7 +190,7 @@ impl<'a> Checker<'a> {
         let mut pre: Vec<HStmt> = Vec::new();
         // the array, borrowed for the loop (like for-each)
         let aty = recv.ty.deref().clone();
-        let owned_temp = !matches!(recv.kind, H::Local(_) | H::Field(..) | H::Global(_) | H::Deref(_) | H::Unwrap(_));
+        let owned_temp = is_temporary(&recv);
         let a_decl = if matches!(recv.kind, H::Local(_)) { Type::Ref(false, Box::new(aty.clone())) } else { aty.clone() };
         let al = self.add_local("$arr", a_decl, span, true, false);
         if owned_temp {
@@ -223,7 +238,9 @@ impl<'a> Checker<'a> {
         };
         let fret = (*fret).clone();
         let fl = self.add_local("$fn", fty.clone(), span, true, false);
-        self.cur().scopes.last_mut().unwrap().owned.push(fl);
+        if is_temporary(&f) {
+            self.cur().scopes.last_mut().unwrap().owned.push(fl);
+        }
         pre.push(st(StmtKind::Let(fl, Some(f)), span));
         // result
         let (res_ty, init): (Type, Option<HExpr>) = match name {
@@ -401,7 +418,14 @@ impl<'a> Checker<'a> {
         let place = self.mut_place_pub(obj, "sortBy", span)?;
         let fid = self.prelude_generic(helper, vec![et.clone(), (*r).clone()], span)?;
         let sig = self.sigs[fid as usize].clone();
-        let f = self.coerce(f, &sig.params[1], span);
+        // the comparator is borrowed by the helper; a temporary one is dropped after the call
+        self.push_scope();
+        let fl = self.add_local("$fn", f.ty.clone(), span, true, false);
+        if is_temporary(&f) {
+            self.cur().scopes.last_mut().unwrap().owned.push(fl);
+        }
+        let fr = HExpr::new(H::Local(fl), f.ty.clone(), span);
+        let fr = self.coerce(fr, &sig.params[1], span);
         let arr_ref = match place {
             // re-borrow of a `*T[]` parameter
             Place::Deref(id) => HExpr::new(H::Local(id), sig.params[0].clone(), span),
@@ -410,7 +434,11 @@ impl<'a> Checker<'a> {
                 HExpr::new(H::RefMut(Box::new(place)), sig.params[0].clone(), span)
             }
         };
-        Some(HExpr::new(H::Call(fid, vec![arr_ref, f]), Type::Void, span))
+        let call = HExpr::new(H::Call(fid, vec![arr_ref, fr]), Type::Void, span);
+        let body = vec![st(StmtKind::Let(fl, Some(f)), span), st(StmtKind::Expr(call), span)];
+        let drops = self.pop_scope();
+        let seq = vec![st(StmtKind::Block { body, drops }, span)];
+        Some(HExpr::new(H::Seq(seq, Box::new(HExpr::new(H::Lit(Lit::Void), Type::Void, span))), Type::Void, span))
     }
 
     /// Instantiates a generic helper function of the prelude.

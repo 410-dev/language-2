@@ -1,0 +1,58 @@
+@using sdk 1
+// Closures that own Droppable values, and values read from collections: each is dropped once, with
+// its owner (spec 9.6).
+using stdio as stdio
+using system.*
+public class R implements Droppable { public String n
+ public R(String n) { this.n = n }
+ public function Int64 len() { return n.length() }
+ @Override public function void drop() { stdio.println(f"  drop {n}") } }
+public class Button { public Function[(), void]? onClick }
+function Function[(), Int64] make(String n) { R r = new R(n)
+ return move () -> r.len() }
+function void main() {
+ stdio.println("1 basic")
+ { R a = new R("a")
+   Function[(), Int64] f = move () -> a.len()
+   stdio.println(f() + f.run()) }
+ stdio.println("2 returned")
+ { Function[(), Int64] f = make("bb")
+   stdio.println(f()) }
+ stdio.println("3 field, replaced")
+ { Button b = new Button()
+   R r = new R("first")
+   b.onClick = move () -> { stdio.println(r.n) }
+   b.onClick!()
+   R s = new R("second")
+   b.onClick = move () -> { stdio.println(s.n) }
+   b.onClick!() }
+ stdio.println("4 function taken from an array")
+ { R r = new R("fn")
+   Function[(Int64), Int64][] fs = Function[(Int64), Int64].array()
+   fs.add(move (Int64 x) -> x + r.len())
+   stdio.println([1, 2].map(fs[0]))
+   stdio.println([1, 2].map(fs[0]))
+   Function[(Int64), Int64] g = fs.remove(0)
+   stdio.println(g(1)) }
+ stdio.println("5 Shared captured")
+ { Shared[R] s = new Shared[R](new R("shared"))
+   { Shared[R] t = s.copyReference()
+     Function[(), String] f = move () -> t.n.clone()
+     stdio.println(f()) }
+   stdio.println(s.n) }
+ stdio.println("7 clone")
+ { R r = new R("seven")
+   Function[(), Int64] f = move () -> r.len()
+   Function[(), Int64] g = f.clone()
+   stdio.println(g()) }
+ stdio.println("8 exception")
+ try { R r = new R("eight")
+   Function[(), Int64] f = move () -> { Int64 z = 0
+    return r.len() / z }
+   f() } catch (ArithmeticException e) { stdio.println(e.getMessage()) }
+ stdio.println("9 elements of a nested array")
+ { R[][] grid = [[new R("nested")]]
+   for (r in grid[0]) { stdio.println(r.n) }
+   stdio.println(grid[0].map((r) -> r.len())) }
+ stdio.println("end")
+}

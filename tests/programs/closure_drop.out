@@ -1,0 +1,86 @@
+a b
+a b
+end of calledTwice
+drop b
+drop a
+--
+end of neverCalled
+drop unused
+--
+borrowed
+end of borrowed
+drop borrowed
+--
+moved
+drop moved
+called
+IllegalStateException: a value captured by this function was moved out by an earlier call
+end of movedOut
+--
+take=false
+drop sometimes
+take=true
+end of sometimesMoved
+--
+drop first
+drop second
+end of replaced
+drop third
+--
+1
+2
+end of collected
+drop one
+drop two
+--
+passed
+looked
+passed
+looked
+passed
+ran
+drop passed
+end of passed
+--
+inner
+inner
+end of nested
+drop inner
+--
+original
+drop original
+original
+end of cloned
+drop original
+--
+in button
+in button
+end of stored
+drop in button
+--
+[9, 7, 8]
+[9, 7, 8]
+[1, 2, 3]
+drop temporary
+[3, 2, 1]
+end of arrays
+drop order
+drop mapper
+--
+IllegalArgumentException: thrown
+end of thrown
+drop thrown
+--
+thread
+drop thread
+joined
+1
+drop left in channel
+channel is gone
+drop promise body
+12
+end of threads
+--
+this is self
+end
+drop self

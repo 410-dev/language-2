@@ -1494,7 +1494,7 @@ impl<'a> Checker<'a> {
         f.ret = ret.clone();
         f.locals = ctx.locals.clone();
         f.body = vec![hir::Stmt { kind: StmtKind::Block { body: body_stmts, drops: owned }, span }];
-        f.captures = ctx.captures.iter().map(|(_, inner, by_ref)| Capture { inner: *inner, by_ref: *by_ref }).collect();
+        f.captures = ctx.captures.iter().map(|(_, inner, by_ref)| Capture { inner: *inner, by_ref: *by_ref, owned: false }).collect();
         self.sigs[fid as usize].ret = ret.clone();
         let mut srcs = Vec::new();
         for (outer, _, by_ref) in &ctx.captures {
