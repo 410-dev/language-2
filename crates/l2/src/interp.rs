@@ -460,6 +460,7 @@ impl<'p> Interp<'p> {
                 }
                 Ok(())
             }
+            Value::Handle(h) => thread::release(&h).into_iter().try_for_each(|x| self.drop_value(x)),
             _ => Ok(()),
         }
     }
@@ -502,6 +503,11 @@ impl<'p> Interp<'p> {
             Value::Tuple(t) => {
                 for it in t.iter() {
                     self.free_rec(it.clone())?;
+                }
+            }
+            Value::Handle(h) => {
+                for x in thread::release(h) {
+                    self.free_rec(x)?;
                 }
             }
             _ => {}

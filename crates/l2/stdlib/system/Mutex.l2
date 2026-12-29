@@ -31,7 +31,11 @@ public class Mutex[T] {
     }
 
     public function void set(T value) {
-        intr.mutexSet(handle, value)
+        // `old` (or the refused value) is dropped here, outside the lock
+        done, old = intr.mutexSet(handle, value)
+        if (!done) {
+            throw IllegalStateException("the mutex is already locked by this thread")
+        }
     }
 
     public function String toString() {

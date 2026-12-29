@@ -678,8 +678,10 @@ impl<'a> Checker<'a> {
             return self.bad(span);
         }
         let mut out = vec![HExpr::new(H::Lit(Lit::Int(op.code() as i128)), Type::int32(), span)];
-        for (a, p) in args.iter().zip(params.iter()) {
+        for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
             let x = self.expr(&a.value, Some(p));
+            // the value argument moves into the resource; handles (also `Dyn`) are only used
+            let x = if op.owned_arg() == Some(i) { self.consume(x) } else { x };
             out.push(if *p == Type::Dyn { x } else { self.coerce(x, p, a.value.span) });
         }
         HExpr::new(H::Builtin(Builtin::Sys, out), ret, span)

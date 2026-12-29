@@ -1,0 +1,62 @@
+made
+locked m1
+unlocked
+drop m1 edited
+replaced
+thrown
+drop m2
+set
+drop refused
+IllegalStateException: the mutex is already locked by this thread
+end of mutexes
+drop copy of m3
+drop m3
+--
+b is gone
+changed through b
+end of sharedMutex
+drop changed through b
+--
+x
+y
+x
+y
+end of loops
+drop x
+drop y
+--
+sent
+received c1
+drop c1
+drop late
+IllegalStateException: send on a closed channel
+end of channels
+drop c2
+drop c3
+--
+thread done
+received from thread
+drop from thread
+end of channelBetweenThreads
+--
+outer sent
+1
+end of nested
+drop deep
+--
+completed
+drop copy of p1
+drop again
+IllegalStateException: the promise is already completed
+end of promises
+drop p1
+--
+end of computed
+drop computed
+--
+failed: true
+end of failed
+drop failure
+--
+end of main
+drop abandoned

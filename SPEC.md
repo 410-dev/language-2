@@ -683,6 +683,7 @@ class Holder { private &String ref }
 - `drop()`은 객체 해제 직전에 자동 호출되며, 직접 호출할 수 없다.
 - 객체가 소유한 필드들은 `drop()` 호출 이후 선언 역순으로 해제된다.
 - 예외로 스코프를 벗어날 때도 동일하게 해제된다.
+- `Mutex`, `Channel`, `Promise`에 넣은 값은 그 객체가 소유한다 (14.16). 같은 대상을 가리키는 마지막 객체(`clone()` 포함)가 해제될 때 남아 있는 값이 해제된다.
 
 ### 9.7 manual 모드
 - 이동 규칙과 빌림 검사를 하지 않는다.
@@ -1436,19 +1437,19 @@ hits.increment()   hits.add(5)   hits.get()   hits.set(0)   hits.compareAndSet(0
   - `main`이 끝나면 프로그램은 살아 있는 모든 스레드가 끝날 때까지 기다린 뒤 종료한다. 종료 코드는 `main`이 정한다.
 - **Promise[T]**: 나중에 끝나는 계산의 결과.
   - `Promise.run(body)`: `body`(`Function[(), T]`)를 새 스레드에서 실행한다. 타입 인자는 기대 타입에서 정해진다 (`Promise[Int64] p = Promise.run(...)`).
-  - `new Promise[T]()`는 직접 완료하는 Promise다. `complete(T)`로 결과를, `fail(Throwable)`로 예외를 정한다. 이미 완료된 Promise에 다시 하면 `IllegalStateException`.
+  - `new Promise[T]()`는 직접 완료하는 Promise다. `complete(T)`로 결과를, `fail(Throwable)`로 예외를 정한다. 이미 완료된 Promise에 다시 하면 `IllegalStateException`이고 넘긴 값은 해제된다.
   - `await()`는 완료될 때까지 기다려 결과를 돌려준다 (이동 타입은 복제본). 실패했으면 그 예외를 다시 던진다. `await(millis)`는 시간 안에 끝나지 않으면 `TimeoutException`.
   - `wait()`는 완료될 때까지 기다리기만 한다. `isDone()`, `isFailed()`.
 - **Channel[T]**: 스레드 사이의 선입선출 큐.
   - `new Channel[T]()`는 용량 제한이 없고, `new Channel[T](capacity)`(1 이상)는 가득 차면 `send`가 자리가 날 때까지 기다린다.
-  - `send(T)`: 값을 보낸다 (소유권 이동). 닫힌 채널이면 `IllegalStateException`.
+  - `send(T)`: 값을 보낸다 (소유권 이동). 닫힌 채널이면 `IllegalStateException`이고 값은 해제된다. 받지 않고 남은 값은 채널이 해제될 때 보낸 순서로 해제된다.
   - `receive()`: 값이 올 때까지 기다린다. 채널이 닫히고 비었으면 `null`. `tryReceive()`는 기다리지 않고, 지금 값이 없으면 `null`. `receive(millis)`는 시간 안에 값이 없으면 `null`.
   - `close()`: 더 보낼 수 없게 한다. 이미 들어간 값은 계속 받을 수 있다. `isClosed()`, `length()`.
   - `T`가 nullable이면 `null` 메시지와 "닫힘"을 구별할 수 없으므로 `isClosed()`로 확인한다.
 - **Mutex[T]**: 한 번에 한 스레드만 값을 만질 수 있게 한다.
   - `new Mutex[T](value)`는 값의 소유권을 가져간다.
   - `lock(action)`: 잠금을 얻을 때까지 기다린 뒤 `action`(`Function[(*T), void]`)에 값의 변경 가능 참조를 넘긴다. 참조는 람다 밖으로 나갈 수 없으므로(9.5), 람다가 끝나면 (예외로 끝나도) 반드시 잠금이 풀린다.
-  - `get()`은 값의 복제본, `set(T)`는 값을 바꾼다. 둘 다 잠금 안에서 일어난다.
+  - `get()`은 값의 복제본, `set(T)`는 값을 바꾼다. 둘 다 잠금 안에서 일어난다. `set`으로 바뀐 원래 값은 새 값이 들어간 뒤 잠금 밖에서 해제된다.
   - 같은 스레드가 `lock` 안에서 같은 뮤텍스를 다시 잠그면 교착 대신 `IllegalStateException`.
 - **AtomicInt64**: 잠금 없는 정수. `get()`, `set(v)`, `add(delta)`(새 값을 돌려준다), `increment()`, `decrement()`, `getAndSet(v)`, `compareAndSet(expected, v)`(바꿨으면 `true`). 오버플로는 감싼다 (2의 보수).
 - 표준 출력은 한 번의 `println`/`print` 단위로 섞이지 않는다.

@@ -595,6 +595,10 @@ pub fn deep_clone<H: Host>(v: &Value, h: &mut H) -> Result<Value, H::Err> {
             Value::Object(Rc::new(Object { class: o.class, fields: std::cell::RefCell::new(nf), freed: std::cell::Cell::new(false) }))
         }
         Value::Ref(r) => deep_clone(&r.get(), h)?,
+        Value::Handle(x) => {
+            crate::sys::thread::retain(x);
+            v.clone()
+        }
         other => other.clone(),
     })
 }
