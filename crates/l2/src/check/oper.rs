@@ -680,9 +680,8 @@ impl<'a> Checker<'a> {
         let mut out = vec![HExpr::new(H::Lit(Lit::Int(op.code() as i128)), Type::int32(), span)];
         for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
             let x = self.expr(&a.value, Some(p));
-            // a Shared takes over its value (the last argument)
-            let owns = i + 1 == params.len() && matches!(op, l2_runtime::sys::SysOp::sharedNew | l2_runtime::sys::SysOp::sharedPut);
-            let x = if owns && *p == Type::Dyn { self.consume(x) } else { x };
+            // the value argument moves into the resource; handles (also `Dyn`) are only used
+            let x = if op.owned_arg() == Some(i) { self.consume(x) } else { x };
             out.push(if *p == Type::Dyn { x } else { self.coerce(x, p, a.value.span) });
         }
         HExpr::new(H::Builtin(Builtin::Sys, out), ret, span)

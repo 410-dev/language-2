@@ -1157,6 +1157,7 @@ fn drop_rec(v: &Value) -> Result<(), Value> {
         Value::Array(a) => a.items.iter().try_for_each(|v| drop_rec(&v)),
         Value::Dict(d) => d.entries.iter().try_for_each(|(_, x)| drop_rec(x)),
         Value::Tuple(t) => t.iter().try_for_each(drop_rec),
+        Value::Handle(h) => thread::release(h).iter().try_for_each(drop_rec),
         _ => Ok(()),
     }
 }
@@ -1193,6 +1194,7 @@ fn free_rec(v: &Value) -> Result<(), Value> {
         Value::Array(a) => a.items.iter().try_for_each(|v| free_rec(&v)),
         Value::Dict(d) => d.entries.iter().try_for_each(|(_, x)| free_rec(x)),
         Value::Tuple(t) => t.iter().try_for_each(free_rec),
+        Value::Handle(h) => thread::release(h).iter().try_for_each(free_rec),
         _ => Ok(()),
     }
 }

@@ -27,7 +27,10 @@ public class Channel[T] {
 
     // moves `value` into the channel; IllegalStateException when closed
     public function void send(T value) {
-        intr.chanSend(handle, value)
+        sent, refused = intr.chanSend(handle, value)
+        if (!sent) {
+            throw IllegalStateException("send on a closed channel")
+        }
     }
 
     // waits for the next value; null once the channel is closed and empty

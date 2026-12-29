@@ -222,14 +222,18 @@ sys_ops! {
     threadJoin = "HI>B",
     threadIsAlive = "H>B",
     promiseNew = ">H",
-    promiseComplete = "HD>V",
-    promiseFail = "HD>V",
+    // a second handle for the thread computing the result; it does not own the result
+    promiseWorker = "H>H",
+    // these return whether the value was taken, and a value left for the caller to drop
+    promiseComplete = "HD>(BD)",
+    promiseFail = "HD>(BD)",
     promiseAwait = "HI>D",
     promiseWait = "HI>B",
     // 0 pending, 1 done, 2 failed
     promiseState = "H>I",
     chanNew = "I>H",
-    chanSend = "HD>V",
+    // whether the value was sent (false: closed), and the value when it was not
+    chanSend = "HD>(BD)",
     chanReceive = "HI>(BD)",
     chanClose = "H>V",
     chanIsClosed = "H>B",
@@ -238,7 +242,8 @@ sys_ops! {
     mutexLock = "H>D",
     mutexUnlock = "HD>V",
     mutexGet = "H>D",
-    mutexSet = "HD>V",
+    // whether the value was set (false: locked by this thread), and the old or refused value
+    mutexSet = "HD>(BD)",
     atomicNew = "I>H",
     atomicGet = "H>I",
     atomicSet = "HI>V",
@@ -274,6 +279,18 @@ sys_ops! {
 
 // ---------------------------------------------------------------------------------------------
 // resource handles
+
+impl SysOp {
+    /// The argument that moves into the resource, which then drops it (spec 9.6).
+    pub fn owned_arg(self) -> Option<usize> {
+        use SysOp::*;
+        match self {
+            cellNew | mutexNew | sharedNew => Some(0),
+            cellSet | promiseComplete | promiseFail | chanSend | mutexUnlock | mutexSet | sharedPut => Some(1),
+            _ => None,
+        }
+    }
+}
 
 /// An operating-system resource shared by the standard library objects that refer to it.
 /// Handles are shared between threads (spec 9.9); every operation locks the resource.
@@ -321,6 +338,7 @@ pub enum Resource {
     Regex(Box<regex::Compiled>),
     Thread(Arc<thread::ThreadState>),
     Promise(Arc<thread::PromiseState>),
+    PromiseWorker(Arc<thread::PromiseState>),
     Channel(Arc<thread::Chan>),
     Mutex(Arc<thread::MutexState>),
     Atomic(Arc<std::sync::atomic::AtomicI64>),
@@ -504,7 +522,7 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
         }
         tcpConnect | tcpListen | tcpAccept | tcpRead | tcpReadLine | tcpWrite | tcpSetTimeout | tcpLocalAddress | tcpPeerAddress | tcpShutdown | udpBind | udpSend | udpReceive | udpSetTimeout | httpRequest => net::call(op, &a, h),
         regexNew | regexGroupNames | regexFind | regexFindAll | regexReplace | regexSplit | regexEscape | regexCheck | strMatches | strContainsMatch | strReplaceRegex | strSplitRegex | strFindAllRegex => regex::call(op, &a, h),
-        threadSpawn | threadCurrent | threadCount | threadId | threadName | threadJoin | threadIsAlive | promiseNew | promiseComplete | promiseFail | promiseAwait | promiseWait | promiseState | chanNew | chanSend
+        threadSpawn | threadCurrent | threadCount | threadId | threadName | threadJoin | threadIsAlive | promiseNew | promiseWorker | promiseComplete | promiseFail | promiseAwait | promiseWait | promiseState | chanNew | chanSend
         | chanReceive | chanClose | chanIsClosed | chanLength | mutexNew | mutexLock | mutexUnlock | mutexGet | mutexSet | atomicNew | atomicGet | atomicSet | atomicAdd | atomicSwap | atomicCas => thread::call(op, &a, h),
         timeNowMillis | timeMonotonicNanos | timeFields | timeFromFields | timeAddCalendar | timeFormat | timeParse | durationString | tzLocalName | tzAvailable | tzValid | tzOffset | tzOffsetOf | tzAbbreviation => time::call(op, &a, h),
         sharedNew | sharedTake | sharedPut | sharedRelease | weakNew | weakUpgrade => shared::call(op, &a, h),

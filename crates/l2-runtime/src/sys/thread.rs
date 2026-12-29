@@ -5,7 +5,7 @@
 //! thread is the only user of the result. Synchronisation objects and resource handles are
 //! `Arc`s and are shared instead.
 
-use super::{closed, handle, Args, Resource, SysOp};
+use super::{closed, handle, Args, Handle, Resource, SysOp};
 use crate::value::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -29,14 +29,18 @@ impl Sendable {
     /// Takes `v` for another thread, copying the parts it shares with other storage.
     /// Fails for references (`&T`, `*T`).
     pub fn new(v: Value) -> Result<Sendable, String> {
-        let mut memo = HashMap::new();
-        detach(v, &mut memo).map(Sendable)
+        detach(v, &mut Memo::new(), false).map(Sendable)
     }
 
     /// An independent copy of `v`. Only the thread owning `v` (or holding the lock that guards
     /// it) may call this.
     pub fn copy(v: &Value) -> Result<Sendable, String> {
         Sendable::new(v.clone())
+    }
+
+    /// Like `copy`, for a copy that the program owns and drops (a language-level `clone()`).
+    fn duplicate(v: &Value) -> Result<Sendable, String> {
+        detach(v.clone(), &mut Memo::new(), true).map(Sendable)
     }
 
     pub fn into_value(self) -> Value {
@@ -60,7 +64,8 @@ fn take<T: Clone>(r: Rc<T>) -> T {
 /// kept alive so that its address cannot be reused during the walk.
 type Memo = HashMap<*const Object, (Rc<Object>, Rc<Object>)>;
 
-fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
+/// `own`: the result is one more owner of the synchronisation objects in it (see [`retain`]).
+fn detach(v: Value, memo: &mut Memo, own: bool) -> Result<Value, String> {
     Ok(match v {
         Value::Str(s) => Value::Str(unique(s)),
         Value::Big(b) => Value::Big(unique(b)),
@@ -68,7 +73,7 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
             let mut a = take(a);
             if let Items::Vals(xs) = &mut a.items {
                 for x in xs.iter_mut() {
-                    *x = detach(std::mem::replace(x, Value::Void), memo)?;
+                    *x = detach(std::mem::replace(x, Value::Void), memo, own)?;
                 }
             }
             Value::Array(Rc::new(a))
@@ -77,14 +82,14 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
             let d = take(d);
             let mut out = DictVal { entries: Vec::with_capacity(d.entries.len()), index: d.index };
             for (k, x) in d.entries {
-                out.entries.push((detach(k, memo)?, detach(x, memo)?));
+                out.entries.push((detach(k, memo, own)?, detach(x, memo, own)?));
             }
             Value::Dict(Rc::new(out))
         }
         Value::Tuple(t) => {
             let mut out = Vec::new();
             for x in take(t) {
-                out.push(detach(x, memo)?);
+                out.push(detach(x, memo, own)?);
             }
             Value::Tuple(Rc::new(out))
         }
@@ -98,7 +103,7 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
             memo.insert(key, (o, copy.clone()));
             let mut out = Vec::with_capacity(fields.len());
             for f in fields {
-                out.push(detach(f, memo)?);
+                out.push(detach(f, memo, own)?);
             }
             *copy.fields.borrow_mut() = out;
             Value::Object(copy)
@@ -110,7 +115,7 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
             };
             let mut out = Vec::with_capacity(caps.len());
             for x in caps {
-                out.push(detach(x, memo)?);
+                out.push(detach(x, memo, own)?);
             }
             Value::Closure(Rc::new(Closure { func, captures: out }))
         }
@@ -122,8 +127,13 @@ fn detach(v: Value, memo: &mut Memo) -> Result<Value, String> {
                 _ => None,
             };
             match cell {
-                Some(c) => handle(x.kind(), Resource::Cell(detach(c, memo)?)),
-                None => Value::Handle(x),
+                Some(c) => handle(x.kind(), Resource::Cell(detach(c, memo, own)?)),
+                None => {
+                    if own {
+                        retain(&x);
+                    }
+                    Value::Handle(x)
+                }
             }
         }
         other => other,
@@ -252,6 +262,7 @@ enum Outcome {
 }
 
 pub struct PromiseState {
+    owners: AtomicI64,
     state: Mutex<Outcome>,
     cv: Condvar,
 }
@@ -262,6 +273,7 @@ struct ChanQueue {
 }
 
 pub struct Chan {
+    owners: AtomicI64,
     q: Mutex<ChanQueue>,
     capacity: usize,
     readable: Condvar,
@@ -274,8 +286,54 @@ struct Guarded {
 }
 
 pub struct MutexState {
+    owners: AtomicI64,
     m: Mutex<Guarded>,
     cv: Condvar,
+}
+
+// The values inside are dropped with the last `Promise`, `Channel` or `Mutex` object that refers
+// to them (spec 9.6). Owners are counted explicitly, since the backends keep `Arc`s for
+// different lengths of time: `clone()` adds one, dropping the object removes one.
+
+fn owners(r: &Resource) -> Option<&AtomicI64> {
+    match r {
+        Resource::Promise(p) => Some(&p.owners),
+        Resource::Channel(c) => Some(&c.owners),
+        Resource::Mutex(m) => Some(&m.owners),
+        _ => None,
+    }
+}
+
+/// Counts one more owner of a promise, channel or mutex.
+pub fn retain(h: &Handle) {
+    if let Some(n) = owners(&h.res.borrow()) {
+        n.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Removes one owner of a promise, channel or mutex; after the last one, returns the values
+/// it held, for the caller to drop.
+pub fn release(h: &Handle) -> Vec<Value> {
+    let r = h.res.borrow();
+    let last = owners(&r).is_some_and(|n| n.fetch_sub(1, Ordering::SeqCst) == 1);
+    if !last {
+        return Vec::new();
+    }
+    let held: Vec<Sendable> = match &*r {
+        Resource::Promise(p) => match std::mem::replace(&mut *lock(&p.state), Outcome::Pending) {
+            Outcome::Done(v) | Outcome::Failed(v) => vec![v],
+            Outcome::Pending => Vec::new(),
+        },
+        Resource::Channel(c) => std::mem::take(&mut lock(&c.q).items).into(),
+        Resource::Mutex(m) => lock(&m.m).value.take().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    held.into_iter().map(Sendable::into_value).collect()
+}
+
+/// The result of an operation that takes a value: whether it did, and what the caller drops.
+fn taken(ok: bool, back: Option<Sendable>) -> Value {
+    super::tuple(vec![Value::Bool(ok), back.map(Sendable::into_value).unwrap_or(Value::Null)])
 }
 
 impl MutexState {
@@ -312,7 +370,7 @@ fn send<H: Host>(v: Value, h: &mut H) -> Result<Sendable, H::Err> {
 }
 
 fn copy<H: Host>(v: &Sendable, h: &mut H) -> Result<Value, H::Err> {
-    Sendable::copy(&v.0).map(Sendable::into_value).map_err(|m| h.throw(ExcKind::IllegalArgument, m))
+    Sendable::duplicate(&v.0).map(Sendable::into_value).map_err(|m| h.throw(ExcKind::IllegalArgument, m))
 }
 
 pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::Err> {
@@ -338,18 +396,26 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
             Value::Bool(alive)
         }
 
-        promiseNew => handle("Promise", Resource::Promise(Arc::new(PromiseState { state: Mutex::new(Outcome::Pending), cv: Condvar::new() }))),
+        promiseNew => handle("Promise", Resource::Promise(Arc::new(PromiseState { owners: AtomicI64::new(1), state: Mutex::new(Outcome::Pending), cv: Condvar::new() }))),
+        promiseWorker => handle("Promise", Resource::PromiseWorker(res!(a, 0, h, Promise, "promise"))),
         promiseComplete | promiseFail => {
-            let p = res!(a, 0, h, Promise, "promise");
+            let x = a.handle(0, h)?;
+            let p = match &*x.res.borrow() {
+                Resource::Promise(p) | Resource::PromiseWorker(p) => p.clone(),
+                _ => return Err(closed("promise", h)),
+            };
             let v = send(a.v(1), h)?;
             let mut s = lock(&p.state);
             if !matches!(*s, Outcome::Pending) {
-                drop(s);
-                return Err(h.throw(ExcKind::IllegalState, "the promise is already completed".into()));
+                return Ok(taken(false, Some(v)));
+            }
+            // nobody is left to take the result
+            if p.owners.load(Ordering::SeqCst) <= 0 {
+                return Ok(taken(true, Some(v)));
             }
             *s = if op == promiseComplete { Outcome::Done(v) } else { Outcome::Failed(v) };
             p.cv.notify_all();
-            Value::Void
+            taken(true, None)
         }
         promiseAwait => {
             let p = res!(a, 0, h, Promise, "promise");
@@ -390,7 +456,7 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
                 return Err(h.throw(ExcKind::IllegalArgument, format!("channel capacity must be at least 1, got {}", cap)));
             }
             let q = ChanQueue { items: VecDeque::new(), closed: false };
-            handle("Channel", Resource::Channel(Arc::new(Chan { q: Mutex::new(q), capacity: cap as usize, readable: Condvar::new(), writable: Condvar::new() })))
+            handle("Channel", Resource::Channel(Arc::new(Chan { owners: AtomicI64::new(1), q: Mutex::new(q), capacity: cap as usize, readable: Condvar::new(), writable: Condvar::new() })))
         }
         chanSend => {
             let c = res!(a, 0, h, Channel, "channel");
@@ -398,12 +464,11 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
             let cap = c.capacity;
             let (mut q, _) = wait_until(&c.writable, lock(&c.q), None, |q| q.closed || cap == 0 || q.items.len() < cap);
             if q.closed {
-                drop(q);
-                return Err(h.throw(ExcKind::IllegalState, "send on a closed channel".into()));
+                return Ok(taken(false, Some(v)));
             }
             q.items.push_back(v);
             c.readable.notify_one();
-            Value::Void
+            taken(true, None)
         }
         chanReceive => {
             let c = res!(a, 0, h, Channel, "channel");
@@ -428,7 +493,7 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
 
         mutexNew => {
             let v = send(a.v(0), h)?;
-            handle("Mutex", Resource::Mutex(Arc::new(MutexState { m: Mutex::new(Guarded { value: Some(v), owner: None }), cv: Condvar::new() })))
+            handle("Mutex", Resource::Mutex(Arc::new(MutexState { owners: AtomicI64::new(1), m: Mutex::new(Guarded { value: Some(v), owner: None }), cv: Condvar::new() })))
         }
         mutexLock => {
             let m = res!(a, 0, h, Mutex, "mutex");
@@ -456,9 +521,8 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
         mutexSet => {
             let m = res!(a, 0, h, Mutex, "mutex");
             let v = send(a.v(1), h)?;
-            let mut g = m.acquire().map_err(|e| h.throw(ExcKind::IllegalState, e))?;
-            g.value = Some(v);
-            Value::Void
+            let Ok(mut g) = m.acquire() else { return Ok(taken(false, Some(v))) };
+            taken(true, g.value.replace(v))
         }
 
         atomicNew => handle("AtomicInt64", Resource::Atomic(Arc::new(AtomicI64::new(a.int(0))))),

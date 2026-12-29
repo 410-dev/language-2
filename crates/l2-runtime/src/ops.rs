@@ -597,9 +597,10 @@ pub fn deep_clone<H: Host>(v: &Value, h: &mut H) -> Result<Value, H::Err> {
             Value::Object(Rc::new(Object { class: o.class, fields: std::cell::RefCell::new(nf), freed: std::cell::Cell::new(false) }))
         }
         Value::Ref(r) => deep_clone(&r.get(), h)?,
-        // one more owner of a shared value (spec 14.17)
+        // one more owner of a shared value, promise, channel or mutex (spec 9.6, 14.17)
         Value::Handle(x) => {
             crate::sys::shared::retain(x);
+            crate::sys::thread::retain(x);
             v.clone()
         }
         other => other.clone(),

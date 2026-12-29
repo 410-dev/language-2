@@ -1,0 +1,214 @@
+@using sdk 1
+using stdio as stdio
+using system.*
+
+// drop() of values held by a Mutex, Channel or Promise (spec 9.6, 9.9, 14.16): the container
+// owns the value, and drops it when it is replaced or when the last clone() of the container
+// goes away.
+
+public class R implements Droppable {
+    public String name
+
+    public R(&String name) {
+        this.name = name.clone()
+    }
+
+    @Override
+    public function void drop() {
+        stdio.println(f"drop {name}")
+    }
+}
+
+public class Failure extends RuntimeException implements Droppable {
+    public Failure(String message) {
+        super(message)
+    }
+
+    @Override
+    public function void drop() {
+        stdio.println("drop failure")
+    }
+}
+
+public class Holder {
+    public Mutex[R] inner
+
+    public Holder(Mutex[R] inner) {
+        this.inner = inner
+    }
+}
+
+function void mutexes() {
+    Mutex[R] m = new Mutex[R](new R("m1"))
+    stdio.println("made")
+    m.lock((*R r) -> {
+        stdio.println(f"locked {r.name}")
+        r.name = "m1 edited"
+    })
+    stdio.println("unlocked")
+    m.lock((*R r) -> {
+        r = new R("m2")
+    })
+    stdio.println("replaced")
+    try {
+        m.lock((*R r) -> {
+            throw IllegalArgumentException("inside")
+        })
+    } catch (IllegalArgumentException e) {
+        stdio.println("thrown")
+    }
+    m.set(new R("m3"))
+    stdio.println("set")
+    R copy = m.get()
+    copy.name = "copy of m3"
+    try {
+        m.lock((*R r) -> {
+            m.set(new R("refused"))
+        })
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+    stdio.println("end of mutexes")
+}
+
+function void sharedMutex() {
+    Mutex[R] a = new Mutex[R](new R("shared"))
+    if (true) {
+        Mutex[R] b = a.clone()
+        b.lock((*R r) -> {
+            r.name = "changed through b"
+        })
+    }
+    stdio.println("b is gone")
+    a.lock((*R r) -> {
+        stdio.println(r.name)
+    })
+    Holder h = new Holder(a)
+    Holder k = h.clone()
+    stdio.println("end of sharedMutex")
+}
+
+function void loops() {
+    Mutex[R][] ms = Mutex[R].array()
+    ms.add(new Mutex[R](new R("x")))
+    ms.add(new Mutex[R](new R("y")))
+    for (Int64 i = 0; i < 2; i += 1) {
+        for (m in ms) {
+            m.lock((*R r) -> {
+                stdio.println(r.name)
+            })
+        }
+    }
+    stdio.println("end of loops")
+}
+
+function void channels() {
+    Channel[R] ch = new Channel[R]()
+    ch.send(new R("c1"))
+    ch.send(new R("c2"))
+    ch.send(new R("c3"))
+    stdio.println("sent")
+    if (true) {
+        R? got = ch.receive()
+        stdio.println(f"received {got!.name}")
+    }
+    ch.close()
+    try {
+        ch.send(new R("late"))
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+    stdio.println("end of channels")
+}
+
+function void channelBetweenThreads() {
+    Channel[R] ch = new Channel[R](1)
+    Channel[R] tx = ch.clone()
+    Thread t = Thread.start(move () -> {
+        tx.send(new R("from thread"))
+        tx.close()
+    })
+    t.join()
+    stdio.println("thread done")
+    for (R? r = ch.receive(); r != null; r = ch.receive()) {
+        stdio.println(f"received {r!.name}")
+    }
+    stdio.println("end of channelBetweenThreads")
+}
+
+// a channel travelling through another channel keeps its values
+function void nested() {
+    Channel[Channel[R]] outer = new Channel[Channel[R]]()
+    Channel[R] first = new Channel[R]()
+    first.send(new R("deep"))
+    outer.send(first)
+    stdio.println("outer sent")
+    Channel[R]? back = outer.receive()
+    stdio.println(back!.length())
+    outer.send(back!)
+    stdio.println("end of nested")
+}
+
+function void promises() {
+    Promise[R] p = new Promise[R]()
+    p.complete(new R("p1"))
+    stdio.println("completed")
+    if (true) {
+        R r = p.await()
+        r.name = "copy of p1"
+    }
+    try {
+        p.complete(new R("again"))
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+    stdio.println("end of promises")
+}
+
+function void computed() {
+    Promise[R] p = Promise.run(move () -> new R("computed"))
+    p.wait()
+    stdio.println("end of computed")
+}
+
+function void failed() {
+    Promise[R] p = new Promise[R]()
+    p.fail(new Failure("no result"))
+    stdio.println(f"failed: {p.isFailed()}")
+    stdio.println("end of failed")
+}
+
+// a result nobody is left to take is dropped by the thread that computed it
+function Channel[Boolean] abandoned() {
+    Channel[Boolean] go = new Channel[Boolean]()
+    Channel[Boolean] rx = go.clone()
+    Promise[R] p = Promise.run(move () -> {
+        rx.receive()
+        return new R("abandoned")
+    })
+    return go
+}
+
+function void main() {
+    mutexes()
+    stdio.println("--")
+    sharedMutex()
+    stdio.println("--")
+    loops()
+    stdio.println("--")
+    channels()
+    stdio.println("--")
+    channelBetweenThreads()
+    stdio.println("--")
+    nested()
+    stdio.println("--")
+    promises()
+    stdio.println("--")
+    computed()
+    stdio.println("--")
+    failed()
+    stdio.println("--")
+    Channel[Boolean] go = abandoned()
+    stdio.println("end of main")
+    go.send(true)
+}

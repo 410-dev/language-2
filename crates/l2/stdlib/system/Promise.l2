@@ -17,10 +17,15 @@ public class Promise[T] {
         this.handle = intr.promiseNew()
     }
 
+    // the promise of the thread that computes the result: completes it without owning it
+    private Promise(DTVariable handle, Boolean worker) {
+        this.handle = handle
+    }
+
     // runs `body` on a new thread; the promise completes with its result or its exception
     public static function Promise[T] run(Function[(), T] body) {
         Promise[T] p = new Promise[T]()
-        Promise[T] q = p.clone()
+        Promise[T] q = new Promise[T](intr.promiseWorker(p.handle), true)
         Thread.start(move () -> {
             try {
                 q.complete(body())
@@ -32,11 +37,17 @@ public class Promise[T] {
     }
 
     public function void complete(T value) {
-        intr.promiseComplete(handle, value)
+        done, refused = intr.promiseComplete(handle, value)
+        if (!done) {
+            throw IllegalStateException("the promise is already completed")
+        }
     }
 
     public function void fail(Throwable error) {
-        intr.promiseFail(handle, error)
+        done, refused = intr.promiseFail(handle, error)
+        if (!done) {
+            throw IllegalStateException("the promise is already completed")
+        }
     }
 
     // waits for the result (a copy); rethrows the exception the promise failed with
