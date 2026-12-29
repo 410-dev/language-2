@@ -1,0 +1,20 @@
+@using sdk 1
+
+// 동굴 열쇠: 손에 들고 잠긴 문에 E를 누르면 문이 열린다.
+
+using game.world.World
+using game.world.States
+using game.world.Defs
+using game.world.Scripts
+
+public class Key extends ItemScript {
+    @Override
+    public function Boolean useOnBlock(*World world, *Entity user, *ItemStack stack, Int64 x, Int64 y) {
+        if (world.block(x, y) != "door") {
+            return false
+        }
+        world.setBlock(1, x, y, "")
+        world.say("문이 열렸습니다.")
+        return true
+    }
+}

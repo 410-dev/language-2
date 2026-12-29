@@ -1,0 +1,841 @@
+@using sdk 1
+
+// app.Project: the files of a game project as the editor works on them: definitions as JSON
+// trees, worlds, scripts, and what has to happen when one of them changes. Changes stay in
+// memory until saveAll(); undo() takes them back.
+
+using data.Json as Json
+using game.*
+using game.world.*
+using io.*
+using system.*
+using time.DateTime
+using app.*
+
+public class LogLine {
+    public String text = ""
+    // 0 = output of the game, 1 = information, 2 = error
+    public Int64 level = 0
+    public LogLine(String text, Int64 level) {
+        this.text = text
+        this.level = level
+    }
+}
+
+// One step of undo(): the state before a change.
+public class Before {
+    public String what = ""
+    // of a definition, "entities/slime"; of a world, "worlds/village"
+    public String key = ""
+    public String json = ""
+    public WorldDef? world
+    public Before() {}
+}
+
+public class Project {
+    public static Immutable String[] KINDS = ["entities", "items", "blocks", "worlds", "attacks", "effects"]
+    // those that can have a script
+    public static Immutable String[] SCRIPTED = ["entities", "items", "blocks", "worlds"]
+
+    public String root
+    public ProjectDef info = new ProjectDef()
+    // the definitions as the game sees them, with the changes made by scripts
+    public Definitions defs = new Definitions()
+    public Dictionary[String, Node] nodes = {}
+    public Dictionary[String, WorldDef] worlds = {}
+    public String[] dirty = []
+    public LogLine[] log = []
+    // grows with every change of files, definitions or worlds; lists are made again then
+    public Int64 version = 0
+    // images changed on disk
+    public Boolean imagesChanged = false
+    // a world was changed other than block by block
+    public Boolean worldChanged = false
+    private Before[] past = []
+    private Before[] future = []
+    private String groupKey = ""
+    private Process? describing
+    private Packets packets = new Packets()
+    private Dictionary[String, Int64] times = {}
+    // the definitions as they are on disk, to tell own changes from those of other programs
+    private Dictionary[String, String] bases = {}
+
+    public Project(String root) {
+        this.root = root
+    }
+
+    // ------------------------------------------------------------------ names and paths
+    public static function String kindName(String kind) {
+        switch (kind) {
+            case kind == "entities":
+                return "엔티티"
+            case kind == "items":
+                return "아이템"
+            case kind == "blocks":
+                return "블록"
+            case kind == "attacks":
+                return "공격"
+            case kind == "effects":
+                return "효과"
+            default:
+                return "월드"
+        }
+    }
+
+    // "fire_ball" -> "FireBall", the name of its script's class
+    public static function String className(String id) {
+        String out = ""
+        for (part in id.split("_")) {
+            if (not part.isEmpty()) {
+                out += part.substring(0, 1).toUpperCase() + part.substring(1, part.length())
+            }
+        }
+        return out
+    }
+
+    public static function Boolean isName(String id) {
+        return id.matches("[a-z][a-z0-9_]*")
+    }
+
+    public function String jsonPath(String kind, String id) {
+        return Path.join(root, kind, id + ".json")
+    }
+
+    public function String scriptPath(String kind, String id) {
+        return Path.join(root, kind, Project.className(id) + ".l2")
+    }
+
+    public function Boolean hasScript(String kind, String id) {
+        return SCRIPTED.contains(kind) and File.exists(this.scriptPath(kind, id))
+    }
+
+    public function String[] ids(String kind) {
+        String[] out = []
+        if (kind == "worlds") {
+            for (k, _ in worlds.kv()) { out.add(k) }
+        } else {
+            for (k, _ in nodes.kv()) {
+                if (k.startsWith(kind + "/")) {
+                    out.add(k.substring(kind.length() + 1, k.length()))
+                }
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    public function void note(String text, Int64 level) {
+        for (line in text.split("\n")) {
+            if (not line.isEmpty()) {
+                log.add(new LogLine(line, level))
+            }
+        }
+        for (; log.length() > 500;) {
+            log.remove(0)
+        }
+    }
+
+    // ------------------------------------------------------------------ loading
+    public function void load() {
+        for (kind in KINDS) {
+            Directory.create(Path.join(root, kind), true)
+        }
+        Directory.create(Path.join(root, "textures"), true)
+        String file = Path.join(root, "project.json")
+        if (not File.exists(file)) {
+            info.name = Path.fileName(root) ?? "Game"
+            File.writeText(file, Node.parse(info.toJson()).write(0) + "\n")
+        }
+        this.readNode("project", file)
+        for (kind in KINDS) {
+            for (id in Game.names(root, kind)) {
+                this.readFile(kind, id)
+            }
+        }
+        this.applyAll()
+        this.writeMain()
+        this.describe()
+        this.remember()
+    }
+
+    private function void readFile(String kind, String id) {
+        if (kind == "worlds") {
+            try {
+                WorldDef w = Json.decode[WorldDef](File.readText(this.jsonPath(kind, id)))
+                w.id = id
+                w.repair()
+                worlds[id] = w
+            } catch (RuntimeException e) {
+                this.note(f"worlds/{id}.json: {e.getMessage()}", 2)
+            }
+        } else {
+            this.readNode(kind + "/" + id, this.jsonPath(kind, id))
+        }
+    }
+
+    private function void readNode(String key, String file) {
+        try {
+            Node n = Node.parse(this.complete(key, File.readText(file)))
+            nodes[key] = n
+            bases[key] = n.write(-1)
+        } catch (RuntimeException e) {
+            this.note(f"{Path.fileName(file)}: {e.getMessage()}", 2)
+        }
+    }
+
+    // the JSON of a definition with all fields, checked
+    private function String complete(String key, String json) {
+        if (key == "project") {
+            return Json.decode[ProjectDef](json).toJson()
+        }
+        if (key.startsWith("entities/")) {
+            return Json.decode[EntityDef](json).toJson()
+        }
+        if (key.startsWith("items/")) {
+            return Json.decode[ItemDef](json).toJson()
+        }
+        if (key.startsWith("attacks/")) {
+            return Json.decode[AttackDef](json).toJson()
+        }
+        if (key.startsWith("effects/")) {
+            return Json.decode[EffectDef](json).toJson()
+        }
+        return Json.decode[BlockDef](json).toJson()
+    }
+
+    // hands the trees over to `defs`
+    private function void applyAll() {
+        for (k, _ in nodes.kv()) {
+            this.apply(k)
+        }
+    }
+
+    private function void apply(String key) {
+        String json = nodes[key].write(-1)
+        if (key == "project") {
+            info = Json.decode[ProjectDef](json)
+            return
+        }
+        String id = key.split("/")[1]
+        if (key.startsWith("entities/")) {
+            EntityDef d = Json.decode[EntityDef](json)
+            d.id = id
+            // the script may have registered a texture
+            if (d.texture.isEmpty() and defs.entities.containsKey(id)) {
+                d.texture = defs.entities[id].texture
+            }
+            defs.entities[id] = d
+        } else if (key.startsWith("items/")) {
+            ItemDef d = Json.decode[ItemDef](json)
+            d.id = id
+            if (d.texture.isEmpty() and defs.items.containsKey(id)) {
+                d.texture = defs.items[id].texture
+            }
+            defs.items[id] = d
+        } else if (key.startsWith("attacks/")) {
+            AttackDef d = Json.decode[AttackDef](json)
+            d.id = id
+            defs.attacks[id] = d
+        } else if (key.startsWith("effects/")) {
+            EffectDef d = Json.decode[EffectDef](json)
+            d.id = id
+            defs.effects[id] = d
+        } else {
+            BlockDef d = Json.decode[BlockDef](json)
+            d.id = id
+            if (d.texture.isEmpty() and defs.blocks.containsKey(id)) {
+                d.texture = defs.blocks[id].texture
+            }
+            defs.blocks[id] = d
+        }
+    }
+
+    // ------------------------------------------------------------------ the game's own definitions
+    public static function String[] command(String[] args) {
+        String tool = System.program() == null ? (System.env("L2_TOOL") ?? "language-2") : System.executable()
+        String[] all = [tool]
+        for (a in args) { all.add(a) }
+        return all
+    }
+
+    // starts another window of the editor; it goes on when this one is closed. Returns what
+    // went wrong, if anything.
+    public static function String? openWindow(String program, String[] args, String directory) {
+        String here = Path.parent(System.program() ?? "game-editor/Editor.l2") ?? "."
+        String[] all = ["run", "--backend", "bytecode", Path.join(here, program)]
+        all.addAll(args)
+        try {
+            Process p = Process.start(Project.command(all), directory)
+            p.detach()
+            return null
+        } catch (IOException e) {
+            return "창을 열 수 없습니다: " + e.getMessage()
+        }
+    }
+
+    // runs the scripts' define() methods and reads the result (see poll())
+    public function void describe() {
+        packets = new Packets()
+        try {
+            describing = Process.start(Project.command(["run", "--backend", "bytecode", "main.l2", "--describe"]), root)
+        } catch (IOException e) {
+            this.note(f"language-2을 실행할 수 없습니다: {e.getMessage()}", 2)
+        }
+    }
+
+    public function Boolean isDescribing() {
+        return describing != null
+    }
+
+    // takes in what has happened outside; call it often
+    public function void poll() {
+        if (describing == null) {
+            return
+        }
+        Process p = describing!
+        packets.add(p.read())
+        for (Packet? k = packets.next(); k != null; k = packets.next()) {
+            if (k!.kind == "D") {
+                DefinitionList all = Json.decode[DefinitionList](k!.data.decode())
+                defs.entities = all.entities
+                defs.items = all.items
+                defs.blocks = all.blocks
+                defs.attacks = all.attacks
+                defs.effects = all.effects
+                // the ids are not part of the JSON
+                for (id, _ in defs.attacks.kv()) { defs.attacks[id].id = id }
+                for (id, _ in defs.effects.kv()) { defs.effects[id].id = id }
+                version += 1
+                worldChanged = true
+            }
+        }
+        if (not p.isAlive() and not p.hasOutput() and not p.hasErrorOutput()) {
+            describing = null
+        }
+        String errors = p.readError().decode()
+        if (not errors.isEmpty()) {
+            this.note(errors, 2)
+        }
+    }
+
+    // ------------------------------------------------------------------ changes
+    // call it before a change; several changes with the same `group` are one step of undo()
+    public function void change(String key, String what, String group) {
+        if (not dirty.contains(key)) {
+            dirty.add(key)
+        }
+        version += 1
+        if (not group.isEmpty() and group == groupKey) {
+            return
+        }
+        groupKey = group
+        past.add(this.snapshot(key, what))
+        if (past.length() > 200) {
+            past.remove(0)
+        }
+        future = []
+    }
+
+    // the next change is a new step of undo()
+    public function void endGroup() {
+        groupKey = ""
+    }
+
+    private function Before snapshot(String key, String what) {
+        Before b = new Before()
+        b.key = key
+        b.what = what
+        if (key.startsWith("worlds/")) {
+            b.world = worlds[key.substring(7, key.length())].clone()
+        } else {
+            b.json = nodes[key].write(-1)
+        }
+        return b
+    }
+
+    public function Boolean canUndo() {
+        return not past.isEmpty()
+    }
+
+    public function Boolean canRedo() {
+        return not future.isEmpty()
+    }
+
+    // returns what was taken back; "" = nothing
+    public function String undo() {
+        return this.swap(true)
+    }
+
+    public function String redo() {
+        return this.swap(false)
+    }
+
+    private function String swap(Boolean back) {
+        if (back ? past.isEmpty() : future.isEmpty()) {
+            return ""
+        }
+        Before b = back ? past[past.length() - 1] : future[future.length() - 1]
+        if (back) { past.pop() } else { future.pop() }
+        Boolean known = b.key.startsWith("worlds/") ? worlds.containsKey(b.key.substring(7, b.key.length())) : nodes.containsKey(b.key)
+        if (not known) {
+            return "지워진 항목"
+        }
+        Before now = this.snapshot(b.key, b.what)
+        if (back) { future.add(now) } else { past.add(now) }
+        if (b.world != null) {
+            worlds[b.key.substring(7, b.key.length())] = b.world!
+            worldChanged = true
+        } else {
+            nodes[b.key] = Node.parse(b.json)
+            this.apply(b.key)
+        }
+        if (not dirty.contains(b.key)) {
+            dirty.add(b.key)
+        }
+        groupKey = ""
+        version += 1
+        return b.what
+    }
+
+    // stores a changed tree of a definition; returns the reason when it is not valid
+    public function String? setNode(String key, Node node, String what, String group) {
+        try {
+            this.complete(key, node.write(-1))
+        } catch (RuntimeException e) {
+            return e.getMessage()
+        }
+        this.change(key, what, group)
+        nodes[key] = node
+        this.apply(key)
+        worldChanged = true
+        return null
+    }
+
+    public function void saveAll() {
+        String[] written = ["main.l2"]
+        for (key in dirty) {
+            if (key.startsWith("worlds/")) {
+                String id = key.substring(7, key.length())
+                if (worlds.containsKey(id)) {
+                    File.writeText(this.jsonPath("worlds", id), worlds[id].toJson() + "\n")
+                    written.add(key + ".json")
+                }
+            } else if (nodes.containsKey(key)) {
+                // another window may have changed it since the last look
+                if (this.isNewer(key + ".json")) { this.absorb(key) }
+                File.writeText(Path.join(root, key + ".json"), nodes[key].write(0) + "\n")
+                bases[key] = nodes[key].write(-1)
+                written.add(key + ".json")
+            }
+        }
+        Boolean definitions = dirty.any((k) -> not k.startsWith("worlds/"))
+        dirty = []
+        this.writeMain()
+        // only these: what others wrote meanwhile is found by watch()
+        for (f in written) { times[f] = File.lastModified(Path.join(root, f)).epochMillis() }
+        if (definitions) {
+            this.describe()
+        }
+    }
+
+    // ------------------------------------------------------------------ main.l2
+    // names every script in main.l2, which the editor owns
+    public function void writeMain() {
+        String uses = ""
+        String calls = ""
+        for (kind in ["blocks", "entities", "items", "worlds"]) {
+            String one = kind == "entities" ? "entity" : kind.substring(0, kind.length() - 1)
+            for (id in this.ids(kind)) {
+                if (this.hasScript(kind, id)) {
+                    String c = Project.className(id)
+                    uses += f"using {kind}.{c} as {one}_{c}\n"
+                    calls += f"    game.{one}(\"{id}\", new {one}_{c}())\n"
+                }
+            }
+        }
+        String text = "@using sdk 1\n\n// 에디터가 만든 파일입니다. 직접 고치지 마세요: 스크립트를 추가하면 다시 만들어집니다.\n\nusing game.world.*\n" + uses + "\nfunction void main(String[] args) {\n    Game game = new Game()\n" + calls + "    game.run(args)\n}\n"
+        String file = Path.join(root, "main.l2")
+        if (not File.exists(file) or File.readText(file) != text) {
+            File.writeText(file, text)
+        }
+    }
+
+    // ------------------------------------------------------------------ new, rename, delete
+    public function void create(String kind, String id) {
+        if (kind == "worlds") {
+            WorldDef w = WorldDef.create(id, 30, 20)
+            w.playerStart = Vec2(240.0, 160.0)
+            worlds[id] = w
+            if (info.startWorld.isEmpty()) {
+                nodes["project"].put("startWorld", Node.ofText(id))
+                this.apply("project")
+                dirty.add("project")
+            }
+        } else {
+            nodes[kind + "/" + id] = Node.parse(this.complete(kind + "/" + id, "{}"))
+            nodes[kind + "/" + id].put("name", Node.ofText(id))
+            this.apply(kind + "/" + id)
+        }
+        dirty.add(kind + "/" + id)
+        version += 1
+        this.saveAll()
+    }
+
+    public function void duplicate(String kind, String id, String copy) {
+        if (kind == "worlds") {
+            WorldDef w = worlds[id].clone()
+            w.id = copy
+            worlds[copy] = w
+        } else {
+            nodes[kind + "/" + copy] = nodes[kind + "/" + id].copy()
+            this.apply(kind + "/" + copy)
+        }
+        if (this.hasScript(kind, id)) {
+            String text = File.readText(this.scriptPath(kind, id))
+            File.writeText(this.scriptPath(kind, copy), text.replaceRegex("\\b" + Project.className(id) + "\\b", Project.className(copy)))
+        }
+        dirty.add(kind + "/" + copy)
+        version += 1
+        this.saveAll()
+    }
+
+    // a script with the methods one usually needs
+    public function void createScript(String kind, String id) {
+        String c = Project.className(id)
+        String head = "@using sdk 1\n\nusing game.*\nusing game.world.*\n\n"
+        String body = ""
+        switch (kind) {
+            case kind == "entities":
+                body = f"public class {c} extends EntityScript \{\n    // 매 프레임 불린다. dt는 지난 시간(초)이다.\n    @Override\n    public function void update(*World world, *Entity self, Float32 dt) \{\n    }\n\n    // 플레이어가 앞에서 E를 눌렀다. 처리했으면 true를 돌려준다.\n    @Override\n    public function Boolean interact(*World world, *Entity self, Int64 by) \{\n        return false\n    }\n}\n"
+            case kind == "items":
+                body = f"public class {c} extends ItemScript \{\n    // 손에 들고 F를 눌렀다. 무언가 일어났으면 true를 돌려준다.\n    @Override\n    public function Boolean use(*World world, *Entity user, *ItemStack stack) \{\n        return false\n    }\n}\n"
+            case kind == "blocks":
+                body = f"public class {c} extends BlockScript \{\n    // 플레이어가 앞에서 E를 눌렀다. 처리했으면 true를 돌려준다.\n    @Override\n    public function Boolean interact(*World world, Int64 x, Int64 y, *Entity by) \{\n        return false\n    }\n}\n"
+            default:
+                body = f"public class {c} extends WorldScript \{\n    // 플레이어가 들어왔다. first는 처음 들어왔는지 여부다.\n    @Override\n    public function void started(*World world, Boolean first) \{\n    }\n\n    @Override\n    public function void update(*World world, Float32 dt) \{\n    }\n}\n"
+        }
+        File.writeText(this.scriptPath(kind, id), head + body)
+        this.writeMain()
+        version += 1
+    }
+
+    // gives a definition another id, everywhere the project's data uses it
+    public function void rename(String kind, String id, String to) {
+        this.saveAll()
+        File.move(this.jsonPath(kind, id), this.jsonPath(kind, to))
+        if (this.hasScript(kind, id)) {
+            String text = File.readText(this.scriptPath(kind, id))
+            String old = this.scriptPath(kind, id)
+            File.writeText(this.scriptPath(kind, to), text.replaceRegex("\\b" + Project.className(id) + "\\b", Project.className(to)))
+            if (Project.className(id) != Project.className(to)) {
+                File.delete(old)
+            }
+        }
+        if (kind == "worlds") {
+            WorldDef w = worlds[id]
+            w.id = to
+            worlds.remove(id)
+            worlds[to] = w
+        } else {
+            nodes[kind + "/" + to] = nodes[kind + "/" + id]
+            nodes.remove(kind + "/" + id)
+            if (kind == "entities" and defs.entities.containsKey(id)) { defs.entities.remove(id) }
+            if (kind == "items" and defs.items.containsKey(id)) { defs.items.remove(id) }
+            if (kind == "blocks" and defs.blocks.containsKey(id)) { defs.blocks.remove(id) }
+            if (kind == "attacks" and defs.attacks.containsKey(id)) { defs.attacks.remove(id) }
+            if (kind == "effects" and defs.effects.containsKey(id)) { defs.effects.remove(id) }
+            this.apply(kind + "/" + to)
+        }
+        this.renameUses(kind, id, to)
+        // names inside scripts are plain texts: point them out
+        for (k in KINDS) {
+            for (f in Directory.list(Path.join(root, k))) {
+                if (f.endsWith(".l2")) {
+                    for (n, line in File.readLines(Path.join(root, k, f)).kv()) {
+                        if (line.contains("\"" + id + "\"")) {
+                            this.note(f"{k}/{f}:{n + 1}: 스크립트가 아직 옛 이름 \"{id}\"을 씁니다", 1)
+                        }
+                    }
+                }
+            }
+        }
+        past = []
+        future = []
+        version += 1
+        this.saveAll()
+        this.remember()
+        this.describe()
+    }
+
+    private function void renameUses(String kind, String id, String to) {
+        for (name, w in worlds.kv()) {
+            String before = w.toJson()
+            if (kind == "blocks") {
+                for (Int64 i = 0; i < w.palette.length(); i += 1) {
+                    if (w.palette[i] == id) { w.palette[i] = to }
+                }
+            }
+            for (Int64 i = 0; i < w.entities.length(); i += 1) {
+                if (kind == "entities" and w.entities[i].entity == id) { w.entities[i].entity = to }
+                if (kind == "items") { this.renameStacks(w.entities[i].items, id, to) }
+            }
+            if (kind == "items") {
+                for (Int64 i = 0; i < w.items.length(); i += 1) {
+                    if (w.items[i].item == id) { w.items[i].item = to }
+                }
+                for (Int64 i = 0; i < w.blocks.length(); i += 1) {
+                    this.renameStacks(w.blocks[i].items, id, to)
+                }
+            }
+            for (Int64 i = 0; i < w.triggers.length(); i += 1) {
+                Trigger t = w.triggers[i]
+                for (Int64 j = 0; j < t.actions.length(); j += 1) {
+                    Action a = t.actions[j]
+                    Boolean fits = (kind == "worlds" and a.type == ActionType.TRAVEL) or (kind == "entities" and a.type == ActionType.SPAWN) or (kind == "items" and (a.type == ActionType.GIVE or a.type == ActionType.TAKE)) or (kind == "blocks" and a.type == ActionType.SET_BLOCK)
+                    if (fits and a.name == id) { a.name = to }
+                }
+                for (Int64 j = 0; j < t.conditions.length(); j += 1) {
+                    if (kind == "items" and t.conditions[j].type == ConditionType.HAS_ITEM and t.conditions[j].name == id) { t.conditions[j].name = to }
+                }
+                if (kind == "entities" and t.event == TriggerEvent.ENTITY_DIED and t.name == id) { t.name = to }
+            }
+            if (w.toJson() != before and not dirty.contains("worlds/" + name)) {
+                dirty.add("worlds/" + name)
+            }
+        }
+        if (kind == "items") {
+            for (e in this.ids("entities")) {
+                Node list = nodes["entities/" + e].get("items")
+                for (s in list.items) {
+                    if (s.get("item").text == id) {
+                        s.put("item", Node.ofText(to))
+                        dirty.add("entities/" + e)
+                    }
+                }
+                this.apply("entities/" + e)
+            }
+            for (a in this.ids("attacks")) { this.renameField("attacks/" + a, "ammo", id, to) }
+        }
+        if (kind == "attacks") {
+            for (i in this.ids("items")) { this.renameField("items/" + i, "attack", id, to) }
+            for (e in this.ids("entities")) { this.renameField("entities/" + e, "attacks", id, to) }
+        }
+        if (kind == "effects") {
+            for (a in this.ids("attacks")) { this.renameField("attacks/" + a, "effects", id, to) }
+        }
+        for (field in ["startWorld", "player"]) {
+            if ((field == "player") == (kind == "entities") and (kind == "worlds" or kind == "entities") and nodes["project"].get(field).text == id) {
+                nodes["project"].put(field, Node.ofText(to))
+                this.apply("project")
+                dirty.add("project")
+            }
+        }
+    }
+
+    // a text, or a list of texts, that names a definition
+    private function void renameField(String key, String field, String id, String to) {
+        Node n = nodes[key].get(field)
+        Boolean changed = n.kind == NodeKind.TEXT and n.text == id
+        if (changed) { n.text = to }
+        for (x in n.items) {
+            if (x.text == id) {
+                x.text = to
+                changed = true
+            }
+        }
+        if (changed) {
+            if (not dirty.contains(key)) { dirty.add(key) }
+            this.apply(key)
+        }
+    }
+
+    private function void renameStacks(ItemStack[] stacks, String id, String to) {
+        for (Int64 i = 0; i < stacks.length(); i += 1) {
+            if (stacks[i].item == id) { stacks[i].item = to }
+        }
+    }
+
+    // how often the worlds use a definition, and other definitions an attack or effect
+    public function Int64 uses(String kind, String id) {
+        Int64 n = 0
+        for (_, d in defs.attacks.kv()) {
+            if (kind == "effects") { n += d.effects.count((e) -> e == id) }
+        }
+        if (kind == "attacks") {
+            for (_, d in defs.items.kv()) { n += d.attack == id ? 1 : 0 }
+            for (_, d in defs.entities.kv()) { n += d.attacks.count((a) -> a == id) }
+        }
+        for (_, w in worlds.kv()) {
+            if (kind == "entities") {
+                n += w.entities.count((p) -> p.entity == id)
+            } else if (kind == "items") {
+                n += w.items.count((p) -> p.item == id)
+            } else if (kind == "blocks") {
+                Int32 at = (w.palette.indexOf(id) + 1).castTo(Int32)
+                if (at > 0) {
+                    for (l in w.layers) { n += l.tiles.count((t) -> t == at) }
+                }
+            }
+        }
+        return n
+    }
+
+    // moves the files of a definition to .trash
+    public function void delete(String kind, String id) {
+        this.trash(this.jsonPath(kind, id))
+        if (this.hasScript(kind, id)) {
+            this.trash(this.scriptPath(kind, id))
+        }
+        if (kind == "worlds") {
+            if (worlds.containsKey(id)) { worlds.remove(id) }
+        } else {
+            if (nodes.containsKey(kind + "/" + id)) { nodes.remove(kind + "/" + id) }
+            if (kind == "entities" and defs.entities.containsKey(id)) { defs.entities.remove(id) }
+            if (kind == "items" and defs.items.containsKey(id)) { defs.items.remove(id) }
+            if (kind == "blocks" and defs.blocks.containsKey(id)) { defs.blocks.remove(id) }
+            if (kind == "attacks" and defs.attacks.containsKey(id)) { defs.attacks.remove(id) }
+            if (kind == "effects" and defs.effects.containsKey(id)) { defs.effects.remove(id) }
+        }
+        dirty = dirty.filter((k) -> k != kind + "/" + id)
+        version += 1
+        worldChanged = true
+        this.writeMain()
+        this.remember()
+        this.describe()
+    }
+
+    // moves a file or directory into the project's .trash, where it can be found again
+    public function String trash(String path) {
+        String dir = Path.join(root, ".trash", DateTime.now().format("yyyyMMdd-HHmmss-SSS"))
+        Directory.create(dir, true)
+        String to = Path.join(dir, Path.fileName(path) ?? "file")
+        File.move(path, to)
+        return to
+    }
+
+    public function Boolean isInside(String path) {
+        String full = Path.normalize(path)
+        return full.startsWith(Path.normalize(root) + Path.separator())
+    }
+
+    // ------------------------------------------------------------------ changes on disk
+    private function Dictionary[String, Int64] scan() {
+        Dictionary[String, Int64] out = {}
+        for (dir in ["", "entities", "items", "blocks", "worlds", "attacks", "effects", "textures"]) {
+            String full = dir.isEmpty() ? root : Path.join(root, dir)
+            if (not Directory.exists(full)) {
+                continue
+            }
+            for (f in Directory.list(full)) {
+                String path = Path.join(full, f)
+                if (Path.isFile(path)) {
+                    out[dir.isEmpty() ? f : dir + "/" + f] = File.lastModified(path).epochMillis()
+                }
+            }
+        }
+        return out
+    }
+
+    private function Boolean isNewer(String file) {
+        String full = Path.join(root, file)
+        return File.exists(full) and (not times.containsKey(file) or File.lastModified(full).epochMillis() != times[file])
+    }
+
+    // Takes over what another program changed in the file of a definition, value by value: own
+    // changes that are not saved yet stay, also when the other window changed something else.
+    private function void absorb(String key) {
+        Node disk = new Node()
+        try {
+            disk = Node.parse(this.complete(key, File.readText(Path.join(root, key + ".json"))))
+        } catch (RuntimeException e) {
+            this.note(f"{key}.json: {e.getMessage()}", 2)
+            return
+        }
+        if (not nodes.containsKey(key) or not bases.containsKey(key)) {
+            nodes[key] = disk
+            bases[key] = disk.write(-1)
+            this.apply(key)
+            return
+        }
+        Node base = Node.parse(bases[key])
+        Node mine = nodes[key]
+        for (i, k in disk.keys.kv()) {
+            String theirs = disk.items[i].write(-1)
+            String before = base.get(k).write(-1)
+            if (theirs == before) { continue }
+            if (mine.get(k).write(-1) == before) {
+                mine.put(k, disk.items[i].copy())
+                // undo() must not bring the old value back
+                for (b in past) { this.replaceIn(b, key, k, disk.items[i]) }
+                for (b in future) { this.replaceIn(b, key, k, disk.items[i]) }
+            } else if (mine.get(k).write(-1) != theirs) {
+                this.note(f"{key}.json: \"{Form.nameOf(k)}\"이(가) 밖에서도 바뀌었습니다. 이 창의 값을 유지합니다", 1)
+            }
+        }
+        bases[key] = disk.write(-1)
+        this.apply(key)
+    }
+
+    private function void replaceIn(Before b, String key, String field, Node value) {
+        if (b.key == key) {
+            Node n = Node.parse(b.json)
+            n.put(field, value.copy())
+            b.json = n.write(-1)
+        }
+    }
+
+    // the files as they are now are known
+    public function void remember() {
+        times = this.scan()
+    }
+
+    // takes over what other programs (a code editor, an agent) changed; call it about once a second
+    public function void watch() {
+        Dictionary[String, Int64] now = this.scan()
+        String[] changed = []
+        for (f, t in now.kv()) {
+            if (not times.containsKey(f) or times[f] != t) { changed.add(f) }
+        }
+        for (f, _ in times.kv()) {
+            if (not now.containsKey(f)) { changed.add(f) }
+        }
+        if (changed.isEmpty()) {
+            return
+        }
+        times = now
+        Boolean again = false
+        for (f in changed) {
+            String[] parts = f.split("/")
+            if (parts[0] == "textures") {
+                imagesChanged = true
+            } else if (f.endsWith(".l2") and f != "main.l2") {
+                again = true
+            } else if (f == "project.json" and now.containsKey(f)) {
+                this.absorb("project")
+            } else if (parts.length() == 2 and f.endsWith(".json")) {
+                String id = parts[1].substring(0, parts[1].length() - 5)
+                String key = parts[0] + "/" + id
+                if (parts[0] != "worlds" and now.containsKey(f)) {
+                    this.absorb(key)
+                    worldChanged = true
+                    again = true
+                } else if (dirty.contains(key)) {
+                    this.note(f"{f}이 밖에서 바뀌었지만 저장하지 않은 변경이 있어 읽지 않았습니다", 1)
+                } else if (not now.containsKey(f)) {
+                    if (parts[0] == "worlds" and worlds.containsKey(id)) { worlds.remove(id) } else if (nodes.containsKey(key)) { nodes.remove(key) }
+                    again = true
+                } else {
+                    this.readFile(parts[0], id)
+                    worldChanged = true
+                    again = true
+                }
+            }
+        }
+        version += 1
+        if (again) {
+            this.writeMain()
+            times = this.scan()
+            this.describe()
+        }
+    }
+}

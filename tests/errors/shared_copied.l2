@@ -1,0 +1,5 @@
+// error: a Shared variable cannot be 'copied'
+using system.*
+function void main() {
+    copied Shared[Int64] e = new Shared[Int64](1)
+}

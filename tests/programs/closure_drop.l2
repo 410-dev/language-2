@@ -1,0 +1,265 @@
+@using sdk 1
+using stdio as stdio
+using system.*
+
+// drop() of values captured by `move` lambdas (spec 8.5, 9.6, 9.9): the closure owns them and
+// drops them when it goes away, unless its body moved them out.
+
+public class R implements Droppable {
+    public String name
+
+    public R(&String name) {
+        this.name = name.clone()
+    }
+
+    @Override
+    public function void drop() {
+        stdio.println(f"drop {name}")
+    }
+
+    public function void useThis() {
+        Function[(), void] g = move () -> {
+            stdio.println(f"this is {this.name}")
+        }
+        g()
+    }
+}
+
+public class Button {
+    public String label
+    private Function[(), void] action
+
+    public Button(&String label, Function[(), void] action) {
+        this.label = label.clone()
+        this.action = action
+    }
+
+    public function void click() {
+        action.run()
+    }
+}
+
+function void calledTwice() {
+    R a = new R("a")
+    R b = new R("b")
+    Function[(), void] g = move () -> {
+        stdio.println(f"{a.name} {b.name}")
+    }
+    g()
+    g()
+    stdio.println("end of calledTwice")
+}
+
+function void neverCalled() {
+    R r = new R("unused")
+    Function[(), void] g = move () -> {
+        stdio.println(r.name)
+    }
+    stdio.println("end of neverCalled")
+}
+
+function void borrowed() {
+    R r = new R("borrowed")
+    if (true) {
+        Function[(), void] g = () -> {
+            stdio.println(r.name)
+        }
+        g()
+    }
+    stdio.println("end of borrowed")
+}
+
+function void movedOut() {
+    R r = new R("moved")
+    Function[(), void] g = move () -> {
+        R z = r
+        stdio.println(z.name)
+    }
+    g()
+    stdio.println("called")
+    try {
+        g()
+    } catch (IllegalStateException e) {
+        stdio.println(e)
+    }
+    stdio.println("end of movedOut")
+}
+
+function void sometimesMoved() {
+    R r = new R("sometimes")
+    Function[(Boolean), void] g = move (Boolean take) -> {
+        if (take) {
+            R z = r
+        }
+        stdio.println(f"take={take}")
+    }
+    g(false)
+    g(true)
+    stdio.println("end of sometimesMoved")
+}
+
+function void replaced() {
+    R r = new R("first")
+    Function[(&String), void] g = move (&String name) -> {
+        r = new R(name)
+    }
+    g("second")
+    g("third")
+    stdio.println("end of replaced")
+}
+
+function void collected() {
+    R[] rs = R.array()
+    Function[(&String), Int64] add = move (&String name) -> {
+        rs.add(new R(name))
+        return rs.length()
+    }
+    stdio.println(add("one"))
+    stdio.println(add("two"))
+    stdio.println("end of collected")
+}
+
+function void run(Function[(), void] f) {
+    f()
+    stdio.println("ran")
+}
+
+function void look(&Function[(), void] f) {
+    f()
+    stdio.println("looked")
+}
+
+function void passed() {
+    R r = new R("passed")
+    Function[(), void] g = move () -> {
+        stdio.println(r.name)
+    }
+    look(&g)
+    look(&g)
+    run(g)
+    stdio.println("end of passed")
+}
+
+function void nested() {
+    R r = new R("inner")
+    Function[(), void] f = move () -> {
+        stdio.println(r.name)
+    }
+    Function[(), void] g = move () -> {
+        f()
+    }
+    g()
+    g()
+    stdio.println("end of nested")
+}
+
+function void cloned() {
+    R r = new R("original")
+    Function[(), void] f = move () -> {
+        stdio.println(r.name)
+    }
+    if (true) {
+        Function[(), void] g = f.clone()
+        g()
+    }
+    f()
+    stdio.println("end of cloned")
+}
+
+function void stored() {
+    R r = new R("in button")
+    Button b = new Button("ok", move () -> {
+        stdio.println(r.name)
+    })
+    b.click()
+    b.click()
+    stdio.println("end of stored")
+}
+
+// array methods only borrow a named function
+function void arrays() {
+    R r = new R("mapper")
+    R s = new R("order")
+    Int64[] xs = [3, 1, 2]
+    Function[(Int64), Int64] f = move (Int64 x) -> x + r.name.length()
+    Function[(Int64, Int64), Int64] cmp = move (Int64 x, Int64 y) -> s.name.length() * (x - y)
+    stdio.println(xs.map(f))
+    stdio.println(xs.map(f))
+    xs.sortBy(cmp)
+    xs.sortBy(cmp)
+    stdio.println(xs)
+    R t = new R("temporary")
+    xs.sortBy(move (Int64 x, Int64 y) -> t.name.length() * (y - x))
+    stdio.println(xs)
+    stdio.println("end of arrays")
+}
+
+function void thrown() {
+    R r = new R("thrown")
+    Function[(), void] g = move () -> {
+        throw IllegalArgumentException(r.name.clone())
+    }
+    try {
+        g()
+    } catch (IllegalArgumentException e) {
+        stdio.println(e)
+    }
+    stdio.println("end of thrown")
+}
+
+function void threads() {
+    R r = new R("thread")
+    Thread t = Thread.start(move () -> {
+        stdio.println(r.name)
+    })
+    t.join()
+    stdio.println("joined")
+
+    // the last clone of a channel may be the one a thread captured
+    Channel[R] ch = new Channel[R]()
+    ch.send(new R("left in channel"))
+    Thread u = Thread.start(move () -> {
+        stdio.println(ch.length())
+    })
+    u.join()
+    stdio.println("channel is gone")
+
+    R p = new R("promise body")
+    Promise[Int64] n = Promise.run(move () -> p.name.length())
+    stdio.println(n.await())
+    stdio.println("end of threads")
+}
+
+function void main() {
+    calledTwice()
+    stdio.println("--")
+    neverCalled()
+    stdio.println("--")
+    borrowed()
+    stdio.println("--")
+    movedOut()
+    stdio.println("--")
+    sometimesMoved()
+    stdio.println("--")
+    replaced()
+    stdio.println("--")
+    collected()
+    stdio.println("--")
+    passed()
+    stdio.println("--")
+    nested()
+    stdio.println("--")
+    cloned()
+    stdio.println("--")
+    stored()
+    stdio.println("--")
+    arrays()
+    stdio.println("--")
+    thrown()
+    stdio.println("--")
+    threads()
+    stdio.println("--")
+    R self = new R("self")
+    self.useThis()
+    stdio.println("end")
+}

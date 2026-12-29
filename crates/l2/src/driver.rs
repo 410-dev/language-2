@@ -40,11 +40,20 @@ fn parse(sources: &mut SourceMap, path: String, src: String) -> Result<FileAst, 
     crate::parser::parse_file(toks, id)
 }
 
+/// The path of an import; `a.b.*` keeps its `.*`, since it can only name a package.
+fn import_path(u: &crate::ast::UsingDecl) -> String {
+    if u.wildcard {
+        format!("{}.*", u.path)
+    } else {
+        u.path.clone()
+    }
+}
+
 fn imports_of(f: &FileAst) -> Vec<String> {
     let mut out = Vec::new();
     for it in &f.items {
         match it {
-            Item::Using(u) => out.push(u.path.clone()),
+            Item::Using(u) => out.push(import_path(u)),
             Item::Function(d) => {
                 if let Some(b) = &d.body {
                     collect_stmt_imports(&b.stmts, &mut out);
@@ -66,7 +75,7 @@ fn imports_of(f: &FileAst) -> Vec<String> {
 fn collect_stmt_imports(stmts: &[crate::ast::Stmt], out: &mut Vec<String>) {
     for s in stmts {
         if let StmtKind::Using(u) = &s.kind {
-            out.push(u.path.clone());
+            out.push(import_path(u));
         }
     }
 }
@@ -138,10 +147,32 @@ pub const STDLIB: &[(&str, &str)] = &[
     ("system.Platform", include_str!("../stdlib/system/Platform.l2")),
     ("system.PlatformTask", include_str!("../stdlib/system/PlatformTask.l2")),
     ("system.Threads", include_str!("../stdlib/system/Threads.l2")),
+    ("system.Process", include_str!("../stdlib/system/Process.l2")),
     ("system.Promise", include_str!("../stdlib/system/Promise.l2")),
     ("system.Channel", include_str!("../stdlib/system/Channel.l2")),
     ("system.Mutex", include_str!("../stdlib/system/Mutex.l2")),
     ("system.AtomicInt64", include_str!("../stdlib/system/AtomicInt64.l2")),
+    ("system.Shared", include_str!("../stdlib/system/Shared.l2")),
+    ("ffi.Pointer", include_str!("../stdlib/ffi/Pointer.l2")),
+    ("game.sdl.Sdl", include_str!("../stdlib/game/sdl/Sdl.l2")),
+    ("game.Vec2", include_str!("../stdlib/game/Vec2.l2")),
+    ("game.Rect", include_str!("../stdlib/game/Rect.l2")),
+    ("game.Color", include_str!("../stdlib/game/Color.l2")),
+    ("game.Key", include_str!("../stdlib/game/Key.l2")),
+    ("game.Cursor", include_str!("../stdlib/game/Cursor.l2")),
+    ("game.Input", include_str!("../stdlib/game/Input.l2")),
+    ("game.Texture", include_str!("../stdlib/game/Texture.l2")),
+    ("game.Font", include_str!("../stdlib/game/Font.l2")),
+    ("game.Sound", include_str!("../stdlib/game/Sound.l2")),
+    ("game.Window", include_str!("../stdlib/game/Window.l2")),
+    ("game.world.Defs", include_str!("../stdlib/game/world/Defs.l2")),
+    ("game.world.States", include_str!("../stdlib/game/world/States.l2")),
+    ("game.world.Scripts", include_str!("../stdlib/game/world/Scripts.l2")),
+    ("game.world.World", include_str!("../stdlib/game/world/World.l2")),
+    ("game.world.Combat", include_str!("../stdlib/game/world/Combat.l2")),
+    ("game.world.Renderer", include_str!("../stdlib/game/world/Renderer.l2")),
+    ("game.world.EditorLink", include_str!("../stdlib/game/world/EditorLink.l2")),
+    ("game.world.Game", include_str!("../stdlib/game/world/Game.l2")),
     ("time.Duration", include_str!("../stdlib/time/Duration.l2")),
     ("time.Instant", include_str!("../stdlib/time/Instant.l2")),
     ("time.DateTime", include_str!("../stdlib/time/DateTime.l2")),
@@ -234,6 +265,10 @@ fn modules_for(path: &str, base: Option<&Path>) -> Vec<(String, Source)> {
             }
         }
     };
+    if let Some(pkg) = path.strip_suffix(".*") {
+        add_package(&mut out, pkg);
+        return out;
+    }
     let candidates = [Some(path), path.rsplit_once('.').map(|(p, _)| p)];
     for cand in candidates.into_iter().flatten() {
         if let Some(src) = single_module(base, cand) {

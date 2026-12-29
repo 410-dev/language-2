@@ -238,6 +238,7 @@ pub struct Mods {
     pub immutable: bool,
     pub copied: bool,
     pub is_default: bool,
+    pub is_abstract: bool,
     pub getter: bool,
     /// `Some(true)` = `setter.chain`, `Some(false)` = `setter.nochain`.
     pub setter: Option<bool>,
@@ -274,7 +275,16 @@ pub struct FuncDecl {
     pub body: Option<Block>,
     /// `= origin Entity`
     pub delegate: Option<String>,
+    /// A C function declared in an `extern "C"` block (spec 17).
+    pub ext: Option<ExternInfo>,
     pub span: Span,
+}
+
+/// Library names of an `extern` block, from `@link(...)`: Windows, Linux, macOS; empty = the
+/// symbols of the running process (the C library).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExternInfo {
+    pub libs: [String; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -283,6 +293,8 @@ pub struct FieldDecl {
     pub ty: TypeExpr,
     pub name: String,
     pub init: Option<Expr>,
+    /// `Float32[16] m` in a struct: the fixed length.
+    pub fixed: Option<u32>,
     pub span: Span,
 }
 
@@ -295,8 +307,21 @@ pub struct CtorDecl {
     pub span: Span,
 }
 
+/// What a class-like declaration was written as.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClassKind {
+    Class,
+    /// A value type: copied on assignment (spec 10.9).
+    Struct,
+    /// `struct X` without a body in an `extern` block: only usable behind a `Pointer`.
+    Opaque,
+    /// An enumeration with its variant names (spec 10.10).
+    Enum(Vec<String>),
+}
+
 #[derive(Clone, Debug)]
 pub struct ClassDecl {
+    pub kind: ClassKind,
     pub mods: Mods,
     pub name: String,
     pub type_params: Vec<TypeParam>,

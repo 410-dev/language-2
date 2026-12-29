@@ -1,0 +1,6 @@
+{
+  "name": "상자",
+  "texture": "textures/chest.png",
+  "solid": true,
+  "container": true
+}

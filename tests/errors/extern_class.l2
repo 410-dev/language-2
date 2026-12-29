@@ -1,0 +1,4 @@
+// error: class A has no C form; use a struct
+public class A { }
+extern "C" { function void f(&A a) }
+function void main() {}

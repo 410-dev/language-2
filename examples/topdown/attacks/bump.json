@@ -1,0 +1,12 @@
+{
+  "name": "몸통 박치기",
+  "damage": 2,
+  "reach": 10,
+  "width": 16,
+  "depth": 14,
+  "active": 0.15,
+  "recovery": 0.15,
+  "cooldown": 0.8,
+  "knockback": 10,
+  "moveFactor": 0
+}

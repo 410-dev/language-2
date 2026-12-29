@@ -189,7 +189,7 @@ pub fn def_doc(sources: &SourceMap, def: &(Span, String)) -> Option<String> {
     }
     let decl = text::line_of(src, span.line as usize - 1);
     let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let is_type = decl.split_whitespace().any(|w| w == "class" || w == "interface");
+    let is_type = decl.split_whitespace().any(|w| matches!(w, "class" | "interface" | "struct" | "enum"));
     if is_type && &stem == name {
         return text::header_comment(src);
     }

@@ -4,6 +4,7 @@ use super::{handle, io_err, opt_str, str_dict, tuple, Args, Resource, SysOp};
 use crate::value::*;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 pub struct ProcState {
@@ -11,6 +12,83 @@ pub struct ProcState {
     out: Option<JoinHandle<Vec<u8>>>,
     err: Option<JoinHandle<Vec<u8>>>,
     result: Option<(i64, String, String)>,
+    live: Option<Live>,
+}
+
+/// The streams of a process that runs along with the program.
+struct Live {
+    /// `None` once it is closed.
+    input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    streams: [Arc<Mutex<Inbox>>; 2],
+}
+
+/// Bytes that arrived and were not taken yet.
+#[derive(Default)]
+struct Inbox {
+    data: Vec<u8>,
+    ended: bool,
+}
+
+/// Collects a stream in the background.
+fn collect<R: Read + Send + 'static>(mut r: R) -> Arc<Mutex<Inbox>> {
+    let inbox = Arc::new(Mutex::new(Inbox::default()));
+    let to = inbox.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = match r.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                r => r.unwrap_or(0),
+            };
+            let mut t = to.lock().unwrap();
+            if n == 0 {
+                t.ended = true;
+                return;
+            }
+            t.data.extend_from_slice(&buf[..n]);
+        }
+    });
+    inbox
+}
+
+/// This program's standard input, once it was asked for as bytes.
+fn own_input() -> &'static Arc<Mutex<Inbox>> {
+    static INPUT: OnceLock<Arc<Mutex<Inbox>>> = OnceLock::new();
+    INPUT.get_or_init(|| collect(std::io::stdin()))
+}
+
+fn start<H: Host>(argv: Vec<String>, cwd: Option<String>, h: &mut H) -> Result<Value, H::Err> {
+    let Some(prog) = argv.first() else {
+        return Err(h.throw(ExcKind::IllegalArgument, "a process needs a program to run".into()));
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(&argv[1..]);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    crate::builtins::flush_out();
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| io_err(e, &format!("cannot run '{}'", prog), h))?;
+    let streams = [collect(child.stdout.take().unwrap()), collect(child.stderr.take().unwrap())];
+    let (input, queue) = std::sync::mpsc::channel::<Vec<u8>>();
+    let mut stdin = child.stdin.take().unwrap();
+    // written by a thread, so that a busy process does not hold up this one
+    std::thread::spawn(move || {
+        for b in queue {
+            if stdin.write_all(&b).and_then(|_| stdin.flush()).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(handle("Process", Resource::Process(Box::new(ProcState { child, out: None, err: None, result: None, live: Some(Live { input: Some(input), streams }) }))))
+}
+
+impl Drop for ProcState {
+    fn drop(&mut self) {
+        if self.live.is_some() {
+            self.kill();
+        }
+    }
 }
 
 impl ProcState {
@@ -102,7 +180,7 @@ fn spawn<H: Host>(argv: Vec<String>, shell: Option<String>, echo: bool, cwd: Opt
     let mut child = cmd.spawn().map_err(|e| io_err(e, &format!("cannot run '{}'", what), h))?;
     let out = child.stdout.take().map(|o| pump(o, echo, false));
     let err = child.stderr.take().map(|e| pump(e, echo, true));
-    Ok(handle("Process", Resource::Process(Box::new(ProcState { child, out, err, result: None }))))
+    Ok(handle("Process", Resource::Process(Box::new(ProcState { child, out, err, result: None, live: None }))))
 }
 
 pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::Err> {
@@ -195,6 +273,60 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
                 Resource::Process(p) => Value::Bool(p.result.is_some() || matches!(p.child.try_wait(), Ok(Some(_)))),
                 _ => Value::Bool(true),
             }
+        }
+        procStart => start(a.strs(0), a.opt_str(1), h)?,
+        procSend => {
+            let data = a.bytes(1, h)?;
+            let x = a.handle(0, h)?;
+            if let Resource::Process(p) = &*x.res.borrow() {
+                // a process that has ended reads nothing any more
+                let _ = p.live.as_ref().and_then(|l| l.input.as_ref()).map(|i| i.send(data));
+            }
+            Value::Void
+        }
+        procTake | procHasOutput => {
+            let x = a.handle(0, h)?;
+            let r = x.res.borrow();
+            let inbox = match &*r {
+                Resource::Process(p) => p.live.as_ref().map(|l| l.streams[(a.int(1) == 1) as usize].clone()),
+                _ => None,
+            };
+            match (op, inbox) {
+                (procTake, Some(i)) => Value::bytes(std::mem::take(&mut i.lock().unwrap().data)),
+                (procTake, None) => Value::bytes(Vec::new()),
+                (_, Some(i)) => {
+                    let i = i.lock().unwrap();
+                    Value::Bool(!i.data.is_empty() || !i.ended)
+                }
+                (_, None) => Value::Bool(false),
+            }
+        }
+        sysWriteOutput => {
+            let data = a.bytes(0, h)?;
+            let mut o = std::io::stdout().lock();
+            let _ = o.write_all(&data).and_then(|_| o.flush());
+            Value::Void
+        }
+        sysTakeInput => Value::bytes(std::mem::take(&mut own_input().lock().unwrap().data)),
+        sysInputEnded => {
+            let i = own_input().lock().unwrap();
+            Value::Bool(i.ended && i.data.is_empty())
+        }
+        procCloseInput => {
+            let x = a.handle(0, h)?;
+            if let Resource::Process(p) = &mut *x.res.borrow_mut() {
+                if let Some(l) = &mut p.live {
+                    l.input = None;
+                }
+            }
+            Value::Void
+        }
+        procDetach => {
+            let x = a.handle(0, h)?;
+            if let Resource::Process(p) = &mut *x.res.borrow_mut() {
+                p.live = None;
+            }
+            Value::Void
         }
         procKill => {
             let x = a.handle(0, h)?;

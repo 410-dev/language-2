@@ -1,0 +1,268 @@
+@using sdk 1
+
+// game.world.States: everything that changes while a game runs (spec 14.19). A saved game is a
+// SaveState; settings are kept apart from it.
+
+using game.*
+
+// An effect on an entity.
+public class EffectState {
+    public json[encode, decode] String effect = ""
+    // seconds until it ends and until its next damage
+    public json[encode, decode] Float32 left = 0.0
+    public json[encode, decode] Float32 next = 0.0
+    public json[encode, decode] Int64 stacks = 1
+    // who caused it; 0 = nobody
+    public json[encode, decode] Int64 by = 0
+    public EffectState() {}
+}
+
+// The attack an entity is carrying out.
+public class AttackState {
+    // the name of its definition; "" = none
+    public json[encode, decode] String id = ""
+    public json[encode, decode] Float32 time = 0.0
+    public json[encode, decode] Vec2 aim = Vec2(0.0, 1.0)
+    // how often it has struck, and who was hit by the last strike
+    public json[encode, decode] Int64 strikes = 0
+    public json[encode, decode] Int64[] struck = []
+    public AttackState() {}
+}
+
+// An entity in the world.
+public class Entity {
+    public json[encode, decode] Int64 id = 0
+    // the name of its definition, e.g. "slime"
+    public json[encode, decode] String type = ""
+    public json[encode, decode] String name = ""
+    // the middle of its box in pixels
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    public json[encode, decode] Vec2 size = Vec2(12.0, 10.0)
+    public json[encode, decode] Direction facing = Direction.DOWN
+    public json[encode, decode] Int64 health = 10
+    public json[encode, decode] Int64 maxHealth = 10
+    public json[encode, decode] Boolean invulnerable = false
+    public json[encode, decode] Boolean solid = true
+    public json[encode, decode] Float32 speed = 40.0
+    // free for the entity's script, e.g. "idle" or "chase"
+    public json[encode, decode] String state = ""
+    public json[encode, decode] Int64 power = 0
+    public json[encode, decode] Int64 defense = 0
+    public json[encode, decode] Float32 critChance = 0.0
+    public json[encode, decode] AttackState attack = new AttackState()
+    // seconds until an attack can be used again
+    public json[encode, decode] Dictionary[String, Float32] cooldowns = {}
+    public json[encode, decode] EffectState[] effects = []
+    // how far it is still pushed away
+    public json[encode, decode] Vec2 push = Vec2(0.0, 0.0)
+    // the clip started with play(); "" = the engine chooses
+    public json[encode, decode] String clip = ""
+    // seconds until it can be hurt again
+    public json[encode, decode] Float32 safeTime = 0.0
+    // seconds until it disappears; negative = never
+    public json[encode, decode] Float32 lifetime = -1.0
+    public json[encode, decode] ItemStack[] items = []
+    // the position in `items` of the item in its hand
+    public json[encode, decode] Int64 selected = 0
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    // for the animation: moved in the last step, seconds since the start
+    public Boolean moving = false
+    public Float32 age = 0.0
+    // the clip that is shown ("" = none: `frames` of the definition), and for how long
+    public String shown = ""
+    public Float32 clipTime = 0.0
+    // how fast it can walk now: less than 1 while it attacks or is slowed down
+    public Float32 pace = 1.0
+
+    public Entity() {}
+
+    // plays an animation of its definition: once, or until play("") when the clip repeats
+    public function void play(&String name) {
+        clip = name.clone()
+        shown = ""
+        clipTime = 0.0
+    }
+
+    public function Boolean isAttacking() {
+        return not attack.id.isEmpty()
+    }
+
+    public function Boolean hasEffect(&String effect) {
+        return effects.any((e) -> e.effect == effect)
+    }
+
+    // ends attack, effects and what else is going on in a fight
+    public function void calm() {
+        attack = new AttackState()
+        effects = []
+        cooldowns = {}
+        push = Vec2(0.0, 0.0)
+        clip = ""
+    }
+
+    public function Rect box() {
+        return Rect(position.x - size.x / 2.0, position.y - size.y / 2.0, size.x, size.y)
+    }
+
+    public function Float32 distanceTo(Vec2 p) {
+        return position.distanceTo(p)
+    }
+
+    public function void face(Vec2 direction) {
+        if (direction.x.abs() > direction.y.abs()) {
+            facing = direction.x < 0.0 ? Direction.LEFT : Direction.RIGHT
+        } else if (direction.y != 0.0) {
+            facing = direction.y < 0.0 ? Direction.UP : Direction.DOWN
+        }
+    }
+
+    // the direction it faces as a step of length 1
+    public function Vec2 ahead() {
+        switch (facing) {
+            case Direction.LEFT:
+                return Vec2(-1.0, 0.0)
+            case Direction.RIGHT:
+                return Vec2(1.0, 0.0)
+            case Direction.UP:
+                return Vec2(0.0, -1.0)
+            default:
+                return Vec2(0.0, 1.0)
+        }
+    }
+
+    public function void heal(Int64 amount) {
+        health = (health + amount).clamp(0, maxHealth)
+    }
+
+    // ------------------------------------------------------------------ items
+    public function Int64 countItem(&String item) {
+        Int64 n = 0
+        for (s in items) {
+            if (s.item == item) {
+                n += s.count
+            }
+        }
+        return n
+    }
+
+    public function void addItem(&String item, Int64 count) {
+        Int64 at = items.findIndex((s) -> s.item == item)
+        if (at < 0) {
+            items.add(new ItemStack(item.clone(), count))
+        } else {
+            items[at].count += count
+        }
+    }
+
+    // takes `count` of an item away; false (and nothing happens) when there are fewer
+    public function Boolean takeItem(&String item, Int64 count) {
+        if (this.countItem(item) < count) {
+            return false
+        }
+        Int64 left = count
+        for (Int64 i = items.length() - 1; i >= 0; i -= 1) {
+            if (items[i].item == item and left > 0) {
+                Int64 n = left < items[i].count ? left : items[i].count
+                items[i].count -= n
+                left -= n
+                if (items[i].count == 0) {
+                    items.remove(i)
+                }
+            }
+        }
+        return true
+    }
+}
+
+// An arrow or ball of fire on its way.
+public class Projectile {
+    public json[encode, decode] Int64 id = 0
+    // the name of the AttackDef it belongs to
+    public json[encode, decode] String attack = ""
+    // who shot it (0 = nobody) and the type of that entity
+    public json[encode, decode] Int64 by = 0
+    public json[encode, decode] String byType = ""
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    // of length 1
+    public json[encode, decode] Vec2 direction = Vec2(1.0, 0.0)
+    public json[encode, decode] Float32 travelled = 0.0
+    public json[encode, decode] Float32 age = 0.0
+    // of who shot it, at that time
+    public json[encode, decode] Int64 power = 0
+    public json[encode, decode] Float32 critChance = 0.0
+    public json[encode, decode] Int64[] struck = []
+    public Projectile() {}
+}
+
+public class DroppedItem {
+    public json[encode, decode] Int64 id = 0
+    public json[encode, decode] String item = ""
+    public json[encode, decode] Int64 count = 1
+    public json[encode, decode] Vec2 position = Vec2(0.0, 0.0)
+    // seconds until it disappears; negative = never
+    public json[encode, decode] Float32 lifetime = -1.0
+    public DroppedItem() {}
+}
+
+// a block that is not the one of the world's file any more
+public class BlockChange {
+    public json[encode, decode] Int64 layer = 0
+    public json[encode, decode] Int64 x = 0
+    public json[encode, decode] Int64 y = 0
+    public json[encode, decode] String block = ""
+    public BlockChange() {}
+}
+
+// A world as it is now: kept when the player leaves it.
+public class WorldState {
+    public json[encode, decode] String world = ""
+    public json[encode, decode] Float64 time = 0.0
+    public json[encode, decode] Int64 nextId = 1
+    public json[encode, decode] Int64 player = 0
+    public json[encode, decode] Entity[] entities = []
+    public json[encode, decode] DroppedItem[] items = []
+    public json[encode, decode] Projectile[] projectiles = []
+    public json[encode, decode] BlockData[] blocks = []
+    public json[encode, decode] BlockChange[] changes = []
+    // triggers with `once` that have fired
+    public json[encode, decode] Int64[] fired = []
+    public json[encode, decode] PhaseState phase = new PhaseState()
+    public json[encode, decode] Dictionary[String, DTVariable] props = {}
+    public WorldState() {}
+}
+
+// A stage of what happens in a world, such as "day" or "boss".
+public class PhaseState {
+    public json[encode, decode] String name = ""
+    public json[encode, decode] Float64 time = 0.0
+    // your own values; empty again in every new phase
+    public json[encode, decode] Dictionary[String, DTVariable] values = {}
+    public PhaseState() {}
+}
+
+// What stays when the player changes the world.
+public class GameState {
+    public json[encode, decode] Float64 playTime = 0.0
+    public json[encode, decode] Dictionary[String, Boolean] flags = {}
+    // your own values
+    public json[encode, decode] Dictionary[String, DTVariable] values = {}
+    // the worlds visited before, without the current one
+    public json[encode, decode] Dictionary[String, WorldState] worlds = {}
+    public GameState() {}
+}
+
+public class SettingState {
+    public json[encode, decode] Float32 volume = 1.0
+    public json[encode, decode] Boolean fullscreen = false
+    public json[encode, decode] Boolean showHealth = true
+    // numbers that rise from who is hurt
+    public json[encode, decode] Boolean showDamage = true
+    public json[encode, decode] Boolean showBoxes = false
+    public SettingState() {}
+}
+
+public class SaveState {
+    public json[encode, decode] GameState game = new GameState()
+    public json[encode, decode] WorldState world = new WorldState()
+    public SaveState() {}
+}

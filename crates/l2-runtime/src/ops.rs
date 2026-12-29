@@ -454,7 +454,8 @@ pub fn values_equal<H: Host>(a: &Value, b: &Value, h: &mut H) -> Result<bool, H:
                 return Ok(false);
             }
             for (k, v) in &x.entries {
-                match y.get(k) {
+                let hk = y.key_for(k, h)?;
+                match y.get_by(&hk) {
                     Some(v2) => {
                         if !values_equal(v, v2, h)? {
                             return Ok(false);
@@ -540,7 +541,7 @@ pub fn compare<H: Host>(op: CmpOp, a: &Value, b: &Value, h: &mut H) -> Result<bo
 // ---------------------------------------------------------------------------------------------
 // Cloning
 
-fn contains_objects(v: &Value) -> bool {
+pub(crate) fn contains_objects(v: &Value) -> bool {
     match v {
         Value::Object(_) | Value::Closure(_) => true,
         Value::Array(a) => matches!(&a.items, Items::Vals(v) if v.iter().any(contains_objects)),
@@ -567,9 +568,10 @@ pub fn deep_clone<H: Host>(v: &Value, h: &mut H) -> Result<Value, H::Err> {
         }
         Value::Dict(d) => {
             if contains_objects(v) {
-                let mut nd = DictVal::default();
+                // the entries keep their order, so the index stays valid
+                let mut nd = DictVal { entries: Vec::with_capacity(d.entries.len()), index: d.index.clone() };
                 for (k, val) in &d.entries {
-                    nd.insert(deep_clone(k, h)?, deep_clone(val, h)?);
+                    nd.entries.push((deep_clone(k, h)?, deep_clone(val, h)?));
                 }
                 Value::Dict(Rc::new(nd))
             } else {
@@ -595,6 +597,19 @@ pub fn deep_clone<H: Host>(v: &Value, h: &mut H) -> Result<Value, H::Err> {
             Value::Object(Rc::new(Object { class: o.class, fields: std::cell::RefCell::new(nf), freed: std::cell::Cell::new(false) }))
         }
         Value::Ref(r) => deep_clone(&r.get(), h)?,
+        Value::Closure(c) if c.owns_captures() => {
+            let mut caps = c.capture_values();
+            for (x, _) in caps.iter_mut().zip(&c.owned).filter(|(_, o)| **o) {
+                *x = deep_clone(x, h)?;
+            }
+            Value::Closure(Rc::new(Closure::new(c.func, caps, c.owned.clone())))
+        }
+        // one more owner of a shared value, promise, channel or mutex (spec 9.6, 14.17)
+        Value::Handle(x) => {
+            crate::sys::shared::retain(x);
+            crate::sys::thread::retain(x);
+            v.clone()
+        }
         other => other.clone(),
     })
 }

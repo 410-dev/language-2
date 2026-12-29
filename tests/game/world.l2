@@ -1,0 +1,123 @@
+@using sdk 1
+// Plays a scripted game with the engine, without a window (crates/l2/tests/programs.rs).
+@runtime compiler interpreter bytecode
+using stdio as stdio
+using game.*
+using game.world.*
+using io.*
+
+public class Hero extends EntityScript {
+    @Override
+    public function void update(*World world, *Entity self, Float32 dt) {
+        self.face(world.moveInput())
+        world.move(self, world.moveInput() * (self.speed * dt))
+        if (world.isPressed(Key.SPACE)) {
+            for (id in world.entitiesIn(Rect(self.position.x - 20.0, self.position.y - 20.0, 40.0, 40.0))) { world.damage(id, 4, self.id) }
+        }
+    }
+}
+public class Blob extends EntityScript {
+    @Override
+    public function void define(*EntityDef def) { def.speed = 5.0 }
+    @Override
+    public function void spawned(*World world, *Entity self) { self.props["seen"] = world.has(self.id) }
+    @Override
+    public function void touch(*World world, *Entity self, Int64 other) { world.damage(other, 3, self.id) }
+    @Override
+    public function void damaged(*World world, *Entity self, Int64 amount, Int64 by) { stdio.println(f"blob {self.id} -{amount} by {by == world.playerId()}") }
+    @Override
+    public function void died(*World world, *Entity self, Int64 by) { world.dropItem("coin", 2, world.playerPosition()) }
+}
+public class Coin extends ItemScript {
+    @Override
+    public function void pickedUp(*World world, *Entity user, Int64 count) { stdio.println(f"coins {user.countItem("coin")}") }
+    @Override
+    public function Boolean use(*World world, *Entity user, *ItemStack stack) { world.travel("b", Vec2(24.0, 24.0))
+        return true }
+}
+public class Home extends WorldScript {
+    @Override
+    public function void started(*World world, Boolean first) { stdio.println(f"started {first}") }
+    @Override
+    public function void phaseChanged(*World world, &String phase) { stdio.println("phase " + phase) }
+}
+
+function void write(&String root, &String name, String text) { File.writeText(Path.join(root, name), text) }
+
+function void main(String[] args) {
+    String root = args[0].clone()
+    for (d in ["entities", "items", "blocks", "worlds"]) { Directory.create(Path.join(root, d), true) }
+    write(root, "project.json", "{\"startWorld\": \"a\", \"player\": \"hero\"}")
+    write(root, "entities/hero.json", "{\"health\": 9, \"speed\": 100}")
+    write(root, "entities/blob.json", "{\"health\": 6}")
+    write(root, "items/coin.json", "{\"consumable\": true, \"name\": \"Coin\"}")
+    write(root, "blocks/wall.json", "{\"solid\": true}")
+    write(root, "blocks/box.json", "{\"solid\": true, \"container\": true}")
+    WorldDef a = WorldDef.create("a", 10, 6)
+    a.playerStart = Vec2(24.0, 40.0)
+    a.setBlock(1, 5, 2, "wall")
+    a.setBlock(1, 1, 1, "box")
+    BlockData data = new BlockData(1, 1)
+    data.items.add(new ItemStack("coin", 1))
+    a.blocks.add(data)
+    Placement p = new Placement()
+    p.id = a.takeId()
+    p.entity = "blob"
+    p.position = Vec2(70.0, 60.0)
+    a.entities.add(p)
+    Trigger t = new Trigger()
+    t.id = a.takeId()
+    t.event = TriggerEvent.ENTITY_DIED
+    Action x = new Action()
+    x.type = ActionType.SET_PHASE
+    x.name = "calm"
+    t.actions.add(x)
+    Action y = new Action()
+    y.type = ActionType.SET_FLAG
+    y.name = "won"
+    t.actions.add(y)
+    a.triggers.add(t)
+    write(root, "worlds/a.json", a.toJson())
+    write(root, "worlds/b.json", WorldDef.create("b", 4, 4).toJson())
+
+    Game g = new Game()
+    g.entity("hero", new Hero())
+    g.entity("blob", new Blob())
+    g.item("coin", new Coin())
+    g.world("a", new Home())
+    g.load(root.clone())
+    g.enter("a", null)
+    stdio.println(f"{g.current().find("")} {g.current().entity(1).props} {g.current().entity(1).speed}")
+    // walks right until the wall
+    g.current().controls.set(Key.D.value(), true)
+    for (Int64 i = 0; i < 60; i += 1) { g.step(0.02) }
+    g.current().controls.set(Key.D.value(), false)
+    stdio.println(f"{g.current().playerPosition()} hp {g.current().player().health}")
+    for (Int64 i = 0; i < 2; i += 1) {
+        g.current().player().position = Vec2(60.0, 40.0)
+        g.current().controls.set(Key.SPACE.value(), true)
+        g.step(0.02)
+        g.current().controls.endFrame()
+        g.current().controls.set(Key.SPACE.value(), false)
+        for (Int64 k = 0; k < 30; k += 1) { g.step(0.02) }
+    }
+    stdio.println(f"{g.current().find("blob")} {g.current().phase()} {g.current().flag("won")} {g.current().state.fired}")
+    // opens the box above the start
+    g.current().player().position = Vec2(24.0, 38.0)
+    g.current().player().facing = Direction.UP
+    g.current().controls.set(Key.E.value(), true)
+    g.step(0.02)
+    g.current().controls.release()
+    stdio.println(f"{g.current().messages} {g.current().player().items}")
+    g.current().messages.clear()
+    g.save(Path.join(root, "save.json"))
+    // a coin leads to the other world
+    g.current().controls.set(Key.F.value(), true)
+    g.step(0.02)
+    g.current().controls.release()
+    stdio.println(f"{g.current().state.world} {g.current().playerPosition()} {g.current().player().countItem("coin")} {g.current().game.worlds.containsKey("a")} {g.current().flag("won")}")
+    g.enter("a", null)
+    stdio.println(f"{g.current().find("blob")} {g.current().phase()}")
+    g.restore(Path.join(root, "save.json"))
+    stdio.println(f"{g.current().player().countItem("coin")} {g.current().blockData(1, 1).items}")
+}

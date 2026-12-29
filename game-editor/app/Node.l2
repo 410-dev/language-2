@@ -1,0 +1,182 @@
+@using sdk 1
+
+// app.Node: JSON as a tree of objects that can be changed in place, for the forms and lists that
+// show any kind of value.
+
+using data.Json as Json
+
+public enum NodeKind { NOTHING, BOOLEAN, INTEGER, NUMBER, TEXT, LIST, OBJECT }
+
+public class Node {
+    public NodeKind kind = NodeKind.NOTHING
+    public Boolean on = false
+    public Int64 integer = 0
+    public Float64 number = 0.0
+    public String text = ""
+    // of an OBJECT: the names of `items`
+    public String[] keys = []
+    public Node[] items = []
+
+    public Node() {}
+
+    public static function Node ofText(String s) {
+        Node n = new Node()
+        n.kind = NodeKind.TEXT
+        n.text = s
+        return n
+    }
+
+    public static function Node ofInteger(Int64 i) {
+        Node n = new Node()
+        n.kind = NodeKind.INTEGER
+        n.integer = i
+        return n
+    }
+
+    public static function Node parse(String text) {
+        return Node.from(Json.parse(text))
+    }
+
+    private static function Node from(DTVariable v) {
+        Node n = new Node()
+        if (v.isType(Boolean)) {
+            n.kind = NodeKind.BOOLEAN
+            n.on = v.castTo(Boolean)
+        } else if (v.isType(Int64)) {
+            n.kind = NodeKind.INTEGER
+            n.integer = v.castTo(Int64)
+        } else if (v.isType(Float64)) {
+            n.kind = NodeKind.NUMBER
+            n.number = v.castTo(Float64)
+        } else if (v.isType(String)) {
+            n.kind = NodeKind.TEXT
+            n.text = v.castTo(String)
+        } else if (v.isType(DTVariable[])) {
+            n.kind = NodeKind.LIST
+            DTVariable[] all = v.castTo(DTVariable[])
+            for (x in all) {
+                n.items.add(Node.from(x))
+            }
+        } else if (v.isType(Dictionary[String, DTVariable])) {
+            n.kind = NodeKind.OBJECT
+            Dictionary[String, DTVariable] all = v.castTo(Dictionary[String, DTVariable])
+            for (k, x in all.kv()) {
+                n.keys.add(k)
+                n.items.add(Node.from(x))
+            }
+        }
+        return n
+    }
+
+    // JSON text; `indent` < 0 writes one line
+    public function String write(Int64 indent) {
+        switch (kind) {
+            case NodeKind.BOOLEAN:
+                return on ? "true" : "false"
+            case NodeKind.INTEGER:
+                return f"{integer}"
+            case NodeKind.NUMBER:
+                return number.toJson()
+            case NodeKind.TEXT:
+                return text.toJson()
+            case NodeKind.NOTHING:
+                return "null"
+            default:
+                break
+        }
+        Boolean object = kind == NodeKind.OBJECT
+        if (items.isEmpty()) {
+            return object ? "{}" : "[]"
+        }
+        // short groups of plain values stay on one line
+        Boolean flat = indent < 0 or ((items.length() <= 4 or (not object and items.all((x) -> x.kind != NodeKind.TEXT))) and items.all((x) -> not x.isGroup() or x.items.isEmpty()))
+        String pad = ""
+        for (Int64 i = 0; i < indent + 2; i += 1) {
+            pad += " "
+        }
+        String[] parts = []
+        for (Int64 i = 0; i < items.length(); i += 1) {
+            String value = items[i].write(flat ? -1 : indent + 2)
+            parts.add((object ? keys[i].toJson() + (indent < 0 ? ":" : ": ") : "") + value)
+        }
+        if (flat) {
+            String inside = parts.join(indent < 0 ? "," : ", ")
+            return object ? "{" + inside + "}" : "[" + inside + "]"
+        }
+        String end = "\n" + pad.substring(0, pad.length() - 2)
+        String body = "\n" + pad + parts.join(",\n" + pad) + end
+        return object ? "{" + body + "}" : "[" + body + "]"
+    }
+
+    public function Int64 indexOf(String key) {
+        return keys.indexOf(key)
+    }
+
+    public function Boolean has(String key) {
+        return keys.contains(key)
+    }
+
+    // the value of a key, or of an empty node
+    public function Node get(String key) {
+        Int64 i = keys.indexOf(key)
+        return i < 0 ? new Node() : items[i]
+    }
+
+    public function void put(String key, Node value) {
+        Int64 i = keys.indexOf(key)
+        if (i < 0) {
+            keys.add(key)
+            items.add(value)
+        } else {
+            items[i] = value
+        }
+    }
+
+    public function void removeAt(Int64 i) {
+        items.remove(i)
+        if (kind == NodeKind.OBJECT) {
+            keys.remove(i)
+        }
+    }
+
+    public function Node copy() {
+        return Node.parse(this.write(-1))
+    }
+
+    public function Float64 asNumber() {
+        return kind == NodeKind.INTEGER ? integer.castTo(Float64) : number
+    }
+
+    public function Boolean isGroup() {
+        return kind == NodeKind.LIST or kind == NodeKind.OBJECT
+    }
+
+    // whether it is an object with exactly these keys, e.g. a Vec2
+    public function Boolean isShape(String[] names) {
+        return kind == NodeKind.OBJECT and keys == names
+    }
+
+    // a short text for lists
+    public function String summary() {
+        switch (kind) {
+            case NodeKind.NOTHING:
+                return "없음"
+            case NodeKind.LIST:
+                return f"{items.length()}개"
+            case NodeKind.OBJECT:
+                for (k in ["label", "name", "item", "entity", "type", "text", "id"]) {
+                    if (this.has(k) and not this.get(k).isGroup()) {
+                        String s = this.get(k).summary()
+                        if (not s.isEmpty() and s != "없음") {
+                            return s
+                        }
+                    }
+                }
+                return f"값 {items.length()}개"
+            case NodeKind.TEXT:
+                return text
+            default:
+                return this.write(-1)
+        }
+    }
+}

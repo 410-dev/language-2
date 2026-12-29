@@ -1,0 +1,13 @@
+{
+  "name": "내려찍기",
+  "damage": 3,
+  "reach": 14,
+  "width": 48,
+  "depth": 32,
+  "active": 0.12,
+  "recovery": 0.3,
+  "cooldown": 1.5,
+  "knockback": 28,
+  "moveFactor": 0.8,
+  "clip": "slam"
+}

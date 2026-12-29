@@ -1,0 +1,9 @@
+{
+  "name": "물약",
+  "texture": "textures/potion.png",
+  "maxStack": 10,
+  "consumable": true,
+  "props": {
+    "heal": 8
+  }
+}

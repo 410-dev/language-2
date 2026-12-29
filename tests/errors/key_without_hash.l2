@@ -1,0 +1,5 @@
+// error: overrides equals() and needs 'public function Int64 hash()' to be a Dictionary key
+public class K { public Int64 a = 1
+ @Override
+ public function Boolean equals(&K o) { return a == o.a } }
+function void main() { Dictionary[K, Int64] d = {} }

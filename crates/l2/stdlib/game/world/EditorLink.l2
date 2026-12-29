@@ -1,0 +1,184 @@
+@using sdk 1
+
+// game.world.EditorLink: runs a game inside the editor (spec 14.19). The game draws into a hidden
+// window; pictures and values go to the editor through the standard output and keys come back
+// through the standard input as lines of JSON.
+//
+// A packet is the 8 bytes 0 "L2PKT" 0 1, a letter, the length in 4 bytes (little endian) and the
+// data. Everything else on the standard output is text that scripts have printed.
+//     F  a picture: width and height (4 bytes each), then the pixels
+//     S  the values (LiveState as JSON)
+//     D  the definitions (DefinitionList as JSON)
+
+using stdio as stdio
+using data.Json as Json
+using game.*
+using system.System
+
+public class EditorCommand {
+    // "next" (draw a picture), "key", "mouse", "size", "pause", "step", "watch", "set", "release", "quit"
+    public json[encode, decode] String type = ""
+    public json[encode, decode] Int64 key = 0
+    public json[encode, decode] Boolean on = false
+    public json[encode, decode] Float32 x = 0.0
+    public json[encode, decode] Float32 y = 0.0
+    // for "set": the way to a value of LiveState; "#5" is the array element with the id 5
+    public json[encode, decode] String[] path = []
+    public json[encode, decode] DTVariable value = null
+    public EditorCommand() {}
+}
+
+public class EditorLink {
+    private String rest = ""
+    private Boolean paused = false
+    private Boolean single = false
+    private Boolean watched = false
+    private Boolean wanted = false
+    private Boolean finished = false
+    private Int64 width = 640
+    private Int64 height = 400
+    private Boolean resized = false
+    private Int64 sentValues = 0
+
+    // around the picture, for sprites that are partly outside (see Renderer.drawBlocks)
+    private static Immutable Int64 MARGIN = 96
+
+    public EditorLink() {}
+
+    public static function void send(&String kind, Bytes data) {
+        UInt8[] head = [0, 76, 50, 80, 75, 84, 0, 1]
+        Bytes b = new Bytes(head)
+        b.append(&kind.encode())
+        b.append(&data.length().castTo(Int32).toBytes("little"))
+        System.writeOutput(b)
+        System.writeOutput(data)
+    }
+
+    public function void run(*Game game, &String world, Vec2? at) {
+        Window win = Window.hidden(width + 2 * MARGIN, height + 2 * MARGIN)
+        win.beginFrame()
+        game.enter(world, at)
+        Int64 before = System.nanoTime()
+        for (; not finished;) {
+            this.receive(game)
+            if (not wanted) {
+                System.sleep(1)
+                continue
+            }
+            wanted = false
+            if (resized) {
+                resized = false
+                win.setSize(width + 2 * MARGIN, height + 2 * MARGIN)
+                win.beginFrame()
+            }
+            Int64 now = System.nanoTime()
+            Float32 dt = ((now - before).castTo(Float64) / 1000000000.0).castTo(Float32).clamp(0.0, 0.05)
+            before = now
+            if (not paused or single) {
+                game.step(single ? 0.016 : dt)
+                game.current().controls.endFrame()
+                single = false
+            }
+            Rect view = Rect(MARGIN.castTo(Float32), MARGIN.castTo(Float32), width.castTo(Float32), height.castTo(Float32))
+            game.draw(*win, view)
+            w, h, pixels = win.readPixels(view)
+            Bytes picture = w.castTo(Int32).toBytes("little")
+            picture.append(&h.castTo(Int32).toBytes("little"))
+            UInt8[] all = picture.toArray()
+            all.addAll(pixels)
+            EditorLink.send("F", new Bytes(all))
+            if (watched and now - sentValues > 150000000) {
+                sentValues = now
+                EditorLink.send("S", game.live().toJson().encode())
+            }
+        }
+    }
+
+    private function void receive(*Game game) {
+        Bytes b = System.takeInput()
+        if (b.isEmpty()) {
+            if (System.inputEnded()) {
+                finished = true
+            }
+            return
+        }
+        rest += b.decode()
+        String[] lines = rest.split("\n")
+        rest = lines.pop()
+        for (line in lines) {
+            this.handle(game, Json.decode[EditorCommand](line))
+        }
+    }
+
+    private function void handle(*Game game, EditorCommand c) {
+        switch (c.type) {
+            case c.type == "next":
+                wanted = true
+            case c.type == "key":
+                game.current().controls.set(c.key, c.on)
+            case c.type == "mouse":
+                game.current().controls.setMouse(c.on)
+                game.current().controls.mouse = game.view().toWorld(Vec2(c.x + MARGIN.castTo(Float32), c.y + MARGIN.castTo(Float32)))
+            case c.type == "release":
+                game.current().controls.release()
+            case c.type == "size":
+                width = c.x.castTo(Int64).clamp(64, 4096) / 2 * 2
+                height = c.y.castTo(Int64).clamp(64, 4096) / 2 * 2
+                resized = true
+            case c.type == "pause":
+                paused = c.on
+            case c.type == "step":
+                single = true
+            case c.type == "watch":
+                watched = c.on
+                sentValues = 0
+            case c.type == "set":
+                try {
+                    DTVariable all = Json.parse(game.live().toJson())
+                    DTVariable changed = EditorLink.replace(all, c.path, 0, c.value.clone())
+                    game.setLive(Json.convert[LiveState](&changed))
+                } catch (RuntimeException e) {
+                    stdio.println(f"cannot change {c.path.join(".")}: {e.getMessage()}")
+                }
+                sentValues = 0
+            case c.type == "quit":
+                finished = true
+            default:
+                stdio.println(f"unknown command {c.type}")
+        }
+    }
+
+    // `node` with the value at `path[at...]` replaced
+    public static function DTVariable replace(DTVariable node, &String[] path, Int64 at, DTVariable value) {
+        if (at >= path.length()) {
+            return value
+        }
+        String step = path[at].clone()
+        if (node.isType(DTVariable[])) {
+            DTVariable[] items = node.castTo(DTVariable[])
+            Int64 i = -1
+            if (step.startsWith("#")) {
+                Int64 id = step.substring(1, step.length()).parse(Int64)
+                for (Int64 k = 0; k < items.length(); k += 1) {
+                    if (items[k].isType(Dictionary[String, DTVariable])) {
+                        Dictionary[String, DTVariable] o = items[k].clone().castTo(Dictionary[String, DTVariable])
+                        if (o.containsKey("id") and o["id"].isType(Int64) and o["id"].castTo(Int64) == id) {
+                            i = k
+                        }
+                    }
+                }
+            } else {
+                i = step.parse(Int64)
+            }
+            if (i < 0 or i >= items.length()) {
+                throw IllegalArgumentException(f"there is no {step}")
+            }
+            items[i] = EditorLink.replace(items[i].clone(), path, at + 1, value)
+            return items
+        }
+        Dictionary[String, DTVariable] d = node.castTo(Dictionary[String, DTVariable])
+        DTVariable old = d.containsKey(step) ? d[step].clone() : null
+        d[step] = EditorLink.replace(old, path, at + 1, value)
+        return d
+    }
+}

@@ -1,0 +1,108 @@
+@using sdk 1
+@compiler(MemoryManagement=manual)
+@runtime bytecode interpreter compiler
+
+// The code editor in its own window. Run:
+//     language-2 run --backend bytecode game-editor/CodeEditor.l2 <file> [line] [project directory]
+
+using stdio as stdio
+using game.*
+using io.*
+using app.*
+
+function void main(String[] args) {
+    if (args.isEmpty() or not Path.isFile(args[0])) {
+        stdio.println("usage: CodeEditor.l2 <file> [line] [project directory]")
+        return
+    }
+    Replay? replay = null
+    for (Int64 i = 0; i + 1 < args.length(); i += 1) {
+        if (args[i] == "--replay") { replay = new Replay(args[i + 1]) }
+    }
+    String path = Path.absolute(args[0])
+    String root = args.length() > 2 and Path.isDirectory(args[2]) ? args[2] : (Path.parent(path) ?? ".")
+    Window win = new Window(Path.fileName(path) ?? "", 980, 760, true)
+    win.setMinimumSize(480, 320)
+    Ui ui = new Ui(win)
+    Language language = new Language(root)
+    language.loadNames()
+    CodeView[] open = [new CodeView(path, language, "0 code")]
+    Int64 current = 0
+    if (args.length() > 1 and args[1].matches("\\d+")) { open[0].goTo(args[1].parse(Int64) - 1, 0) }
+    ui.focus = "0 code"
+    Int64 made = 1
+    Boolean closing = false
+    for (;;) {
+        if (not ui.busy and replay == null) { win.waitForInput(50) }
+        Float32 dt = win.beginFrame()
+        if (not win.isOpen()) {
+            if (closing or not open.any((v) -> v.isDirty())) { break }
+            win.keepOpen()
+            ui.openDialog("close", "저장하지 않은 파일이 있습니다.", "저장하고 닫을까요?", ["저장하고 닫기", "저장하지 않고 닫기", "취소"])
+        }
+        if (replay != null and not replay!.feed(win.input())) { break }
+        ui.begin(dt)
+        language.poll()
+        Rect bar = Rect(0.0, 0.0, ui.width, 30.0)
+        ui.fill(bar, Theme.LINE)
+        // one tab for every open file
+        Float32 x = 0.0
+        Int64 close = -1
+        for (i, v in open.kv()) {
+            String name = (v.isDirty() ? "● " : "") + (Path.fileName(v.path) ?? "")
+            Float32 w = ui.font.measure(name) + 48.0
+            Rect tab = Rect(x, 0.0, w, 30.0)
+            ui.fill(tab, i == current ? Theme.PANEL : Theme.BACK)
+            if (i == current) { ui.fill(Rect(x, 0.0, w, 2.0), Theme.ACCENT) }
+            ui.label(Rect(x + 12.0, 0.0, w - 40.0, 30.0), name, i == current ? Theme.TEXT : Theme.DIM)
+            Rect cross = Rect(x + w - 24.0, 6.0, 18.0, 18.0)
+            if (open.length() > 1 and ui.button(cross, "×", false)) {
+                close = i
+            } else if (ui.hovers(tab) and ui.pressed) {
+                current = i
+                ui.focus = v.id()
+                ui.pressed = false
+            }
+            ui.tooltip(tab, v.path)
+            x += w + 1.0
+        }
+        if (ui.button(Rect(ui.width - 64.0, 3.0, 58.0, 24.0), "저장", false, open[current].isDirty())) { open[current].save() }
+        CodeView view = open[current]
+        view.update(ui, Rect(0.0, 30.0, ui.width, ui.height - 30.0))
+        // F12 or Ctrl+click led to another file
+        if (view.jump != null) {
+            Place p = view.jump!
+            view.jump = null
+            Int64 at = open.findIndex((v) -> v.path == Path.absolute(p.path))
+            if (at < 0 and File.exists(p.path)) {
+                open.add(new CodeView(p.path, language, f"{made} code"))
+                made += 1
+                at = open.length() - 1
+            }
+            if (at >= 0) {
+                current = at
+                open[at].goTo(p.line, p.column)
+                ui.focus = open[at].id()
+            }
+        }
+        if (close >= 0) {
+            if (open[close].isDirty()) {
+                ui.say("먼저 저장하세요 (Ctrl+S).", Theme.WARN)
+            } else {
+                open.remove(close).close()
+                current = (current > close ? current - 1 : current).clamp(0, open.length() - 1)
+                ui.focus = open[current].id()
+            }
+        }
+        Int64 answer = ui.decided("close")
+        if (answer == 0) {
+            for (v in open) { v.save() }
+        }
+        if (answer == 0 or answer == 1) { closing = true }
+        ui.end()
+        win.setTitle((open[current].isDirty() ? "● " : "") + (Path.fileName(open[current].path) ?? "") + " - 코드 편집기")
+        if (replay != null) { replay!.picture(win) }
+        win.endFrame()
+        if (closing) { break }
+    }
+}

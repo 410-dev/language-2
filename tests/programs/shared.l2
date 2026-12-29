@@ -1,0 +1,103 @@
+@using sdk 1
+
+// Shared ownership (spec 14.17).
+using stdio as stdio
+using system.*
+
+public class Texture implements Droppable {
+    public String name
+    public Int64 width = 8
+    public Int64[] pixels = [1, 2]
+
+    public Texture(String name) {
+        this.name = name
+    }
+
+    public function Int64 area() {
+        return width * width
+    }
+
+    @Override
+    public function void drop() {
+        stdio.println(f"drop {name}")
+    }
+}
+
+public class Sprite {
+    public Int64 x = 0
+    public Shared[Texture] tex
+
+    public Sprite(Shared[Texture] tex) {
+        this.tex = tex
+    }
+}
+
+public class Node {
+    public String name
+    public Shared[Node][] children = Shared[Node].array()
+    public Weak[Node]? parent
+
+    public Node(String name) {
+        this.name = name
+    }
+}
+
+function Int64 areaOf(&Texture t) {
+    return t.area()
+}
+
+function void main() {
+    Weak[Texture] weak = new Weak[Texture](new Shared[Texture](new Texture("temporary")))
+    {
+        Shared[Texture] a = new Shared[Texture](new Texture("hero"))
+        Shared[Texture] b = a.copyReference()
+        Shared[Texture] c = a.clone()
+        b.edit((*Texture t) -> {
+            t.name = "edited"
+            t.width += 2
+            t.pixels.add(3)
+        })
+        stdio.println(f"{a.name} {a.width} {a.area()} {a.pixels} {a.pixels.length()} / {c.name} {c.width}")
+        stdio.println(f"{a.isSameReferenceWith(b)} {a.isSameReferenceWith(c)} {a == b} {a == c}")
+        stdio.println(areaOf(a.get()))
+        weak = b.weakReference()
+        Sprite s = new Sprite(a.copyReference())
+        Sprite s2 = s.clone()
+        s2.x = 5
+        s2.tex.edit((*Texture t) -> { t.width = 1 })
+        stdio.println(f"{s.x} {s.tex.width} {s2.x} {weak.get()!.width}")
+        try {
+            a.edit((*Texture t) -> {
+                b.edit((*Texture u) -> { u.width = 0 })
+            })
+        } catch (IllegalStateException e) {
+            stdio.println(e.getMessage())
+        }
+        stdio.println(a.width)
+    }
+    stdio.println(weak.get() == null)
+
+    Shared[Node] root = new Shared[Node](new Node("root"))
+    Shared[Node] kid = new Shared[Node](new Node("kid"))
+    kid.edit((*Node n) -> { n.parent = root.weakReference() })
+    root.edit((*Node n) -> { n.children.add(kid.copyReference()) })
+    Shared[Node]? up = kid.parent!.get()
+    if (up != null) {
+        stdio.println(f"{up.name} {root.children[0].name} {root.children.length()}")
+    }
+    for (Int64 i = 0; i < 3; i += 1) {
+        if (i != 1) {
+            stdio.println(kid.parent!.get()!.name + f"{i}")
+        }
+    }
+    Weak[Texture] gone = new Weak[Texture](new Shared[Texture](new Texture("held")))
+    stdio.println(gone.get() == null)
+    Shared[Int64] n = new Shared[Int64](1)
+    Shared[Int64] m = n.copyReference()
+    n.edit((*Int64 v) -> { v += 41 })
+    stdio.println(f"{m} {m.get() + 1}")
+    AtomicInt64 hits = new AtomicInt64(0)
+    AtomicInt64 same = hits.copyReference()
+    same.increment()
+    stdio.println(hits.get())
+}

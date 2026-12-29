@@ -1,0 +1,14 @@
+{
+  "name": "베기",
+  "damage": 3,
+  "critChance": 0.15,
+  "reach": 15,
+  "width": 34,
+  "depth": 20,
+  "active": 0.12,
+  "recovery": 0.1,
+  "cooldown": 0.15,
+  "knockback": 16,
+  "moveFactor": 0.3,
+  "clip": "slash"
+}

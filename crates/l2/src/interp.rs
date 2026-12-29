@@ -122,6 +122,24 @@ impl<'p> Host for Interp<'p> {
     fn class_name(&self, cls: u32) -> String {
         self.p.classes[cls as usize].name.clone()
     }
+    fn obj_hash(&mut self, o: &Rc<Object>) -> R<Option<i64>> {
+        match self.p.classes[o.class as usize].hash_fn {
+            Some(f) => Ok(Some(self.call(f, vec![Value::Object(o.clone())])?.as_int() as i64)),
+            None => Ok(None),
+        }
+    }
+    fn call_closure(&mut self, c: &Value, arg: Value) -> R<Value> {
+        match c {
+            Value::Closure(cl) => {
+                let cl = cl.clone();
+                self.call_with(cl.func as FuncId, vec![arg], Some(&cl.captures))
+            }
+            _ => Err(self.throw(ExcKind::NullPointer, "call of a null function".into())),
+        }
+    }
+    fn is_illegal_argument(&self, e: &Exc) -> bool {
+        matches!(&e.0, Value::Object(o) if self.p.is_subclass(o.class, self.p.exc_class(ExcKind::IllegalArgument)))
+    }
     fn throw_value(&mut self, v: Value) -> Exc {
         Exc(v)
     }
@@ -139,7 +157,8 @@ impl<'p> Host for Interp<'p> {
                     Value::Closure(cl) => it.call_with(cl.func as FuncId, vec![], Some(&cl.captures)),
                     _ => Ok(Value::Void),
                 };
-                if let Err(e) = r {
+                let dropped = it.drop_value(body);
+                if let Err(e) = r.and(dropped.map(|_| Value::Void)) {
                     it.uncaught(e);
                 }
             }),
@@ -460,6 +479,8 @@ impl<'p> Interp<'p> {
                 }
                 Ok(())
             }
+            Value::Closure(c) => c.take_owned().into_iter().try_for_each(|x| self.drop_value(x)),
+            Value::Handle(h) => thread::release(&h).into_iter().try_for_each(|x| self.drop_value(x)),
             _ => Ok(()),
         }
     }
@@ -477,7 +498,8 @@ impl<'p> Interp<'p> {
     fn free_rec(&mut self, v: Value) -> R<()> {
         match &v {
             Value::Object(o) => {
-                if o.freed.get() {
+                // enum values are shared by the whole program
+                if o.freed.get() || self.p.classes[o.class as usize].is_enum {
                     return Ok(());
                 }
                 if let Some(df) = self.p.classes[o.class as usize].drop_fn {
@@ -502,6 +524,11 @@ impl<'p> Interp<'p> {
             Value::Tuple(t) => {
                 for it in t.iter() {
                     self.free_rec(it.clone())?;
+                }
+            }
+            Value::Handle(h) => {
+                for x in thread::release(h) {
+                    self.free_rec(x)?;
                 }
             }
             _ => {}
@@ -807,6 +834,9 @@ impl<'p> Interp<'p> {
                 let a = self.eval_args(fr, args)?;
                 match cv.deref() {
                     Value::Closure(cl) => {
+                        if cl.is_spent() {
+                            return Err(self.throw(ExcKind::IllegalState, SPENT_CLOSURE.into()).into());
+                        }
                         let caps = cl.captures.clone();
                         self.call_with(cl.func as FuncId, a, Some(&caps))?
                     }
@@ -840,15 +870,17 @@ impl<'p> Interp<'p> {
                         CaptureSrc::Value(x) => self.eval(fr, x)?,
                     });
                 }
-                Value::Closure(Rc::new(Closure { func: *f as usize, captures: cv }))
+                let owned = self.p.funcs[*f as usize].captures.iter().map(|c| c.owned).collect();
+                Value::Closure(Rc::new(Closure::new(*f as usize, cv, owned)))
             }
-            ExprKind::FuncRef(f) => Value::Closure(Rc::new(Closure { func: *f as usize, captures: vec![] })),
+            ExprKind::FuncRef(f) => Value::Closure(Rc::new(Closure::new(*f as usize, vec![], vec![]))),
             ExprKind::Dict(kv) => {
                 let mut d = DictVal::default();
                 for (k, v) in kv {
                     let kx = self.eval(fr, k)?;
                     let vx = self.eval(fr, v)?;
-                    d.insert(kx, vx);
+                    let hk = d.key_for(&kx, self)?;
+                    d.insert_by(hk, kx, vx);
                 }
                 Value::Dict(Rc::new(d))
             }

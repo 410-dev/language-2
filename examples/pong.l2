@@ -1,0 +1,130 @@
+@using sdk 1
+@runtime compiler interpreter bytecode
+
+// Pong for two: W / S and the arrow keys move the paddles, Escape quits.
+// Run: language-2 run --backend bytecode examples/pong.l2  (needs SDL 3.4 or newer)
+
+using game.*
+
+public enum State { SERVING, PLAYING }
+
+public abstract class Entity {
+    protected Vec2 position
+    protected Vec2 size
+
+    public Entity(Vec2 position, Vec2 size) {
+        this.position = position
+        this.size = size
+    }
+
+    public abstract function void update(&Input input, Float32 dt)
+
+    public function Rect bounds() {
+        return Rect(position.x, position.y, size.x, size.y)
+    }
+}
+
+public class Paddle extends Entity {
+    private Key up
+    private Key down
+
+    public Paddle(Float32 x, Key up, Key down) {
+        super(Vec2(x, 250.0), Vec2(16.0, 100.0))
+        this.up = up
+        this.down = down
+    }
+
+    @Override
+    public function void update(&Input input, Float32 dt) {
+        if (input.isDown(up)) {
+            position.y -= 420.0 * dt
+        }
+        if (input.isDown(down)) {
+            position.y += 420.0 * dt
+        }
+        position.y = position.y.clamp(0.0, 500.0)
+    }
+}
+
+public class Ball extends Entity {
+    public Vec2 velocity
+
+    public Ball() {
+        super(Vec2(392.0, 292.0), Vec2(16.0, 16.0))
+        this.velocity = Vec2(320.0, 180.0)
+    }
+
+    @Override
+    public function void update(&Input input, Float32 dt) {
+        position = position + velocity * dt
+        if ((position.y < 0.0 and velocity.y < 0.0) or (position.y > 584.0 and velocity.y > 0.0)) {
+            velocity.y = -velocity.y
+        }
+    }
+
+    // back to the center, towards the side `direction` (-1 or 1)
+    public function void serve(Float32 direction) {
+        position = Vec2(392.0, 292.0)
+        velocity = Vec2(320.0 * direction, 180.0)
+    }
+
+    // bounces off a paddle; the further from its middle, the steeper
+    public function void bounce(&Paddle paddle, Float32 direction) {
+        if (velocity.x * direction < 0.0 and this.bounds().intersects(paddle.bounds())) {
+            Float32 offset = this.bounds().center().y - paddle.bounds().center().y
+            velocity = Vec2(-velocity.x * 1.05, offset * 7.0)
+        }
+    }
+}
+
+function void main() {
+    Window win = new Window("Pong", 800, 600)
+    Paddle left = new Paddle(24.0, Key.W, Key.S)
+    Paddle right = new Paddle(760.0, Key.UP, Key.DOWN)
+    Ball ball = new Ball()
+    State state = State.SERVING
+    Int64 leftScore = 0
+    Int64 rightScore = 0
+    for (; win.isOpen();) {
+        Float32 dt = win.beginFrame()
+        &Input input = win.input()
+        if (input.isPressed(Key.ESCAPE)) {
+            win.close()
+        }
+        left.update(input, dt)
+        right.update(input, dt)
+        switch (state) {
+            case State.SERVING:
+                if (input.isPressed(Key.SPACE)) {
+                    state = State.PLAYING
+                }
+            case State.PLAYING:
+                ball.update(input, dt)
+                ball.bounce(left, 1.0)
+                ball.bounce(right, -1.0)
+                Float32 x = ball.bounds().x
+                if (x < -16.0 or x > 800.0) {
+                    if (x < 0.0) {
+                        rightScore += 1
+                    } else {
+                        leftScore += 1
+                    }
+                    ball.serve(x < 0.0 ? 1.0 : -1.0)
+                    state = State.SERVING
+                }
+        }
+        win.clear(Color(18, 20, 28, 255))
+        for (Float32 y = 10.0; y < 600.0; y += 40.0) {
+            win.fillRect(Rect(398.0, y, 4.0, 20.0), Color.GRAY)
+        }
+        win.fillRect(left.bounds(), Color.WHITE)
+        win.fillRect(right.bounds(), Color.WHITE)
+        win.fillCircle(ball.bounds().center(), 8.0, Color.YELLOW)
+        win.drawText(f"{leftScore}", Vec2(300.0, 30.0), 6.0, Color.WHITE)
+        win.drawText(f"{rightScore}", Vec2(460.0, 30.0), 6.0, Color.WHITE)
+        if (state == State.SERVING) {
+            win.drawText("SPACE to serve", Vec2(288.0, 420.0), 2.0, Color.GRAY)
+        }
+        win.endFrame()
+    }
+}

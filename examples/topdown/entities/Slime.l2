@@ -1,0 +1,38 @@
+@using sdk 1
+
+// 슬라임: 플레이어가 보이면 쫓아가고, 가까워지면 몸통으로 들이받는다(attacks/bump.json).
+
+using game.*
+using game.world.*
+
+public class Slime extends EntityScript {
+    @Override
+    public function void define(*EntityDef def) {
+        // 텍스처는 slime.json 대신 이렇게 코드에서 등록할 수도 있다
+        def.texture = "textures/slime.png"
+    }
+
+    @Override
+    public function void update(*World world, *Entity self, Float32 dt) {
+        Vec2 target = world.playerPosition()
+        Float32 sight = self.props["sight"].castTo(Int64).castTo(Float32)
+        Float32 distance = self.distanceTo(target)
+        if (distance < 18.0) {
+            world.attackAt(self, world.attackOf(self), target)
+        } else if (distance < sight) {
+            self.state = "chase"
+            world.moveTowards(self, target, self.speed * dt)
+        } else {
+            self.state = "idle"
+        }
+    }
+
+    @Override
+    public function void died(*World world, *Entity self, Int64 by) {
+        if (world.random() < 0.5) {
+            world.dropItem("potion", 1, self.position)
+        } else {
+            world.dropItem("arrow", 3, self.position)
+        }
+    }
+}

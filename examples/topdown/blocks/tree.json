@@ -1,0 +1,5 @@
+{
+  "name": "나무",
+  "texture": "textures/tree.png",
+  "solid": true
+}

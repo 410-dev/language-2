@@ -1,0 +1,13 @@
+// error: this enum value already has a case
+public enum E { A, B }
+function void main() {
+    E e = E.A
+    switch (e) {
+        case E.A:
+            e = E.B
+        case E.A:
+            e = E.B
+        default:
+            e = E.A
+    }
+}

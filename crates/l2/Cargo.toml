@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 l2-runtime = { path = "../l2-runtime" }
 serde_json = "1"
+stacker = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 cc = "1"

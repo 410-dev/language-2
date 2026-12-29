@@ -258,7 +258,13 @@ impl<'a> Checker<'a> {
 
     fn class_code(&self, fqn: &str) -> (String, SymKind, Option<(Span, String)>) {
         if let Some((_, d)) = self.class_decls.get(fqn) {
-            let mut s = format!("{}class {}{}", access_word(d.mods.access), d.name, type_params_text(&d.type_params));
+            let word = match &d.kind {
+                ast::ClassKind::Class if d.mods.is_abstract => "abstract class",
+                ast::ClassKind::Class => "class",
+                ast::ClassKind::Struct | ast::ClassKind::Opaque => "struct",
+                ast::ClassKind::Enum(_) => "enum",
+            };
+            let mut s = format!("{}{} {}{}", access_word(d.mods.access), word, d.name, type_params_text(&d.type_params));
             if let Some(e) = &d.extends {
                 s.push_str(&format!(" extends {}", type_text(e)));
             }

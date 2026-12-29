@@ -84,12 +84,15 @@ pub struct ClassInfo {
     pub equals_fn: Option<FuncId>,
     pub to_string_fn: Option<FuncId>,
     pub compare_fn: Option<FuncId>,
+    /// `Int64 hash()`: needed for Dictionary keys when `equals` is overridden (spec 4.6).
+    pub hash_fn: Option<FuncId>,
     /// Generated `json[encode]` function: the object as a Dictionary (spec 10.8).
     pub to_json_fn: Option<FuncId>,
     /// Generated `json[decode]` function: a new object from a JSON object.
     pub from_json_fn: Option<FuncId>,
     pub needs_drop: bool,
     pub is_throwable: bool,
+    pub is_enum: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -118,7 +121,10 @@ pub struct LocalInfo {
 pub struct Capture {
     /// Local of the lambda that receives the captured value.
     pub inner: LocalId,
+    /// The local shares the captured storage: the outer variable's, or the closure's own.
     pub by_ref: bool,
+    /// The closure owns the value and drops it (spec 9.6); set once all types are known.
+    pub owned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,0 +1,5 @@
+{
+  "name": "동굴 벽",
+  "texture": "textures/cave_wall.png",
+  "solid": true
+}

@@ -1,0 +1,105 @@
+@using sdk 1
+
+// game.Sound: a short sound from a WAV file (spec 14.18). It can play several times at once.
+
+using ffi.*
+using io.File
+using system.Shared
+using game.sdl.Sdl as sdl
+
+public class SoundData implements Droppable {
+    public sdl.SDL_AudioSpec spec
+    public Pointer[UInt8] samples
+    public Int32 length
+    public Pointer[sdl.SDL_AudioStream][] streams = Pointer[sdl.SDL_AudioStream].array()
+    public Float32 volume = 1.0
+
+    public SoundData(sdl.SDL_AudioSpec spec, Pointer[UInt8] samples, Int32 length) {
+        this.spec = spec
+        this.samples = samples
+        this.length = length
+    }
+
+    @Override
+    public function void drop() {
+        for (s in streams) {
+            sdl.SDL_DestroyAudioStream(s)
+        }
+        sdl.SDL_free(samples)
+    }
+}
+
+public class Sound {
+    // a sound started more often than this at once restarts its oldest playback
+    private static Immutable Int64 VOICES = 8
+
+    private Shared[SoundData] data
+
+    private Sound(SoundData data) {
+        this.data = new Shared[SoundData](data)
+    }
+
+    public static function Sound load(&String path) {
+        File.size(path)                 // FileNotFoundException for a missing file
+        sdl.SDL_AudioSpec spec = sdl.SDL_AudioSpec()
+        Pointer[UInt8]? samples = null
+        UInt32 length = 0
+        if (not sdl.SDL_LoadWAV(path, *spec, *samples, *length)) {
+            throw sdl.failure(f"cannot load sound {path}")
+        }
+        return new Sound(new SoundData(spec, samples!, length.castTo(Int32)))
+    }
+
+    // starts the sound; false when there is no audio device
+    public function Boolean play() {
+        Boolean ok = sdl.SDL_InitSubSystem(0x10)
+        if (not ok) {
+            return false
+        }
+        data.edit((*SoundData d) -> {
+            Pointer[sdl.SDL_AudioStream]? free = null
+            for (s in d.streams) {
+                if (free == null and sdl.SDL_GetAudioStreamAvailable(s) == 0) {
+                    free = s
+                }
+            }
+            if (free == null and d.streams.length() < VOICES) {
+                free = sdl.SDL_OpenAudioDeviceStream(0xFFFFFFFF, &d.spec, null, null)
+                if (free != null) {
+                    sdl.SDL_ResumeAudioStreamDevice(free!)
+                    d.streams.add(free!)
+                }
+            }
+            if (free == null and not d.streams.isEmpty()) {
+                Pointer[sdl.SDL_AudioStream] oldest = d.streams.remove(0)
+                sdl.SDL_ClearAudioStream(oldest)
+                d.streams.add(oldest)
+                free = oldest
+            }
+            if (free == null) {
+                ok = false
+            } else {
+                sdl.SDL_SetAudioStreamGain(free!, d.volume)
+                sdl.SDL_PutAudioStreamData(free!, d.samples, d.length)
+                sdl.SDL_FlushAudioStream(free!)
+            }
+        })
+        return ok
+    }
+
+    public function void stop() {
+        for (s in data.streams) {
+            sdl.SDL_ClearAudioStream(s)
+        }
+    }
+
+    // 1.0 = as recorded; applies to playbacks started later
+    public function void setVolume(Float32 volume) {
+        data.edit((*SoundData d) -> { d.volume = volume })
+    }
+
+    @Override
+    public function String toString() {
+        return "Sound"
+    }
+}

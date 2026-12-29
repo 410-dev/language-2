@@ -1,0 +1,51 @@
+1 basic
+2
+  drop a
+2 returned
+2
+  drop bb
+3 field, replaced
+first
+  drop first
+second
+  drop second
+4 function taken from an array
+[3, 4]
+[3, 4]
+3
+  drop fn
+5 Shared captured
+shared
+shared
+  drop shared
+7 clone
+5
+  drop seven
+  drop seven
+8 exception
+  drop eight
+/ by zero
+9 elements of a nested array
+nested
+[6]
+  drop nested
+10 called right away
+  drop ten
+4
+after the call
+  drop inner
+inner
+  drop loop0
+5
+  drop loop1
+5
+moved out
+  drop moved out
+  drop failing
+/ by zero
+result
+  drop result
+11 captured values start afresh
+5 8 2 / 5 8 2 / 4
+342
+end

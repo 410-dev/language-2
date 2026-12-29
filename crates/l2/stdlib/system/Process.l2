@@ -1,0 +1,87 @@
+@using sdk 1
+
+// system.Process: a program that runs along with this one (spec 14.6). Nothing here waits
+// except wait(): input is queued, and read() returns what has arrived so far.
+//
+//     Process p = Process.start(["sort"])
+//     p.write("b\na\n")
+//     p.closeInput()
+//     for (; p.isAlive();) { stdio.print(p.read().decode())  System.sleep(5) }
+//
+// The process is ended when its last Process object is released.
+
+using intrinsics as intr
+
+public class Process {
+    private DTVariable handle
+
+    private Process(DTVariable handle) {
+        this.handle = handle
+    }
+
+    // `command`: the program and its arguments (no shell)
+    public static function Process start(&String[] command) {
+        return new Process(intr.procStart(command, null))
+    }
+
+    // runs it in `directory`
+    public static function Process start(&String[] command, &String directory) {
+        return new Process(intr.procStart(command, directory.clone()))
+    }
+
+    public function void write(&Bytes data) {
+        intr.procSend(handle, data.toArray())
+    }
+
+    public function void write(&String text) {
+        intr.procSend(handle, intr.strEncode(text, "utf-8"))
+    }
+
+    // tells the program that no more input comes
+    public function void closeInput() {
+        intr.procCloseInput(handle)
+    }
+
+    // the standard output since the last call; empty when there is none
+    public function Bytes read() {
+        return new Bytes(intr.procTake(handle, 0))
+    }
+
+    // the same for the standard error stream
+    public function Bytes readError() {
+        return new Bytes(intr.procTake(handle, 1))
+    }
+
+    // whether read() can still return something, now or later
+    public function Boolean hasOutput() {
+        return intr.procHasOutput(handle, 0)
+    }
+
+    public function Boolean hasErrorOutput() {
+        return intr.procHasOutput(handle, 1)
+    }
+
+    public function Boolean isAlive() {
+        return not intr.procIsDone(handle)
+    }
+
+    // waits for the end and returns the exit code (-1 when it was ended from outside)
+    public function Int64 wait() {
+        code, _, _ = intr.procWait(handle)
+        return code
+    }
+
+    // lets it go on by itself, also after this program ended; its output is dropped
+    public function void detach() {
+        intr.procDetach(handle)
+    }
+
+    public function void kill() {
+        intr.procKill(handle)
+    }
+
+    @Override
+    public function String toString() {
+        return isAlive() ? "Process(running)" : "Process(ended)"
+    }
+}

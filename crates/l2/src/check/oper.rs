@@ -678,8 +678,10 @@ impl<'a> Checker<'a> {
             return self.bad(span);
         }
         let mut out = vec![HExpr::new(H::Lit(Lit::Int(op.code() as i128)), Type::int32(), span)];
-        for (a, p) in args.iter().zip(params.iter()) {
+        for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
             let x = self.expr(&a.value, Some(p));
+            // the value argument moves into the resource; handles (also `Dyn`) are only used
+            let x = if op.owned_arg() == Some(i) { self.consume(x) } else { x };
             out.push(if *p == Type::Dyn { x } else { self.coerce(x, p, a.value.span) });
         }
         HExpr::new(H::Builtin(Builtin::Sys, out), ret, span)
@@ -689,6 +691,12 @@ impl<'a> Checker<'a> {
     pub fn intrinsic_call(&mut self, name: &str, targs: Option<&'a [ast::Expr]>, args: &'a [ast::Arg], span: Span) -> HExpr {
         if let Some(op) = l2_runtime::sys::SysOp::by_name(name) {
             return self.sys_intrinsic(op, args, span);
+        }
+        // layout[T](): the C layout of T as a type code (spec 17)
+        if name == "layout" {
+            let t = targs.and_then(|ts| self.type_args(ts)).and_then(|t| t.into_iter().next());
+            let code = t.and_then(|t| self.c_code(&t).ok()).unwrap_or_default();
+            return HExpr::new(H::Lit(Lit::Str(code)), Type::Str, span);
         }
         // jsonDecode[T](text) / jsonConvert[T](value): JSON into a typed value (spec 10.8)
         if name == "jsonDecode" || name == "jsonConvert" {

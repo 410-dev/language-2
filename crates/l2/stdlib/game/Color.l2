@@ -1,0 +1,22 @@
+@using sdk 1
+
+// game.Color: red, green, blue and alpha (255 = opaque) (spec 14.18).
+
+public struct Color {
+    public static Immutable Color BLACK = Color(0, 0, 0, 255)
+    public static Immutable Color WHITE = Color(255, 255, 255, 255)
+    public static Immutable Color GRAY = Color(128, 128, 128, 255)
+    public static Immutable Color RED = Color(230, 41, 55, 255)
+    public static Immutable Color GREEN = Color(0, 178, 72, 255)
+    public static Immutable Color BLUE = Color(0, 121, 241, 255)
+    public static Immutable Color YELLOW = Color(253, 249, 0, 255)
+
+    public json[encode, decode] UInt8 red
+    public json[encode, decode] UInt8 green
+    public json[encode, decode] UInt8 blue
+    public json[encode, decode] UInt8 alpha
+
+    public function Color withAlpha(UInt8 alpha) {
+        return Color(red, green, blue, alpha)
+    }
+}

@@ -1,0 +1,6 @@
+// error: copyReference() is only available on objects that can be shared
+public class Enemy { public Int64 hp = 100 }
+function void main() {
+    Enemy a = new Enemy()
+    Enemy b = a.copyReference()
+}

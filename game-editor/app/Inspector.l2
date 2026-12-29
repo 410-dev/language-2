@@ -1,0 +1,213 @@
+@using sdk 1
+
+// app.Inspector: the panel on the right: default values, code, and the values of the running
+// game of whatever is selected.
+
+using data.Json as Json
+using game.*
+using game.world.*
+using io.*
+using app.*
+
+public class Inspector {
+    public App app
+    public Int64 tab = 0
+    private Form form
+    private Form live
+    private Node? node
+    private String shownKey = ""
+    private Int64 shownVersion = -1
+    // the code of the selection
+    public CodeView? code
+    private String codePath = ""
+    private Boolean onlySelected = true
+    private AttackView attack
+
+    public Inspector(App app) {
+        this.app = app
+        this.form = new Form(app, "form")
+        this.live = new Form(app, "live")
+        this.attack = new AttackView(app)
+    }
+
+    public function void update(Ui ui, Rect area) {
+        ui.fill(area, Theme.PANEL)
+        tab = ui.tabs(Rect(area.x, area.y, area.width, 28.0), ["기본값", "코드", "현재 값"], tab)
+        Rect body = Rect(area.x, area.y + 28.0, area.width, area.height - 28.0)
+        switch (tab) {
+            case tab == 0:
+                this.values(ui, body)
+            case tab == 1:
+                this.script(ui, body)
+            default:
+                this.running(ui, body)
+        }
+    }
+
+    // ------------------------------------------------------------------ default values
+    private function void values(Ui ui, Rect body) {
+        Selection s = app.selection
+        ui.fill(Rect(body.x, body.y, body.width, 30.0), Theme.RAISED)
+        ui.label(Rect(body.x + 10.0, body.y, body.width - 20.0, 30.0), app.titleOf(s), Theme.TEXT)
+        if (shownKey != s.key() or shownVersion != app.project.version) {
+            shownKey = s.key()
+            shownVersion = app.project.version
+            node = app.nodeOf(s)
+        }
+        if (node == null) {
+            ui.smallText("아래 브라우저나 맵에서 항목을 선택하세요.", body.x + 12.0, body.y + 42.0, Theme.DIM)
+            return
+        }
+        Float32 top = body.y + 30.0
+        if (s.kind == "attacks" and app.project.defs.attacks.containsKey(s.id)) {
+            attack.update(ui, Rect(body.x, top, body.width, 236.0), s.id)
+            top += 236.0
+        } else if (s.kind == "entities") {
+            this.clips(ui, Rect(body.x, top, body.width, 34.0), s)
+            top += 34.0
+        }
+        FormRow? changed = form.update(ui, Rect(body.x, top, body.width, body.y + body.height - top), node!, {})
+        if (changed != null) {
+            String? problem = app.store(s, node!, changed!.label + " 바꾸기")
+            if (problem != null) {
+                ui.say(problem!, Theme.BAD)
+                shownVersion = -1
+            } else {
+                shownVersion = app.project.version
+            }
+        }
+    }
+
+    // the way to the animation editor
+    private function void clips(Ui ui, Rect r, Selection s) {
+        Int64 n = node!.get("clips").items.length()
+        if (ui.button(Rect(r.x + 10.0, r.y + 5.0, 150.0, 25.0), "애니메이션 편집", false)) { app.openAnimation(s, "") }
+        ui.smallLabel(Rect(r.x + 170.0, r.y, r.width - 180.0, r.height), n == 0 ? "클립 없음" : f"클립 {n}개: " + node!.get("clips").keys.join(", "), Theme.DIM)
+    }
+
+    // ------------------------------------------------------------------ code
+    private function void script(Ui ui, Rect body) {
+        String path = app.scriptOf(app.selection)
+        if (path.isEmpty()) {
+            ui.smallText("코드가 있는 항목(엔티티, 아이템, 블록, 월드)을 선택하세요.", body.x + 12.0, body.y + 12.0, Theme.DIM)
+            return
+        }
+        if (not File.exists(path)) {
+            ui.smallText(f"{Path.fileName(path)}이(가) 아직 없습니다.", body.x + 12.0, body.y + 12.0, Theme.DIM)
+            if (ui.button(Rect(body.x + 12.0, body.y + 38.0, 130.0, 26.0), "스크립트 만들기", false)) {
+                app.createScript(app.selection)
+            }
+            return
+        }
+        if (codePath != path or code == null) {
+            if (code != null and code!.isDirty()) {
+                code!.save()
+            }
+            codePath = path
+            code = new CodeView(path, app.language(), "panel code")
+        }
+        Rect bar = Rect(body.x, body.y, body.width, 30.0)
+        ui.fill(bar, Theme.RAISED)
+        ui.label(Rect(bar.x + 10.0, bar.y, bar.width - 200.0, 30.0), (code!.isDirty() ? "● " : "") + (Path.fileName(path) ?? ""), Theme.TEXT)
+        if (ui.button(Rect(bar.x + bar.width - 186.0, bar.y + 3.0, 60.0, 24.0), "저장", false, code!.isDirty())) {
+            code!.save()
+        }
+        if (ui.button(Rect(bar.x + bar.width - 120.0, bar.y + 3.0, 112.0, 24.0), "새 창에서 열기", false)) {
+            code!.save()
+            app.openCode(path, code!.line() + 1)
+        }
+        code!.update(ui, Rect(body.x, body.y + 30.0, body.width, body.height - 30.0))
+    }
+
+    public function void saveCode() {
+        if (code != null and code!.isDirty()) {
+            code!.save()
+        }
+    }
+
+    // ------------------------------------------------------------------ the running game
+    private function void running(Ui ui, Rect body) {
+        PlayView play = app.play
+        if (play.live == null) {
+            ui.smallText(play.running ? "값을 기다리는 중…" : "플레이(F5)하면 게임의 현재 값이 보입니다.", body.x + 12.0, body.y + 12.0, Theme.DIM)
+            return
+        }
+        ui.fill(Rect(body.x, body.y, body.width, 30.0), Theme.RAISED)
+        if (ui.button(Rect(body.x + 6.0, body.y + 3.0, 92.0, 24.0), "선택한 것만", onlySelected)) {
+            onlySelected = not onlySelected
+        }
+        Selection s = app.selection
+        Node root = play.live!
+        String[] prefix = []
+        if (onlySelected) {
+            Node? found = this.liveNode(s)
+            if (found != null) {
+                root = found!
+                prefix = livePath
+            }
+        }
+        ui.label(Rect(body.x + 108.0, body.y, body.width - 116.0, 30.0), prefix.isEmpty() ? "게임 전체" : prefix.join(" › "), Theme.DIM)
+        Float32 log = (body.height * 0.34).clamp(80.0, 260.0)
+        // marks are kept by full path
+        Dictionary[String, Float64] marks = {}
+        String start = prefix.isEmpty() ? "" : prefix.join(".") + "."
+        for (k, t in play.changedAt.kv()) {
+            if (k.startsWith(start)) { marks[k.substring(start.length(), k.length())] = t }
+        }
+        FormRow? changed = live.update(ui, Rect(body.x, body.y + 30.0, body.width, body.height - 30.0 - log), root, marks)
+        if (changed != null) {
+            String[] path = prefix
+            path.addAll(changed!.path)
+            play.set(path, changed!.node)
+        }
+        Rect list = Rect(body.x, body.y + body.height - log, body.width, log)
+        ui.fill(list, Theme.BACK)
+        ui.smallText("변경 기록", list.x + 10.0, list.y + 4.0, Theme.DIM)
+        Rect lines = Rect(list.x, list.y + 24.0, list.width, list.height - 24.0)
+        ui.clip(lines)
+        Float32 top = ui.scroll("changes", lines, play.changes.length().castTo(Float32) * 19.0 + 6.0)
+        Float32 y = lines.y - top
+        for (c in play.changes) {
+            if (y > lines.y - 19.0 and y < lines.y + lines.height) {
+                ui.smallText(f"{c.at.round(1)}s", lines.x + 10.0, y, Theme.DIM)
+                ui.smallLabel(Rect(lines.x + 62.0, y, lines.width - 76.0, 18.0), c.text, Theme.TEXT)
+            }
+            y += 19.0
+        }
+        ui.unclip()
+    }
+
+    private String[] livePath = []
+
+    // the part of the running game that belongs to the selection
+    private function Node? liveNode(Selection s) {
+        Node w = app.play.live!.get("world")
+        if (s.kind == "stack") {
+            s = s.holder!
+        }
+        String list = s.kind == "placement" or s.kind == "entities" ? "entities" : (s.kind == "drop" ? "items" : "")
+        if (s.kind == "cell") {
+            for (Int64 i = 0; i < w.get("blocks").items.length(); i += 1) {
+                Node b = w.get("blocks").items[i]
+                if (b.get("x").integer == s.x and b.get("y").integer == s.y) {
+                    livePath = ["world", "blocks", f"{i}"]
+                    return b
+                }
+            }
+        }
+        if (s.kind == "worlds") {
+            livePath = ["world"]
+            return w
+        }
+        if (list.isEmpty()) {
+            return null
+        }
+        for (e in w.get(list).items) {
+            if (s.kind == "entities" ? e.get("type").text == s.id : e.get("id").integer == s.n) {
+                livePath = ["world", list, f"#{e.get("id").integer}"]
+                return e
+            }
+        }
+        return null
+    }
+}

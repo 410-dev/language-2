@@ -1,0 +1,19 @@
+{
+  "name": "마을 사람",
+  "texture": "textures/villager.png",
+  "frames": 4,
+  "frameTime": 0.15,
+  "directions": true,
+  "size": {
+    "x": 10,
+    "y": 8
+  },
+  "health": 10,
+  "invulnerable": true,
+  "speed": 20,
+  "props": {
+    "lines": [
+      "안녕하세요!"
+    ]
+  }
+}

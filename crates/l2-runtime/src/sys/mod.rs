@@ -15,6 +15,7 @@ mod fs;
 mod net;
 mod proc;
 pub mod regex;
+pub mod shared;
 pub mod thread;
 mod time;
 
@@ -57,6 +58,8 @@ sys_ops! {
     strEncode = "SS>Y",
     bytesDecode = "YS>S",
     bytesToHex = "YB>S",
+    // position of the second bytes in the first, from an index on; -1 = none
+    bytesFind = "YYI>I",
     bytesFromHex = "S>Y",
     bytesToBase64 = "YB>S",
     bytesFromBase64 = "S>Y",
@@ -103,6 +106,17 @@ sys_ops! {
     procWait = "H>(ISS)",
     procIsDone = "H>B",
     procKill = "H>V",
+    // a process that runs along: input is sent and output taken without waiting
+    procStart = "As>H",
+    procSend = "HY>V",
+    procTake = "HI>Y",
+    procHasOutput = "HI>B",
+    procDetach = "H>V",
+    procCloseInput = "H>V",
+    // this program's own standard streams as bytes
+    sysWriteOutput = "Y>V",
+    sysTakeInput = ">Y",
+    sysInputEnded = ">B",
 
     // ---------------- files and paths
     fsReadBytes = "S>Y",
@@ -221,14 +235,18 @@ sys_ops! {
     threadJoin = "HI>B",
     threadIsAlive = "H>B",
     promiseNew = ">H",
-    promiseComplete = "HD>V",
-    promiseFail = "HD>V",
+    // a second handle for the thread computing the result; it does not own the result
+    promiseWorker = "H>H",
+    // these return whether the value was taken, and a value left for the caller to drop
+    promiseComplete = "HD>(BD)",
+    promiseFail = "HD>(BD)",
     promiseAwait = "HI>D",
     promiseWait = "HI>B",
     // 0 pending, 1 done, 2 failed
     promiseState = "H>I",
     chanNew = "I>H",
-    chanSend = "HD>V",
+    // whether the value was sent (false: closed), and the value when it was not
+    chanSend = "HD>(BD)",
     chanReceive = "HI>(BD)",
     chanClose = "H>V",
     chanIsClosed = "H>B",
@@ -237,17 +255,56 @@ sys_ops! {
     mutexLock = "H>D",
     mutexUnlock = "HD>V",
     mutexGet = "H>D",
-    mutexSet = "HD>V",
+    // whether the value was set (false: locked by this thread), and the old or refused value
+    mutexSet = "HD>(BD)",
     atomicNew = "I>H",
     atomicGet = "H>I",
     atomicSet = "HI>V",
     atomicAdd = "HI>I",
     atomicSwap = "HI>I",
     atomicCas = "HII>B",
+
+    // ---------------- shared ownership (spec 14.17)
+    sharedNew = "D>H",
+    // takes the value out for an edit; puts it back
+    sharedTake = "H>D",
+    sharedPut = "HD>V",
+    // gives up one ownership; the value when it was the last
+    sharedRelease = "H>D",
+    weakNew = "H>H",
+    // a new owner, or null when the value is gone
+    weakUpgrade = "H>D",
+
+    // ---------------- C memory (spec 17); layouts are ffi type codes
+    ffiRead = "IS>D",
+    ffiWrite = "ISD>V",
+    ffiSize = "S>I",
+    ffiReadString = "I>S",
+    ffiReadBytes = "II>Y",
+    ffiWriteBytes = "IY>V",
+    ffiAlloc = "I>I",
+    ffiFree = "I>V",
+
+    // ---------------- fonts: font file bytes; text and size to width, height, RGBA pixels
+    fontNew = "YD>H",
+    fontRender = "HSF>(IIY)",
+    fontMeasure = "HSF>F",
 }
 
 // ---------------------------------------------------------------------------------------------
 // resource handles
+
+impl SysOp {
+    /// The argument that moves into the resource, which then drops it (spec 9.6).
+    pub fn owned_arg(self) -> Option<usize> {
+        use SysOp::*;
+        match self {
+            cellNew | mutexNew | sharedNew => Some(0),
+            cellSet | promiseComplete | promiseFail | threadSpawn | chanSend | mutexUnlock | mutexSet | sharedPut => Some(1),
+            _ => None,
+        }
+    }
+}
 
 /// An operating-system resource shared by the standard library objects that refer to it.
 /// Handles are shared between threads (spec 9.9); every operation locks the resource.
@@ -295,9 +352,13 @@ pub enum Resource {
     Regex(Box<regex::Compiled>),
     Thread(Arc<thread::ThreadState>),
     Promise(Arc<thread::PromiseState>),
+    PromiseWorker(Arc<thread::PromiseState>),
     Channel(Arc<thread::Chan>),
     Mutex(Arc<thread::MutexState>),
     Atomic(Arc<std::sync::atomic::AtomicI64>),
+    Shared(Arc<shared::SharedState>),
+    Weak(Arc<shared::SharedState>),
+    Font(Box<crate::font::FontData>),
 }
 
 pub(crate) fn handle(kind: &'static str, r: Resource) -> Value {
@@ -307,13 +368,13 @@ pub(crate) fn handle(kind: &'static str, r: Resource) -> Value {
 // ---------------------------------------------------------------------------------------------
 // argument helpers
 
-pub(crate) struct Args<'a>(&'a [Value]);
+pub struct Args<'a>(&'a [Value]);
 
 impl<'a> Args<'a> {
-    fn v(&self, i: usize) -> Value {
+    pub(crate) fn v(&self, i: usize) -> Value {
         self.0.get(i).map(|v| v.deref()).unwrap_or(Value::Null)
     }
-    fn str(&self, i: usize) -> String {
+    pub(crate) fn str(&self, i: usize) -> String {
         match self.v(i) {
             Value::Str(s) => s.to_string(),
             _ => String::new(),
@@ -325,7 +386,7 @@ impl<'a> Args<'a> {
             _ => None,
         }
     }
-    fn int(&self, i: usize) -> i64 {
+    pub(crate) fn int(&self, i: usize) -> i64 {
         match self.v(i) {
             Value::Int(_, x) => x as i64,
             Value::Float(_, f) => f as i64,
@@ -335,7 +396,7 @@ impl<'a> Args<'a> {
     fn bool(&self, i: usize) -> bool {
         matches!(self.v(i), Value::Bool(true))
     }
-    fn bytes<H: Host>(&self, i: usize, h: &mut H) -> Result<Vec<u8>, H::Err> {
+    pub(crate) fn bytes<H: Host>(&self, i: usize, h: &mut H) -> Result<Vec<u8>, H::Err> {
         match self.0.get(i).map(|v| v.deref()) {
             Some(Value::Array(a)) => match a.items.bytes() {
                 Some(b) => Ok(b.into_owned()),
@@ -385,7 +446,7 @@ impl<'a> Args<'a> {
             _ => Vec::new(),
         }
     }
-    fn handle<H: Host>(&self, i: usize, h: &mut H) -> Result<Arc<Handle>, H::Err> {
+    pub(crate) fn handle<H: Host>(&self, i: usize, h: &mut H) -> Result<Arc<Handle>, H::Err> {
         match self.v(i) {
             Value::Handle(x) => Ok(x),
             Value::Null => Err(h.throw(ExcKind::NullPointer, "resource handle is Null".into())),
@@ -442,8 +503,8 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
     let a = Args(args);
     use SysOp::*;
     match op {
-        strEncode | bytesDecode | bytesToHex | bytesFromHex | bytesToBase64 | bytesFromBase64 | numToBytes | numFromBytes | jsonStringify | jsonParse | compare => encoding::call(op, &a, h),
-        sysSleep | sysExit | sysEnv | sysSetEnv | sysRemoveEnv | sysEnvAll | sysInfo | sysCpuCount | sysPid | sysCwd | sysSetCwd | procSpawn | procWait | procIsDone | procKill => proc::call(op, &a, h),
+        strEncode | bytesDecode | bytesToHex | bytesFind | bytesFromHex | bytesToBase64 | bytesFromBase64 | numToBytes | numFromBytes | jsonStringify | jsonParse | compare => encoding::call(op, &a, h),
+        sysSleep | sysExit | sysEnv | sysSetEnv | sysRemoveEnv | sysEnvAll | sysInfo | sysCpuCount | sysPid | sysCwd | sysSetCwd | procSpawn | procWait | procIsDone | procKill | procStart | procSend | procTake | procHasOutput | procDetach | procCloseInput | sysWriteOutput | sysTakeInput | sysInputEnded => proc::call(op, &a, h),
         fsReadBytes | fsReadText | fsWriteBytes | fsWriteText | fsExists | fsIsFile | fsIsDir | fsSize | fsModified | fsDelete | fsDeleteDir | fsMakeDir | fsList | fsCopy | fsMove | fsTempDir | fsHomeDir | pathJoin | pathParent
         | pathFileName | pathStem | pathExtension | pathAbsolute | pathNormalize | pathSeparator | fileOpen | fileRead | fileReadLine | fileWrite | fileSeek | filePosition | fileLength | fileFlush => fs::call(op, &a, h),
         close => {
@@ -475,9 +536,12 @@ pub fn call<H: Host>(code: u16, args: &[Value], h: &mut H) -> Result<Value, H::E
         }
         tcpConnect | tcpListen | tcpAccept | tcpRead | tcpReadLine | tcpWrite | tcpSetTimeout | tcpLocalAddress | tcpPeerAddress | tcpShutdown | udpBind | udpSend | udpReceive | udpSetTimeout | httpRequest => net::call(op, &a, h),
         regexNew | regexGroupNames | regexFind | regexFindAll | regexReplace | regexSplit | regexEscape | regexCheck | strMatches | strContainsMatch | strReplaceRegex | strSplitRegex | strFindAllRegex => regex::call(op, &a, h),
-        threadSpawn | threadCurrent | threadCount | threadId | threadName | threadJoin | threadIsAlive | promiseNew | promiseComplete | promiseFail | promiseAwait | promiseWait | promiseState | chanNew | chanSend
+        threadSpawn | threadCurrent | threadCount | threadId | threadName | threadJoin | threadIsAlive | promiseNew | promiseWorker | promiseComplete | promiseFail | promiseAwait | promiseWait | promiseState | chanNew | chanSend
         | chanReceive | chanClose | chanIsClosed | chanLength | mutexNew | mutexLock | mutexUnlock | mutexGet | mutexSet | atomicNew | atomicGet | atomicSet | atomicAdd | atomicSwap | atomicCas => thread::call(op, &a, h),
         timeNowMillis | timeMonotonicNanos | timeFields | timeFromFields | timeAddCalendar | timeFormat | timeParse | durationString | tzLocalName | tzAvailable | tzValid | tzOffset | tzOffsetOf | tzAbbreviation => time::call(op, &a, h),
+        sharedNew | sharedTake | sharedPut | sharedRelease | weakNew | weakUpgrade => shared::call(op, &a, h),
+        ffiRead | ffiWrite | ffiSize | ffiReadString | ffiReadBytes | ffiWriteBytes | ffiAlloc | ffiFree => crate::ffi::memory(op, &a, h),
+        fontNew | fontRender | fontMeasure => crate::font::call(op, &a, h),
         _ => crypto::call(op, &a, h),
     }
 }

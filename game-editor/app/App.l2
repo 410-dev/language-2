@@ -1,0 +1,936 @@
+@using sdk 1
+
+// app.App: the editor's main window: the map and the game at the top left, properties, code and
+// values on the right, the resource browser at the bottom. The panels call it to open, rename,
+// store and delete things.
+
+using data.Json as Json
+using game.*
+using game.world.*
+using io.*
+using system.*
+using app.*
+
+public class App {
+    public Ui ui
+    public Project project
+    public Selection selection = new Selection()
+    public MapView map
+    public PlayView play
+    public Browser browser
+    public Inspector inspector
+    // for the line at the top right
+    public String status = ""
+    public Font console
+    private Language? shared
+    private Float32 bottom = 250.0
+    private Float32 side = 370.0
+    private Boolean startHere = false
+    private Float64 watchedAt = 0.0
+    private Int64 namesVersion = -1
+    private Boolean closing = false
+
+    public App(Window win, String root) {
+        this.ui = new Ui(win)
+        this.console = ui.mono.withSize(13.0)
+        this.project = new Project(root)
+        project.load()
+        this.map = new MapView(this)
+        this.play = new PlayView(project)
+        this.browser = new Browser(this)
+        this.inspector = new Inspector(this)
+        String first = project.info.startWorld
+        if (not project.worlds.containsKey(first) and not project.ids("worlds").isEmpty()) {
+            first = project.ids("worlds")[0]
+        }
+        map.open(first)
+        if (map.hasWorld()) { this.select(Selection.definition("worlds", first)) }
+    }
+
+    public function Images images() {
+        return map.renderer.images
+    }
+
+    public function Language language() {
+        if (shared == null) {
+            shared = new Language(project.root)
+        }
+        return shared!
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update(Float32 dt) {
+        ui.begin(dt)
+        project.poll()
+        if (shared != null) { shared!.poll() }
+        if (ui.time - watchedAt > 1.0) {
+            watchedAt = ui.time
+            project.watch()
+        }
+        if (project.imagesChanged) {
+            project.imagesChanged = false
+            this.images().forget()
+            map.renderer.refresh()
+        }
+        if (shared != null and namesVersion != project.version) {
+            namesVersion = project.version
+            shared!.loadNames()
+        }
+        side = side.clamp(240.0, (ui.width - 320.0).clamp(240.0, 100000.0))
+        bottom = bottom.clamp(90.0, (ui.height - 220.0).clamp(90.0, 100000.0))
+        Float32 split = ui.width - side
+        Float32 low = ui.height - bottom
+        status = ""
+        this.shortcuts()
+        this.topPanel(Rect(0.0, 0.0, split - 4.0, low - 4.0))
+        browser.update(ui, Rect(0.0, low, split - 4.0, bottom))
+        inspector.update(ui, Rect(split, 0.0, side, ui.height))
+        side = ui.width - ui.splitter("side", Rect(split - 4.0, 0.0, 4.0, ui.height), true, split)
+        bottom = ui.height - ui.splitter("bottom", Rect(0.0, low - 4.0, split - 4.0, 4.0), false, low)
+        this.finishDialogs()
+        ui.end()
+        ui.win.setTitle(f"{project.info.name}{project.dirty.isEmpty() ? "" : " ●"} - 게임 에디터")
+        if (play.running or project.isDescribing()) { ui.busy = true }
+    }
+
+    private function void topPanel(Rect area) {
+        Rect bar = Rect(area.x, area.y, area.width, 32.0)
+        ui.fill(bar, Theme.PANEL)
+        Float32 x = 6.0
+        if (this.tool(x, "▶ 플레이", play.running, "처음부터 플레이 / 멈춤 (F5)")) { this.togglePlay(null) }
+        x += ui.widthOf("▶ 플레이") + 4.0
+        if (play.running) {
+            if (this.tool(x, play.paused ? "계속" : "일시정지", play.paused, "F6")) { play.setPaused(not play.paused) }
+            x += ui.widthOf("일시정지") + 4.0
+            if (play.paused) {
+                if (this.tool(x, "한 단계", false, "한 프레임만 진행 (F10)")) { play.step() }
+                x += ui.widthOf("한 단계") + 4.0
+            }
+        } else {
+            if (this.tool(x, "여기서", startHere, "켜고 맵을 클릭하면 그 자리에서 플레이")) { startHere = not startHere }
+            x += ui.widthOf("여기서") + 4.0
+        }
+        x += 8.0
+        if (this.tool(x, "저장", false, "모두 저장 (Ctrl+S)")) { this.saveAll() }
+        x += ui.widthOf("저장") + 4.0
+        Float32 u = ui.widthOf("실행 취소")
+        if (ui.button(Rect(x, 4.0, u, 24.0), "실행 취소", false, project.canUndo())) { this.undo(true) }
+        ui.tooltip(Rect(x, 4.0, u, 24.0), "Ctrl+Z")
+        x += u + 4.0
+        Float32 r = ui.widthOf("다시")
+        if (ui.button(Rect(x, 4.0, r, 24.0), "다시", false, project.canRedo())) { this.undo(false) }
+        ui.tooltip(Rect(x, 4.0, r, 24.0), "다시 실행 (Ctrl+Shift+Z)")
+        x += r + 12.0
+        if (not project.worlds.isEmpty()) {
+            Rect w = Rect(x, 4.0, 150.0, 24.0)
+            if (ui.dropdown(w, map.hasWorld() ? this.nameOf("worlds", map.world) : "월드")) {
+                ui.openMenu("world", Vec2(w.x, 28.0), project.ids("worlds").map((i) -> this.nameOf("worlds", i.clone())))
+            }
+            Int64 i = ui.chosen("world")
+            if (i >= 0) {
+                map.open(project.ids("worlds")[i])
+                this.select(Selection.definition("worlds", map.world))
+            }
+            x += 156.0
+        }
+        if (this.tool(x, "설정", selection.kind == "project", "프로젝트 설정")) {
+            Selection s = new Selection()
+            s.kind = "project"
+            this.select(s)
+            inspector.tab = 0
+        }
+        Rect rest = Rect(area.x, area.y + 32.0, area.width, area.height - 32.0)
+        if (play.running) {
+            play.update(ui, rest)
+            if (play.failed) {
+                play.failed = false
+                browser.tab = 3
+            }
+        } else {
+            this.editPanel(rest)
+        }
+        Float32 sw = ui.small.measure(status)
+        if (area.width - sw - 12.0 > x + 60.0) {
+            ui.smallText(status, area.width - sw - 10.0, 7.0, Theme.DIM)
+        }
+    }
+
+    private function Boolean tool(Float32 x, String label, Boolean on, String tip) {
+        Rect r = Rect(x, 4.0, ui.widthOf(label), 24.0)
+        ui.tooltip(r, tip)
+        return ui.button(r, label, on)
+    }
+
+    private function void editPanel(Rect area) {
+        Rect bar = Rect(area.x, area.y, area.width, 30.0)
+        ui.fill(bar, Theme.RAISED)
+        Float32 x = 6.0
+        String[] names = ["선택", "붓", "사각형", "채우기", "지우개", "스포이트", "충돌", "트리거"]
+        String[] tips = ["고르고 끌어서 옮기기 (1)", "칠하거나 배치하기 (2)", "사각형으로 칠하기, Shift는 지우기 (3)", "이어진 곳 채우기 (4)", "지우기 (5)", "맵에서 블록 고르기 (6)", "충돌 칠하기: 막힘 → 열림 → 블록대로 (7)", "끌어서 트리거 만들기 (8)"]
+        for (i, t in Tool.values().kv()) {
+            Rect r = Rect(x, bar.y + 3.0, ui.widthOf(names[i]) - 6.0, 24.0)
+            ui.tooltip(r, tips[i])
+            if (ui.button(r, names[i], map.tool == t)) { map.tool = t }
+            x += r.width + 2.0
+        }
+        x += 8.0
+        if (map.hasWorld()) {
+            for (i, l in map.map().layers.kv()) {
+                String n = l.name == "ground" ? "바닥" : (l.name == "decor" ? "장식" : (l.name == "roof" ? "지붕" : l.name))
+                Rect r = Rect(x, bar.y + 3.0, ui.widthOf(n) - 6.0, 24.0)
+                ui.tooltip(r, "칠할 레이어")
+                if (ui.button(r, n, map.layer == i)) { map.layer = i }
+                x += r.width + 2.0
+            }
+            x += 8.0
+            Rect g = Rect(x, bar.y + 3.0, ui.widthOf("격자") - 6.0, 24.0)
+            if (ui.button(g, "격자", map.grid)) { map.grid = not map.grid }
+        }
+        Rect rest = Rect(area.x, area.y + 30.0, area.width, area.height - 30.0)
+        this.palette(Rect(rest.x, rest.y, 84.0, rest.height))
+        Rect view = Rect(rest.x + 84.0, rest.y, rest.width - 84.0, rest.height)
+        if (startHere and map.hasWorld() and ui.hovers(view) and ui.pressed) {
+            startHere = false
+            ui.pressed = false
+            this.togglePlay(map.camera.toWorld(ui.mouse))
+            return
+        }
+        map.update(ui, view)
+        if (startHere) { ui.smallText("플레이를 시작할 자리를 클릭하세요", view.x + 10.0, view.y + 8.0, Theme.WARN) }
+    }
+
+    // blocks, entities and items to paint with
+    private function void palette(Rect area) {
+        ui.fill(area, Theme.PANEL)
+        String[] all = []
+        for (k in ["blocks", "entities", "items"]) {
+            for (id in project.ids(k)) { all.add(k + "/" + id) }
+        }
+        ui.clip(area)
+        Float32 top = ui.scroll("palette", area, ((all.length() + 1) / 2).castTo(Float32) * 38.0 + 10.0)
+        Renderer q = map.renderer
+        for (i, s in all.kv()) {
+            Rect r = Rect(area.x + 4.0 + (i % 2).castTo(Float32) * 36.0, area.y + 5.0 + (i / 2).castTo(Float32) * 38.0 - top, 34.0, 34.0)
+            if (r.y + r.height < area.y or r.y > area.y + area.height) { continue }
+            String[] p = s.split("/")
+            ui.fill(r, map.stamp == s ? Theme.SELECTED : (ui.hovers(r) ? Theme.HOVER : Theme.BACK))
+            Rect t = Rect(r.x + 3.0, r.y + 3.0, 28.0, 28.0)
+            if (p[0] == "blocks") {
+                q.drawBlock(ui.win, project.defs, p[1], t)
+            } else if (p[0] == "items") {
+                q.drawItem(ui.win, project.defs, p[1], t)
+            } else {
+                Vec2 z = q.spriteSize(project.defs, p[1])
+                Float32 k = 28.0 / (z.x > z.y ? z.x : z.y)
+                q.drawEntity(ui.win, project.defs, p[1], Direction.DOWN, 0, Rect(t.x + (28.0 - z.x * k) / 2.0, t.y + (28.0 - z.y * k) / 2.0, z.x * k, z.y * k), Color.WHITE)
+            }
+            ui.tooltip(r, Project.kindName(p[0]) + ": " + this.nameOf(p[0], p[1]))
+            if (ui.hovers(r) and ui.pressed) {
+                map.stamp = s
+                if (p[0] == "blocks") { map.chooseLayer(p[1]) }
+                if (map.tool != Tool.AREA and map.tool != Tool.FILL) { map.tool = Tool.BRUSH }
+                this.select(Selection.definition(p[0], p[1]))
+            }
+        }
+        ui.unclip()
+    }
+
+    private function void shortcuts() {
+        Input i = ui.input
+        if (ui.isCovered()) {
+            return
+        }
+        if (i.isPressed(Key.F5)) { this.togglePlay(null) }
+        if (play.running) {
+            if (i.isPressed(Key.F6)) { play.setPaused(not play.paused) }
+            if (i.isPressed(Key.F10)) { play.step() }
+        }
+        Boolean coding = ui.focus.endsWith("code")
+        if (ui.shortcut(Key.S) and not coding) { this.saveAll() }
+        if (not ui.focus.isEmpty()) {
+            return
+        }
+        if (ui.shortcut(Key.Z)) { this.undo(not ui.shift()) }
+        if (ui.shortcut(Key.Y)) { this.undo(false) }
+        if (play.running) {
+            return
+        }
+        if (not ui.ctrl()) {
+            for (n, t in Tool.values().kv()) {
+                if (i.isPressed(Key.fromValue(Key.DIGIT_1.value() + n.castTo(Int32))!)) { map.tool = t }
+            }
+        }
+        Boolean thing = selection.kind == "placement" or selection.kind == "drop" or selection.kind == "trigger" or selection.kind == "stack"
+        if (thing and (i.isPressed(Key.DELETE) or i.isPressed(Key.BACKSPACE))) { this.deleteThing(selection) }
+        if (thing and ui.shortcut(Key.D)) { this.copyThing(selection) }
+    }
+
+    // ------------------------------------------------------------------ playing, saving
+    public function void togglePlay(Vec2? at) {
+        if (play.running) {
+            play.stop()
+            return
+        }
+        if (not map.hasWorld()) {
+            ui.say("먼저 월드를 만드세요.", Theme.WARN)
+            return
+        }
+        ui.commitFocus()
+        inspector.saveCode()
+        play.start(map.world, at, ui.time)
+    }
+
+    public function void saveAll() {
+        ui.commitFocus()
+        inspector.saveCode()
+        project.saveAll()
+        ui.say("모두 저장했습니다.", Theme.GOOD)
+    }
+
+    private function void undo(Boolean back) {
+        String what = back ? project.undo() : project.redo()
+        if (not what.isEmpty()) {
+            ui.say((back ? "실행 취소: " : "다시 실행: ") + what, Theme.TEXT)
+        }
+    }
+
+    // asks about unsaved changes when the window is closed; true = close now
+    public function Boolean mayClose() {
+        if (closing or (project.dirty.isEmpty() and (inspector.code == null or not inspector.code!.isDirty()))) {
+            return true
+        }
+        ui.openDialog("close", "저장하지 않은 변경이 있습니다.", "저장하고 끝낼까요?", ["저장하고 끝내기", "저장하지 않고 끝내기", "취소"])
+        return false
+    }
+
+    public function Boolean isClosing() {
+        return closing
+    }
+
+    private function void finishDialogs() {
+        Int64 c = ui.decided("close")
+        if (c == 0) { this.saveAll() }
+        if (c == 0 or c == 1) { closing = true }
+    }
+
+    // ------------------------------------------------------------------ what is selected
+    public function void select(Selection s) {
+        selection = s
+        if (s.kind == "blocks" or s.kind == "entities" or s.kind == "items") {
+            map.stamp = s.kind + "/" + s.id
+        }
+    }
+
+    public function String nameOf(String kind, String id) {
+        String name = ""
+        if (kind == "worlds") {
+            name = project.worlds.containsKey(id) ? project.worlds[id].name : ""
+        } else if (project.nodes.containsKey(kind + "/" + id)) {
+            name = project.nodes[kind + "/" + id].get("name").text
+        }
+        return name.isEmpty() ? id : name
+    }
+
+    public function String titleOf(Selection s) {
+        switch (s.kind) {
+            case s.kind == "":
+                return "선택 없음"
+            case s.kind == "project":
+                return "프로젝트 설정"
+            case s.kind == "placement":
+                Placement? p = this.placementOf(s)
+                return p == null ? "지워진 엔티티" : f"{p!.name ?? this.nameOf("entities", p!.entity)}  #{s.n}"
+            case s.kind == "drop":
+                return f"놓인 아이템  #{s.n}"
+            case s.kind == "trigger":
+                return f"트리거  #{s.n}"
+            case s.kind == "cell":
+                String b = ""
+                if (project.worlds.containsKey(s.world)) {
+                    WorldDef w = project.worlds[s.world]
+                    for (Int64 l = 0; l < w.layers.length(); l += 1) {
+                        if (not w.blockAt(l, s.x, s.y).isEmpty()) { b = w.blockAt(l, s.x, s.y) }
+                    }
+                }
+                return f"{this.nameOf("blocks", b)}  ({s.x}, {s.y})"
+            case s.kind == "stack":
+                ItemStack? i = this.stackOf(s)
+                return i == null ? "지워진 아이템" : f"{this.nameOf("items", i!.item)} x{i!.count}"
+            case s.kind == "start":
+                return "플레이어 시작 위치"
+            case s.kind == "file":
+                return Path.fileName(s.path) ?? s.path
+            default:
+                return f"{Project.kindName(s.kind)}: {this.nameOf(s.kind, s.id)}"
+        }
+    }
+
+    private function Placement? placementOf(Selection s) {
+        if (not project.worlds.containsKey(s.world)) {
+            return null
+        }
+        WorldDef w = project.worlds[s.world]
+        Int64 i = w.entities.findIndex((e) -> e.id == s.n)
+        return i < 0 ? null : w.entities[i]
+    }
+
+    // the items of an entity or block, the same objects as in the world
+    private function ItemStack[] itemsOf(Selection s) {
+        if (s.kind == "placement") {
+            Placement? p = this.placementOf(s)
+            if (p == null) { return [] }
+            if (p!.items.isEmpty() and project.defs.entities.containsKey(p!.entity)) { return project.defs.entities[p!.entity].items }
+            return p!.items
+        }
+        if (not project.worlds.containsKey(s.world)) {
+            return []
+        }
+        WorldDef w = project.worlds[s.world]
+        Int64 i = w.dataAt(s.x, s.y)
+        return i < 0 ? [] : w.blocks[i].items
+    }
+
+    public function ItemStack? stackOf(Selection s) {
+        ItemStack[] all = this.itemsOf(s.holder!)
+        return s.index < all.length() ? all[s.index] : null
+    }
+
+    private function void setItems(Selection s, ItemStack[] items) {
+        WorldDef w = project.worlds[s.world]
+        if (s.kind == "placement") {
+            w.entities[w.entities.findIndex((e) -> e.id == s.n)].items = items
+        } else {
+            Int64 i = w.dataAt(s.x, s.y)
+            if (i < 0) {
+                w.blocks.add(new BlockData(s.x, s.y))
+                i = w.blocks.length() - 1
+            }
+            w.blocks[i].items = items
+        }
+    }
+
+    // the texture a definition has in the game, which its script may have registered
+    public function String textureOf(Selection s) {
+        Definitions d = project.defs
+        if (s.kind == "entities" and d.entities.containsKey(s.id)) { return d.entities[s.id].texture }
+        if (s.kind == "items" and d.items.containsKey(s.id)) { return d.items[s.id].texture }
+        if (s.kind == "blocks" and d.blocks.containsKey(s.id)) { return d.blocks[s.id].texture }
+        return ""
+    }
+
+    // the values of a selection as a tree for the form; null when it has none
+    public function Node? nodeOf(Selection s) {
+        if (s.kind == "project") {
+            return project.nodes["project"].copy()
+        }
+        if (s.isDefinition() and s.kind != "worlds") {
+            String key = s.kind + "/" + s.id
+            return project.nodes.containsKey(key) ? project.nodes[key].copy() : null
+        }
+        String world = s.kind == "worlds" ? s.id : s.world
+        if (not project.worlds.containsKey(world)) {
+            return null
+        }
+        WorldDef w = project.worlds[world]
+        switch (s.kind) {
+            case s.kind == "worlds":
+                // without the lists that are edited in the map
+                Node n = new Node()
+                n.kind = NodeKind.OBJECT
+                n.put("name", Node.ofText(w.name))
+                n.put("width", Node.ofInteger(w.width))
+                n.put("height", Node.ofInteger(w.height))
+                n.put("background", Node.parse(w.background.toJson()))
+                n.put("playerStart", Node.parse(w.playerStart.toJson()))
+                n.put("startPhase", Node.ofText(w.startPhase))
+                n.put("props", Node.parse(w.props.toJson()))
+                return n
+            case s.kind == "placement":
+                Placement? p = this.placementOf(s)
+                return p == null ? null : Node.parse(p!.toJson())
+            case s.kind == "drop":
+                Int64 i = w.items.findIndex((e) -> e.id == s.n)
+                return i < 0 ? null : Node.parse(w.items[i].toJson())
+            case s.kind == "trigger":
+                Int64 i = w.triggers.findIndex((e) -> e.id == s.n)
+                return i < 0 ? null : Node.parse(w.triggers[i].toJson())
+            case s.kind == "cell":
+                Int64 i = w.dataAt(s.x, s.y)
+                return Node.parse((i < 0 ? new BlockData(s.x, s.y) : w.blocks[i]).toJson())
+            case s.kind == "stack":
+                ItemStack? i = this.stackOf(s)
+                return i == null ? null : Node.parse(i!.toJson())
+            case s.kind == "start":
+                Node n = new Node()
+                n.kind = NodeKind.OBJECT
+                n.put("playerStart", Node.parse(w.playerStart.toJson()))
+                return n
+            default:
+                return null
+        }
+    }
+
+    // takes over a tree changed in the form; returns the reason when it is not valid
+    public function String? store(Selection s, Node n, String what) {
+        if (s.kind == "project" or (s.isDefinition() and s.kind != "worlds")) {
+            return project.setNode(s.kind == "project" ? "project" : s.kind + "/" + s.id, n, what, "")
+        }
+        String json = n.write(-1)
+        String world = s.kind == "worlds" ? s.id : s.world
+        WorldDef w = project.worlds[world]
+        try {
+            switch (s.kind) {
+                case s.kind == "worlds" or s.kind == "start":
+                    WorldDef v = Json.decode[WorldDef](json)
+                    if (s.kind == "worlds" and (v.width < 1 or v.height < 1 or v.width > 500 or v.height > 500)) {
+                        return "월드의 크기는 1에서 500 사이여야 합니다."
+                    }
+                    project.change("worlds/" + world, what, "")
+                    w.playerStart = v.playerStart
+                    if (s.kind == "worlds") {
+                        w.name = v.name
+                        w.background = v.background
+                        w.startPhase = v.startPhase
+                        w.props = v.props
+                        if (v.width != w.width or v.height != w.height) { w.resize(v.width, v.height) }
+                    }
+                case s.kind == "placement":
+                    Placement p = Json.decode[Placement](json)
+                    project.change("worlds/" + world, what, "")
+                    w.entities[w.entities.findIndex((e) -> e.id == s.n)] = p
+                case s.kind == "drop":
+                    ItemPlacement p = Json.decode[ItemPlacement](json)
+                    project.change("worlds/" + world, what, "")
+                    w.items[w.items.findIndex((e) -> e.id == s.n)] = p
+                case s.kind == "trigger":
+                    Trigger t = Json.decode[Trigger](json)
+                    project.change("worlds/" + world, what, "")
+                    w.triggers[w.triggers.findIndex((e) -> e.id == s.n)] = t
+                case s.kind == "cell":
+                    BlockData d = Json.decode[BlockData](json)
+                    project.change("worlds/" + world, what, "")
+                    d.x = s.x
+                    d.y = s.y
+                    Int64 i = w.dataAt(s.x, s.y)
+                    if (i < 0) { w.blocks.add(d) } else { w.blocks[i] = d }
+                case s.kind == "stack":
+                    ItemStack i = Json.decode[ItemStack](json)
+                    project.change("worlds/" + world, what, "")
+                    ItemStack[] all = this.itemsOf(s.holder!)
+                    all[s.index] = i
+                    this.setItems(s.holder!, all)
+                default:
+                    break
+            }
+        } catch (RuntimeException e) {
+            return e.getMessage()
+        }
+        project.worldChanged = true
+        return null
+    }
+
+    // ------------------------------------------------------------------ code and images
+    // the script of a selection; "" when it cannot have one
+    public function String scriptOf(Selection s) {
+        String kind = s.kind
+        String id = s.id
+        if (kind == "file") {
+            return s.path.endsWith(".l2") or s.path.endsWith(".json") or s.path.endsWith(".md") or s.path.endsWith(".txt") ? s.path : ""
+        }
+        if (kind == "placement") {
+            Placement? p = this.placementOf(s)
+            kind = "entities"
+            id = p == null ? "" : p!.entity
+        } else if (kind == "drop" and project.worlds.containsKey(s.world)) {
+            Int64 i = project.worlds[s.world].items.findIndex((e) -> e.id == s.n)
+            kind = "items"
+            id = i < 0 ? "" : project.worlds[s.world].items[i].item
+        } else if (kind == "stack") {
+            ItemStack? i = this.stackOf(s)
+            kind = "items"
+            id = i == null ? "" : i!.item
+        } else if (kind == "cell" and project.worlds.containsKey(s.world)) {
+            WorldDef w = project.worlds[s.world]
+            kind = "blocks"
+            for (Int64 l = 0; l < w.layers.length(); l += 1) {
+                if (not w.blockAt(l, s.x, s.y).isEmpty()) { id = w.blockAt(l, s.x, s.y) }
+            }
+        } else if (kind == "trigger" or kind == "start") {
+            kind = "worlds"
+            id = s.world
+        }
+        if (id.isEmpty() or not Project.SCRIPTED.contains(kind)) {
+            return ""
+        }
+        return project.scriptPath(kind, id)
+    }
+
+    public function void createScript(Selection s) {
+        String path = this.scriptOf(s)
+        String kind = Path.fileName(Path.parent(path) ?? "") ?? ""
+        for (id in project.ids(kind)) {
+            if (project.scriptPath(kind, id) == path) {
+                project.createScript(kind, id)
+                project.remember()
+                project.describe()
+            }
+        }
+    }
+
+    // a double click on a single thing
+    public function void openSelection(Selection s) {
+        if (s.kind == "file") {
+            if (s.path.endsWith(".png") or s.path.endsWith(".bmp")) {
+                this.openImage(s.path)
+            } else if (not this.scriptOf(s).isEmpty()) {
+                this.openCode(s.path, 1)
+            } else {
+                ui.say("이 종류의 파일을 여는 편집기가 없습니다.", Theme.WARN)
+            }
+            return
+        }
+        if (s.kind == "worlds") {
+            map.open(s.id)
+            return
+        }
+        if (s.kind == "placement" or s.kind == "drop" or s.kind == "trigger" or s.kind == "cell") {
+            if (map.world != s.world) { map.open(s.world) }
+            map.lookAt(map.positionOf(s))
+            inspector.tab = 0
+            return
+        }
+        if (s.kind == "stack") {
+            inspector.tab = 0
+            return
+        }
+        // a definition: its code when it has some, otherwise its values
+        if (File.exists(this.scriptOf(s))) {
+            this.openCode(this.scriptOf(s), 1)
+        } else {
+            inspector.tab = 0
+        }
+    }
+
+    public function void openCodeOf(Selection s) {
+        String path = this.scriptOf(s)
+        if (path.isEmpty()) {
+            return
+        }
+        if (not File.exists(path)) { this.createScript(s) }
+        this.openCode(path, 1)
+    }
+
+    // starts another window of the editor; it goes on when this one is closed
+    private function void openWindow(String program, String[] args) {
+        String? problem = Project.openWindow(program, args, project.root)
+        ui.say(problem ?? "새 창에서 엽니다…", problem == null ? Theme.TEXT : Theme.BAD)
+    }
+
+    public function void openCode(String path, Int64 line) {
+        this.openWindow("CodeEditor.l2", [path, f"{line}", project.root])
+    }
+
+    public function void openImage(String path) {
+        String[] args = [path, "--project", project.root]
+        String name = project.isInside(path) ? path.substring(Path.normalize(project.root).length() + 1, path.length()) : ""
+        for (id, d in project.defs.entities.kv()) {
+            // the script may have registered the texture, which the files do not tell
+            if (d.texture == name and not name.isEmpty()) { args.addAll(["--entity", id]) }
+        }
+        this.openWindow("ImageEditor.l2", args)
+    }
+
+    public function void openPictureOf(Selection s) {
+        String image = this.textureOf(s)
+        if (image.isEmpty() or not File.exists(Path.join(project.root, image))) {
+            ui.say("먼저 텍스처를 정하세요.", Theme.WARN)
+            return
+        }
+        this.openImage(Path.join(project.root, image))
+    }
+
+    // the clips of an entity in their own window; `clip` = the one to show first
+    public function void openAnimation(Selection s, String clip) {
+        String id = s.id
+        if (s.kind == "placement") {
+            Placement? p = this.placementOf(s)
+            id = p == null ? "" : p!.entity
+        }
+        if (not project.nodes.containsKey("entities/" + id)) {
+            ui.say("이 엔티티의 JSON 파일이 없습니다.", Theme.WARN)
+            return
+        }
+        // the other window reads the files
+        ui.commitFocus()
+        project.saveAll()
+        this.openWindow("AnimationEditor.l2", [project.root, id, clip])
+    }
+
+    // the names of all clips of the project
+    public function String[] clipNames() {
+        String[] out = []
+        for (_, d in project.defs.entities.kv()) {
+            for (name, _ in d.clips.kv()) {
+                if (not out.contains(name)) { out.add(name) }
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    // "error ... --> /path/file.l2:12:5" in the console
+    public function void openLogLine(String text) {
+        String[] parts = text.trim().replace("--> ", "").replace("<stdlib>", "").split(":")
+        if (parts.length() >= 2 and parts[1].matches("\\d+")) {
+            String path = File.exists(parts[0]) ? parts[0] : Path.join(project.root, parts[0])
+            if (File.exists(path)) { this.openCode(path, parts[1].parse(Int64)) }
+        }
+    }
+
+    // ------------------------------------------------------------------ new, rename, move, delete
+    public function Boolean checkId(String kind, String id) {
+        if (not Project.isName(id)) {
+            ui.say("ID는 영문 소문자로 시작하고 소문자, 숫자, _만 쓸 수 있습니다.", Theme.BAD)
+            return false
+        }
+        if (project.ids(kind).contains(id)) {
+            ui.say(f"\"{id}\"은(는) 이미 있습니다.", Theme.BAD)
+            return false
+        }
+        for (o in project.ids(kind)) {
+            if (Project.className(o) == Project.className(id)) {
+                ui.say(f"\"{o}\"와 클래스 이름이 같아집니다.", Theme.BAD)
+                return false
+            }
+        }
+        return true
+    }
+
+    private function Boolean checkFileName(String name) {
+        if (name.isEmpty() or name.contains("/") or name.contains("\\") or name == "." or name == "..") {
+            ui.say("쓸 수 없는 이름입니다.", Theme.BAD)
+            return false
+        }
+        return true
+    }
+
+    public function void createFile(String dir, String name, String type) {
+        String path = Path.join(dir, name)
+        if (not this.checkFileName(name)) {
+            return
+        }
+        if (Path.exists(path)) {
+            ui.say("같은 이름의 파일이 이미 있습니다.", Theme.BAD)
+            return
+        }
+        try {
+            if (type == "dir") {
+                Directory.create(path)
+            } else if (type == "text") {
+                File.writeText(path, "")
+            } else {
+                Int64 n = type.parse(Int64)
+                Texture.fromPixels(n, n, UInt8.array(n * n * 4)).save(path)
+            }
+        } catch (IOException e) {
+            ui.say(e.getMessage(), Theme.BAD)
+        }
+        project.version += 1
+    }
+
+    public function void rename(Entry e, String name) {
+        Selection? s = e.selection
+        if (e.kind == "file" or e.kind == "dir") {
+            String to = Path.join(Path.parent(e.path) ?? "", name)
+            if (this.checkFileName(name) and not this.isTaken(to)) { this.moveOnDisk(e.path, to) }
+            return
+        }
+        if (s!.isDefinition()) {
+            if (s!.id != name and this.checkId(s!.kind, name)) {
+                project.rename(s!.kind, s!.id, name)
+                if (map.world == s!.id and s!.kind == "worlds") { map.world = name }
+                this.select(Selection.definition(s!.kind, name))
+                ui.say(f"이름을 \"{name}\"(으)로 바꿨습니다.", Theme.GOOD)
+            }
+            return
+        }
+        WorldDef w = project.worlds[s!.world]
+        project.change("worlds/" + s!.world, "이름 바꾸기", "")
+        if (s!.kind == "placement") { w.entities[w.entities.findIndex((x) -> x.id == s!.n)].name = name }
+        if (s!.kind == "trigger") { w.triggers[w.triggers.findIndex((x) -> x.id == s!.n)].label = name }
+    }
+
+    private function Boolean isTaken(String path) {
+        if (Path.exists(path)) {
+            ui.say("같은 이름의 파일이 이미 있습니다.", Theme.BAD)
+            return true
+        }
+        return false
+    }
+
+    // moves a file into a directory
+    public function void moveFile(String path, String dir) {
+        String target = dir.startsWith("/") or dir.contains(":") ? dir : Path.join(project.root, dir)
+        if (not Path.isDirectory(target)) {
+            ui.say("그런 폴더가 없습니다: " + target, Theme.BAD)
+            return
+        }
+        String to = Path.join(target, Path.fileName(path) ?? "")
+        if (Path.normalize(to) == Path.normalize(path) or Path.normalize(target).startsWith(Path.normalize(path) + Path.separator()) or this.isTaken(to)) {
+            return
+        }
+        this.moveOnDisk(path, to)
+    }
+
+    private function void moveOnDisk(String from, String to) {
+        try {
+            project.saveAll()
+            File.move(from, to)
+            project.watch()
+            project.version += 1
+            ui.say("옮겼습니다: " + to, Theme.GOOD)
+        } catch (IOException e) {
+            ui.say(e.getMessage(), Theme.BAD)
+        }
+    }
+
+    public function void delete(Entry e) {
+        if (e.kind == "file" or e.kind == "dir") {
+            if (Path.normalize(e.path) == Path.normalize(project.root) or Path.normalize(project.root).startsWith(Path.normalize(e.path) + Path.separator())) {
+                ui.say("프로젝트가 들어 있는 폴더는 지울 수 없습니다.", Theme.BAD)
+                return
+            }
+            try {
+                project.trash(e.path)
+                project.watch()
+                project.version += 1
+            } catch (IOException x) {
+                ui.say(x.getMessage(), Theme.BAD)
+            }
+            return
+        }
+        Selection s = e.selection!
+        if (s.isDefinition()) {
+            project.delete(s.kind, s.id)
+            if (s.kind == "worlds" and map.world == s.id) {
+                String[] left = project.ids("worlds")
+                map.open(left.isEmpty() ? "" : left[0])
+            }
+            this.select(new Selection())
+            map.stamp = ""
+        } else {
+            this.deleteThing(s)
+        }
+    }
+
+    // removes something from a world
+    public function void deleteThing(Selection s) {
+        WorldDef w = project.worlds[s.world]
+        project.change("worlds/" + s.world, "삭제", "")
+        if (s.kind == "placement") { w.entities = w.entities.filter((x) -> x.id != s.n) }
+        if (s.kind == "drop") { w.items = w.items.filter((x) -> x.id != s.n) }
+        if (s.kind == "trigger") { w.triggers = w.triggers.filter((x) -> x.id != s.n) }
+        if (s.kind == "stack") {
+            ItemStack[] all = this.itemsOf(s.holder!)
+            if (s.index < all.length()) { all.remove(s.index) }
+            this.setItems(s.holder!, all)
+        }
+        this.select(s.kind == "stack" ? s.holder! : Selection.definition("worlds", s.world))
+    }
+
+    public function void copyThing(Selection s) {
+        WorldDef w = project.worlds[s.world]
+        project.change("worlds/" + s.world, "복제", "")
+        Vec2 by = Vec2(16.0, 0.0)
+        if (s.kind == "placement") {
+            Placement p = w.entities[w.entities.findIndex((x) -> x.id == s.n)].clone()
+            p.id = w.takeId()
+            p.position = p.position + by
+            w.entities.add(p)
+            this.select(Selection.inWorld("placement", s.world, p.id))
+        } else if (s.kind == "drop") {
+            ItemPlacement p = w.items[w.items.findIndex((x) -> x.id == s.n)].clone()
+            p.id = w.takeId()
+            p.position = p.position + by
+            w.items.add(p)
+            this.select(Selection.inWorld("drop", s.world, p.id))
+        } else if (s.kind == "trigger") {
+            Trigger t = w.triggers[w.triggers.findIndex((x) -> x.id == s.n)].clone()
+            t.id = w.takeId()
+            t.area.x += by.x
+            w.triggers.add(t)
+            this.select(Selection.inWorld("trigger", s.world, t.id))
+        } else if (s.kind == "stack") {
+            ItemStack[] all = this.itemsOf(s.holder!)
+            all.add(all[s.index].clone())
+            this.setItems(s.holder!, all)
+        }
+    }
+
+    public function void copy(Ui u, Entry e) {
+        Selection s = e.selection!
+        if (not s.isDefinition()) {
+            this.copyThing(s)
+            return
+        }
+        for (Int64 n = 2; n < 1000; n += 1) {
+            String id = f"{s.id}_{n}"
+            if (not project.ids(s.kind).contains(id)) {
+                project.duplicate(s.kind, s.id, id)
+                this.select(Selection.definition(s.kind, id))
+                return
+            }
+        }
+    }
+
+    // puts one more item into an entity or block
+    public function void addItem(Selection s) {
+        String[] ids = project.ids("items")
+        if (ids.isEmpty()) {
+            ui.say("먼저 아이템을 만드세요.", Theme.WARN)
+            return
+        }
+        ItemStack[] all = this.itemsOf(s)
+        project.change("worlds/" + s.world, "아이템 넣기", "")
+        all.add(new ItemStack(ids[0], 1))
+        this.setItems(s, all)
+        this.select(Selection.stack(s, all.length() - 1))
+        inspector.tab = 0
+    }
+
+    // moves something of a world to another world, or an item to another holder
+    public function void moveTo(Selection s, Selection target) {
+        if (s.kind == "stack") {
+            ItemStack[] from = this.itemsOf(s.holder!)
+            if (s.index >= from.length()) { return }
+            project.change("worlds/" + s.world, "아이템 옮기기", "")
+            ItemStack item = from.remove(s.index)
+            this.setItems(s.holder!, from)
+            ItemStack[] to = this.itemsOf(target)
+            to.add(item)
+            this.setItems(target, to)
+            this.select(Selection.stack(target, to.length() - 1))
+            return
+        }
+        WorldDef a = project.worlds[s.world]
+        WorldDef b = project.worlds[target.id]
+        project.change("worlds/" + s.world, "다른 월드로 옮기기", "")
+        project.change("worlds/" + target.id, "다른 월드에서 옮겨 오기", "")
+        Int64 id = b.takeId()
+        if (s.kind == "placement") {
+            Placement p = a.entities.remove(a.entities.findIndex((x) -> x.id == s.n))
+            p.id = id
+            b.entities.add(p)
+        } else if (s.kind == "drop") {
+            ItemPlacement p = a.items.remove(a.items.findIndex((x) -> x.id == s.n))
+            p.id = id
+            b.items.add(p)
+        } else {
+            Trigger t = a.triggers.remove(a.triggers.findIndex((x) -> x.id == s.n))
+            t.id = id
+            b.triggers.add(t)
+        }
+        this.select(Selection.inWorld(s.kind, target.id, id))
+        project.worldChanged = true
+    }
+}

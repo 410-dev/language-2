@@ -1,0 +1,7 @@
+// error: class Point has no json[decode] fields
+@using sdk 1
+using data.Json as Json
+struct Point { public Int64 x }
+function void main() {
+    Point p = Json.decode[Point]("{}")
+}

@@ -1,0 +1,42 @@
+// Programs that run along, and references into this (spec 14.6, 9.5).
+@using sdk 1
+@runtime compiler interpreter bytecode
+
+using stdio as stdio
+using system.*
+
+public class Part { public Int64 n = 0
+ public Part(Int64 n) { this.n = n } }
+public class Box {
+    public Part[] parts = []
+    public Box() {}
+    public function *Part part(Int64 i) { return *this.parts[i] }
+}
+
+function void main() {
+    Process p = Process.start(["sort"])
+    stdio.println(p.isAlive())
+    p.write("pear\napple\n")
+    p.write("fig\n".encode())
+    p.closeInput()
+    String out = ""
+    for (; p.hasOutput();) {
+        out += p.read().decode()
+        System.sleep(1)
+    }
+    stdio.println(out.trim().split("\n").map((l) -> l.trim()))
+    stdio.println(f"{p.wait()} {p.isAlive()} {p}")
+    try {
+        Process.start(["no-such-program-here"])
+    } catch (FileNotFoundException e) {
+        stdio.println("not found")
+    }
+    stdio.println("abcabc".encode().indexOf(&"ca".encode()))
+    Box b = new Box()
+    b.parts.add(new Part(1))
+    b.parts.add(new Part(2))
+    *Part q = b.part(1)
+    q.n += 40
+    b.part(0).n = 7
+    stdio.println(b.parts)
+}

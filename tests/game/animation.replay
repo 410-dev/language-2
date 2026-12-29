@@ -1,0 +1,39 @@
+wait 5
+click 60 205
+wait 3
+press 201 580
+move 322 580
+wait 2
+release 322 580
+wait 3
+click 60 580
+wait 2
+click 300 700
+wait 3
+press 60 580
+move 600 580
+move 1000 580
+wait 2
+release 1000 580
+wait 3
+click 1148 276
+wait 3
+down LEFT_CTRL
+key Z
+up LEFT_CTRL
+wait 2
+down LEFT_CTRL
+down LEFT_SHIFT
+key Z
+up LEFT_SHIFT
+up LEFT_CTRL
+wait 2
+click 150 46
+wait 2
+click 160 77
+wait 3
+down LEFT_CTRL
+key S
+up LEFT_CTRL
+wait 3
+quit

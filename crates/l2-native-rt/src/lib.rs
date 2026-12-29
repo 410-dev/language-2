@@ -39,6 +39,7 @@ pub extern "C" fn l2_pending_ptr() -> *mut u8 {
 type ToStringFn = extern "C" fn(BoxPtr) -> BoxPtr;
 type EqualsFn = extern "C" fn(BoxPtr, BoxPtr) -> bool;
 type CompareFn = extern "C" fn(BoxPtr, BoxPtr) -> i32;
+type HashFn = extern "C" fn(BoxPtr) -> i64;
 type DropFn = extern "C" fn(BoxPtr);
 
 /// Class descriptor emitted by the compiler (layout must match the generated IR).
@@ -58,6 +59,7 @@ pub struct ClassDesc {
     pub nifaces: i32,
     pub to_json: Option<ToStringFn>,
     pub from_json: Option<ToStringFn>,
+    pub hash: Option<HashFn>,
 }
 
 struct Class {
@@ -66,6 +68,7 @@ struct Class {
     field_names: Vec<String>,
     field_nullable: Vec<bool>,
     throwable: bool,
+    is_enum: bool,
     to_string: Option<ToStringFn>,
     equals: Option<EqualsFn>,
     compare: Option<CompareFn>,
@@ -73,6 +76,7 @@ struct Class {
     ifaces: Vec<u32>,
     to_json: Option<ToStringFn>,
     from_json: Option<ToStringFn>,
+    hash: Option<HashFn>,
 }
 
 /// The program's description, shared by all threads.
@@ -249,6 +253,33 @@ impl Host for NHost {
     fn class_name(&self, cls: u32) -> String {
         class_of_name(cls)
     }
+    fn obj_hash(&mut self, o: &Rc<Object>) -> Result<Option<i64>, Value> {
+        let f = prog().classes.get(o.class as usize).and_then(|c| c.hash);
+        let Some(f) = f else { return Ok(None) };
+        let r = f(bx(Value::Object(o.clone())));
+        Self::check()?;
+        Ok(Some(r))
+    }
+    fn call_closure(&mut self, c: &Value, arg: Value) -> Result<Value, Value> {
+        unsafe {
+            let b = bx(c.clone());
+            let f = l2_closure_fn(b);
+            let r = if f.is_null() {
+                std::ptr::null_mut()
+            } else {
+                let f: extern "C" fn(BoxPtr, BoxPtr) -> BoxPtr = std::mem::transmute(f);
+                f(b, bx(arg))
+            };
+            l2_free(b);
+            Self::check()?;
+            let v = val(r);
+            l2_free(r);
+            Ok(v)
+        }
+    }
+    fn is_illegal_argument(&self, e: &Value) -> bool {
+        matches!(e, Value::Object(o) if self.is_subclass(o.class, prog().exc[ExcKind::IllegalArgument as usize]))
+    }
     fn throw_value(&mut self, v: Value) -> Value {
         v
     }
@@ -265,6 +296,11 @@ impl Host for NHost {
                 if !f.is_null() {
                     let f: extern "C" fn(BoxPtr) = std::mem::transmute(f);
                     f(b);
+                }
+                let thrown = take_pending();
+                let dropped = drop_rec(&*b).err();
+                if let Some(e) = thrown.or(dropped) {
+                    set_pending(e);
                 }
                 report_uncaught();
                 l2_free(b);
@@ -376,6 +412,7 @@ pub unsafe extern "C" fn l2_rt_init(classes: *const ClassDesc, n: i32, exc: *con
             field_names: (0..nf).map(|j| cstr(*d.field_names.add(j))).collect(),
             field_nullable: (0..nf).map(|j| *d.field_nullable.add(j) != 0).collect(),
             throwable: d.flags & 1 != 0,
+            is_enum: d.flags & 2 != 0,
             to_string: d.to_string,
             equals: d.equals,
             compare: d.compare,
@@ -383,6 +420,7 @@ pub unsafe extern "C" fn l2_rt_init(classes: *const ClassDesc, n: i32, exc: *con
             ifaces: (0..d.nifaces as usize).map(|j| *d.ifaces.add(j) as u32).collect(),
             to_json: d.to_json,
             from_json: d.from_json,
+            hash: d.hash,
         });
     }
     let excs = (0..nexc as usize).map(|i| *exc.add(i) as u32).collect();
@@ -430,11 +468,15 @@ pub extern "C" fn l2_rt_finish(code: i32) -> i32 {
 // =============================================================================================
 // boxes
 
-#[no_mangle]
-pub extern "C" fn l2_box_int(kind: u8, v: i64) -> BoxPtr {
+fn int_value(kind: u8, v: i64) -> Value {
     let t = IntTy::from_code(kind);
     let x = if t == IntTy::U64 { v as u64 as i128 } else if t.signed() { v as i128 } else { (v as u64 & (u64::MAX >> (64 - t.bits()))) as i128 };
-    bx(Value::Int(t, x))
+    Value::Int(t, x)
+}
+
+#[no_mangle]
+pub extern "C" fn l2_box_int(kind: u8, v: i64) -> BoxPtr {
+    bx(int_value(kind, v))
 }
 
 #[no_mangle]
@@ -613,79 +655,217 @@ pub extern "C" fn l2_new_object(cls: i32) -> BoxPtr {
     bx(Value::Object(Rc::new(Object { class: cls as u32, fields: RefCell::new(fields), freed: Cell::new(false) })))
 }
 
+/// Runs `f` on the object in box `p` without touching its reference count.
+#[inline]
+unsafe fn with_object<R>(p: BoxPtr, f: impl FnOnce(&Object) -> R) -> Option<R> {
+    if let Some(Value::Object(o)) = p.as_ref() {
+        if !o.freed.get() {
+            return Some(f(o));
+        }
+    }
+    // references, null and freed objects
+    object(p).map(|o| f(&o))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn l2_class_of(p: BoxPtr) -> i32 {
-    match object(p) {
-        Some(o) => o.class as i32,
-        None => -1,
-    }
+    with_object(p, |o| o.class as i32).unwrap_or(-1)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_get_field(o: BoxPtr, idx: i32) -> BoxPtr {
-    match object(o) {
-        Some(obj) => bx(obj.fields.borrow()[idx as usize].clone()),
-        None => std::ptr::null_mut(),
-    }
+    with_object(o, |o| bx(o.fields.borrow()[idx as usize].clone())).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_get_field_int(o: BoxPtr, idx: i32) -> i64 {
-    match object(o) {
-        Some(obj) => match &obj.fields.borrow()[idx as usize] {
-            Value::Int(_, v) => *v as i64,
-            _ => 0,
-        },
-        None => 0,
-    }
+    with_object(o, |o| match &o.fields.borrow()[idx as usize] {
+        Value::Int(_, v) => *v as i64,
+        _ => 0,
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_get_field_f64(o: BoxPtr, idx: i32) -> f64 {
-    match object(o) {
-        Some(obj) => match &obj.fields.borrow()[idx as usize] {
-            Value::Float(_, v) => *v,
-            _ => 0.0,
-        },
-        None => 0.0,
-    }
+    with_object(o, |o| match &o.fields.borrow()[idx as usize] {
+        Value::Float(_, v) => *v,
+        _ => 0.0,
+    })
+    .unwrap_or(0.0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_get_field_bool(o: BoxPtr, idx: i32) -> bool {
-    match object(o) {
-        Some(obj) => matches!(obj.fields.borrow()[idx as usize], Value::Bool(true)),
-        None => false,
-    }
+    with_object(o, |o| matches!(o.fields.borrow()[idx as usize], Value::Bool(true))).unwrap_or(false)
 }
 
 /// Stores an owned box into a field.
 #[no_mangle]
 pub unsafe extern "C" fn l2_set_field(o: BoxPtr, idx: i32, v: BoxPtr) {
     let x = if v.is_null() { Value::Null } else { *Box::from_raw(v) };
-    if let Some(obj) = object(o) {
-        obj.fields.borrow_mut()[idx as usize] = x;
-    }
+    // the old value is dropped after the borrow ends
+    let _old = with_object(o, |o| std::mem::replace(&mut o.fields.borrow_mut()[idx as usize], x));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_set_field_int(o: BoxPtr, idx: i32, kind: u8, v: i64) {
-    let b = l2_box_int(kind, v);
-    l2_set_field(o, idx, b);
+    let x = int_value(kind, v);
+    with_object(o, |o| o.fields.borrow_mut()[idx as usize] = x);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_set_field_f64(o: BoxPtr, idx: i32, kind: u8, v: f64) {
-    if let Some(obj) = object(o) {
-        obj.fields.borrow_mut()[idx as usize] = Value::Float(FloatTy::from_code(kind), v);
-    }
+    with_object(o, |o| o.fields.borrow_mut()[idx as usize] = Value::Float(FloatTy::from_code(kind), v));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_set_field_bool(o: BoxPtr, idx: i32, v: bool) {
-    if let Some(obj) = object(o) {
-        obj.fields.borrow_mut()[idx as usize] = Value::Bool(v);
+    with_object(o, |o| o.fields.borrow_mut()[idx as usize] = Value::Bool(v));
+}
+
+// =============================================================================================
+// arrays: elements are read and written without boxing them or the index. Everything unusual
+// (null, references, bad indices, other storage) goes through the shared builtins, so results
+// and exceptions are the same.
+
+/// The array in box `p` and the position `i` stands for (negative counts from the end).
+#[inline]
+unsafe fn array_at<'a>(p: BoxPtr, i: i64) -> Option<(&'a Items, usize)> {
+    let Some(Value::Array(a)) = p.as_ref() else { return None };
+    let n = a.items.len() as i64;
+    let j = if i < 0 { i + n } else { i };
+    (j >= 0 && j < n).then_some((&a.items, j as usize))
+}
+
+#[cold]
+unsafe fn array_get_slow(p: BoxPtr, i: i64) -> Value {
+    guard_box_value(builtins::call(Builtin::ArrAt, vec![val(p), Value::i64(i)], &mut NHost))
+}
+
+fn guard_box_value(r: Result<Value, Value>) -> Value {
+    r.unwrap_or_else(|e| {
+        set_pending(e);
+        Value::Null
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_len(p: BoxPtr) -> i64 {
+    if let Some(Value::Array(a)) = p.as_ref() {
+        return a.items.len() as i64;
     }
+    match guard_box_value(builtins::call(Builtin::ArrLength, vec![val(p)], &mut NHost)) {
+        Value::Int(_, n) => n as i64,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_get(p: BoxPtr, i: i64) -> BoxPtr {
+    match array_at(p, i) {
+        Some((items, j)) => bx(items.get(j)),
+        None => bx(array_get_slow(p, i)),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_get_int(p: BoxPtr, i: i64) -> i64 {
+    match array_at(p, i) {
+        Some((Items::U8(v), j)) => return v[j] as i64,
+        Some((Items::Int(_, v), j)) => return v[j],
+        _ => {}
+    }
+    match array_get_slow(p, i) {
+        Value::Int(_, x) => x as i64,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_get_f64(p: BoxPtr, i: i64) -> f64 {
+    if let Some((Items::Float(_, v), j)) = array_at(p, i) {
+        return v[j];
+    }
+    match array_get_slow(p, i) {
+        Value::Float(_, x) => x,
+        _ => 0.0,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_get_bool(p: BoxPtr, i: i64) -> bool {
+    if let Some((Items::Bool(v), j)) = array_at(p, i) {
+        return v[j];
+    }
+    matches!(array_get_slow(p, i), Value::Bool(true))
+}
+
+/// Writes through `fast` when the array's storage takes the value as it is.
+#[inline]
+unsafe fn array_set(p: BoxPtr, i: i64, v: impl Fn() -> Value, fast: impl Fn(&mut Items, usize) -> bool) {
+    unsafe fn go(slot: &mut Value, i: i64, v: &dyn Fn() -> Value, fast: &dyn Fn(&mut Items, usize) -> bool) {
+        if let Value::Array(a) = slot {
+            let n = a.items.len() as i64;
+            let j = if i < 0 { i + n } else { i };
+            if j >= 0 && j < n && fast(&mut Rc::make_mut(a).items, j as usize) {
+                return;
+            }
+        }
+        if let Err(e) = builtins::call_mut(Builtin::ArrSet, slot, vec![Value::i64(i), v()], &mut NHost) {
+            set_pending(e);
+        }
+    }
+    match p.as_mut() {
+        Some(Value::Ref(r)) => {
+            let r = r.clone();
+            r.with_mut(|slot| go(slot, i, &v, &fast))
+        }
+        Some(slot) => go(slot, i, &v, &fast),
+        None => rt_throw(ExcKind::NullPointer, "ArrSet on null"),
+    }
+}
+
+/// `p[i] = v` on the array in box `p`, or the array a reference in `p` points to.
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_set_int(p: BoxPtr, i: i64, kind: u8, v: i64) {
+    array_set(p, i, || int_value(kind, v), |items, j| match items {
+        Items::U8(x) if IntTy::from_code(kind) == IntTy::U8 => {
+            x[j] = v as u8;
+            true
+        }
+        Items::Int(t, x) if *t == IntTy::from_code(kind) => {
+            // the stored form of narrow unsigned numbers is zero-extended
+            x[j] = match int_value(kind, v) {
+                Value::Int(_, n) => n as i64,
+                _ => v,
+            };
+            true
+        }
+        _ => false,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_set_f64(p: BoxPtr, i: i64, kind: u8, v: f64) {
+    array_set(p, i, || Value::Float(FloatTy::from_code(kind), v), |items, j| match items {
+        Items::Float(t, x) if *t == FloatTy::from_code(kind) => {
+            x[j] = v;
+            true
+        }
+        _ => false,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn l2_arr_set_bool(p: BoxPtr, i: i64, v: bool) {
+    array_set(p, i, || Value::Bool(v), |items, j| match items {
+        Items::Bool(x) => {
+            x[j] = v;
+            true
+        }
+        _ => false,
+    })
 }
 
 // =============================================================================================
@@ -719,19 +899,40 @@ pub unsafe extern "C" fn l2_make_dict(items: *const BoxPtr, n: i32) -> BoxPtr {
     let mut d = DictVal::default();
     let mut it = v.into_iter();
     while let (Some(k), Some(x)) = (it.next(), it.next()) {
-        d.insert(k, x);
+        match d.key_for(&k, &mut NHost) {
+            Ok(hk) => d.insert_by(hk, k, x),
+            Err(e) => {
+                set_pending(e);
+                return std::ptr::null_mut();
+            }
+        }
     }
     bx(Value::Dict(Rc::new(d)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_closure_new(f: *const u8, caps: *const BoxPtr, n: i32) -> BoxPtr {
-    bx(Value::Closure(Rc::new(Closure { func: f as usize, captures: vals(caps, n) })))
+    bx(Value::Closure(Rc::new(Closure::new(f as usize, vals(caps, n), Vec::new()))))
+}
+
+/// Marks capture `i` of a new closure as owned by it.
+#[no_mangle]
+pub unsafe extern "C" fn l2_closure_own(c: BoxPtr, i: i32) {
+    if let Value::Closure(cl) = &mut *c {
+        let mut owned = cl.owned.clone();
+        owned.resize(cl.captures.len(), false);
+        owned[i as usize] = true;
+        *cl = Rc::new(Closure::new(cl.func, cl.capture_values(), owned));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_closure_fn(c: BoxPtr) -> *const u8 {
     match val(c).deref() {
+        Value::Closure(cl) if cl.is_spent() => {
+            rt_throw(ExcKind::IllegalState, SPENT_CLOSURE);
+            std::ptr::null()
+        }
         Value::Closure(cl) => cl.func as *const u8,
         Value::Null => {
             rt_throw(ExcKind::NullPointer, "call of a null function");
@@ -746,7 +947,7 @@ pub unsafe extern "C" fn l2_closure_fn(c: BoxPtr) -> *const u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_closure_cap(c: BoxPtr, i: i32) -> BoxPtr {
-    match &*c {
+    match val(c).deref() {
         Value::Closure(cl) => bx(cl.captures[i as usize].clone()),
         _ => std::ptr::null_mut(),
     }
@@ -981,6 +1182,8 @@ fn drop_rec(v: &Value) -> Result<(), Value> {
         Value::Array(a) => a.items.iter().try_for_each(|v| drop_rec(&v)),
         Value::Dict(d) => d.entries.iter().try_for_each(|(_, x)| drop_rec(x)),
         Value::Tuple(t) => t.iter().try_for_each(drop_rec),
+        Value::Closure(c) => c.take_owned().iter().try_for_each(drop_rec),
+        Value::Handle(h) => thread::release(h).iter().try_for_each(drop_rec),
         _ => Ok(()),
     }
 }
@@ -999,10 +1202,12 @@ pub unsafe extern "C" fn l2_drop_value(v: BoxPtr) {
 fn free_rec(v: &Value) -> Result<(), Value> {
     match v {
         Value::Object(o) => {
-            if o.freed.get() {
+            let class = prog().classes.get(o.class as usize);
+            // enum values are shared by the whole program
+            if o.freed.get() || class.is_some_and(|c| c.is_enum) {
                 return Ok(());
             }
-            let f = prog().classes.get(o.class as usize).and_then(|c| c.drop);
+            let f = class.and_then(|c| c.drop);
             if let Some(f) = f {
                 f(bx(Value::Object(o.clone())));
                 NHost::check()?;
@@ -1017,6 +1222,7 @@ fn free_rec(v: &Value) -> Result<(), Value> {
         Value::Array(a) => a.items.iter().try_for_each(|v| free_rec(&v)),
         Value::Dict(d) => d.entries.iter().try_for_each(|(_, x)| free_rec(x)),
         Value::Tuple(t) => t.iter().try_for_each(free_rec),
+        Value::Handle(h) => thread::release(h).iter().try_for_each(free_rec),
         _ => Ok(()),
     }
 }

@@ -1,0 +1,14 @@
+@using sdk 1
+
+// 잠긴 문: 열쇠 없이 열려고 하면 알려 준다.
+
+using game.*
+using game.world.*
+
+public class Door extends BlockScript {
+    @Override
+    public function Boolean interact(*World world, Int64 x, Int64 y, *Entity by) {
+        world.say(by.countItem("key") > 0 ? "열쇠를 손에 들고(숫자 키) E를 누르세요." : "잠겨 있습니다. 열쇠가 필요합니다.")
+        return true
+    }
+}

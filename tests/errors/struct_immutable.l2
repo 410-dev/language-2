@@ -1,0 +1,6 @@
+// error: field 'a' is Immutable
+public struct S { public Immutable Int32 a }
+function void main() {
+    S s = S(1)
+    s.a = 2
+}

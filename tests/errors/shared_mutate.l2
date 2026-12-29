@@ -1,0 +1,7 @@
+// error: cannot call mutating method 'add'
+using system.*
+public class Enemy { public Int64[] items = [1] }
+function void main() {
+    Shared[Enemy] e = new Shared[Enemy](new Enemy())
+    e.items.add(2)
+}

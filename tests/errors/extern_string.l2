@@ -1,0 +1,3 @@
+// error: pass it as a reference: &String
+extern "C" { function CSize strlen(String s) }
+function void main() {}

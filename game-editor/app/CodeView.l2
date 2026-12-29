@@ -1,0 +1,1101 @@
+@using sdk 1
+
+// app.CodeView: a code editor for one file, used in the panel on the right and in the window of
+// CodeEditor.l2.
+
+using game.*
+using io.*
+using app.*
+
+public class CodeState {
+    public String[] lines = []
+    public Int64 x = 0
+    public Int64 y = 0
+    public CodeState() {}
+}
+
+public class CodeView {
+    public String path
+    public String[] lines = []
+    // the cursor, and the other end of the selection
+    public Int64 cx = 0
+    public Int64 cy = 0
+    public Int64 ax = 0
+    public Int64 ay = 0
+    private Language language
+    private Syntax syntax
+    private String name
+    private Boolean code = false
+    private String saved = ""
+    private Boolean dirty = false
+    private CodeState[] past = []
+    private CodeState[] future = []
+    private String lastEdit = ""
+    private Boolean[] comments = []
+    private Boolean changed = true
+    private Boolean sent = true
+    private Boolean follow = false
+    private Float32 cell = 8.0
+    private Float32 lineHeight = 20.0
+    private Float32 left = 52.0
+    private Float32 shiftX = 0.0
+    private Int64 modified = 0
+    private Float64 checkedAt = 0.0
+    // the list of suggestions
+    private Suggestion[] offered = []
+    private Suggestion[] choices = []
+    private Int64 choice = 0
+    private Boolean listOpen = false
+    private Boolean local = false
+    private Float64 mouseSince = 0.0
+    private Vec2 mouseWas = Vec2(0.0, 0.0)
+    private Boolean hoverAsked = false
+    // Ctrl+F
+    private Boolean finding = false
+    private String needle = ""
+    // where F12 leads; the owner opens it
+    public Place? jump
+
+    public CodeView(String path, Language language, String id) {
+        this.path = Path.absolute(path)
+        this.language = language
+        this.name = id
+        this.code = path.endsWith(".l2")
+        this.syntax = new Syntax(this.code)
+        this.read()
+        if (code) {
+            language.open(this.path, this.text())
+        }
+    }
+
+    // the name under which it gets the keys (Ui.focus)
+    public function String id() {
+        return name
+    }
+
+    private function void read() {
+        String t = File.readText(path).replace("\r\n", "\n").replace("\t", "    ")
+        lines = t.split("\n")
+        saved = t
+        dirty = false
+        changed = true
+        modified = File.lastModified(path).epochMillis()
+    }
+
+    public function String text() {
+        return lines.join("\n")
+    }
+
+    public function Boolean isDirty() {
+        return dirty
+    }
+
+    public function Int64 line() {
+        return cy
+    }
+
+    public function void save() {
+        if (dirty) {
+            saved = this.text()
+            File.writeText(path, saved)
+            dirty = false
+            modified = File.lastModified(path).epochMillis()
+        }
+    }
+
+    public function void close() {
+        if (code) { language.close(path) }
+    }
+
+    public function void goTo(Int64 line, Int64 column) {
+        cy = line.clamp(0, lines.length() - 1)
+        cx = column.clamp(0, lines[cy].length())
+        this.unselect()
+        follow = true
+    }
+
+    public function Diagnostic[] problems() {
+        return language.problems.containsKey(path) ? language.problems[path] : []
+    }
+
+    // ------------------------------------------------------------------ positions
+    private static function Boolean isWide(String c) {
+        return c.encode().length() > 2
+    }
+
+    // cells before a column
+    private function Int64 cellsTo(String line, Int64 column) {
+        String s = line.substring(0, column.clamp(0, line.length()))
+        if (s.encode().length() == s.length()) {
+            return s.length()
+        }
+        Int64 n = 0
+        for (c in s.characters()) { n += CodeView.isWide(c) ? 2 : 1 }
+        return n
+    }
+
+    private function Int64 columnAt(String line, Float32 cells) {
+        Float32 n = 0.0
+        for (i, c in line.characters().kv()) {
+            Float32 w = CodeView.isWide(c) ? 2.0 : 1.0
+            if (cells < n + w / 2.0) { return i }
+            n += w
+        }
+        return line.length()
+    }
+
+    private function void unselect() {
+        ax = cx
+        ay = cy
+    }
+
+    private function Boolean hasSelection() {
+        return ax != cx or ay != cy
+    }
+
+    private function Boolean cursorFirst() {
+        return cy < ay or (cy == ay and cx < ax)
+    }
+
+    public function String selection() {
+        Int64 y0 = this.cursorFirst() ? cy : ay
+        Int64 x0 = this.cursorFirst() ? cx : ax
+        Int64 y1 = this.cursorFirst() ? ay : cy
+        Int64 x1 = this.cursorFirst() ? ax : cx
+        if (y0 == y1) {
+            return lines[y0].substring(x0, x1)
+        }
+        String[] out = [lines[y0].substring(x0, lines[y0].length())]
+        for (Int64 y = y0 + 1; y < y1; y += 1) { out.add(lines[y]) }
+        out.add(lines[y1].substring(0, x1))
+        return out.join("\n")
+    }
+
+    // ------------------------------------------------------------------ changes
+    // remembers the text for undo(); changes of the same `kind` in a row are one step
+    private function void before(String kind) {
+        if (kind.isEmpty() or kind != lastEdit) {
+            past.add(this.state())
+            if (past.length() > 300) { past.remove(0) }
+        }
+        future = []
+        lastEdit = kind
+        dirty = true
+        changed = true
+        sent = false
+        follow = true
+    }
+
+    private function CodeState state() {
+        CodeState s = new CodeState()
+        s.lines = lines
+        s.x = cx
+        s.y = cy
+        return s
+    }
+
+    private function void swap(Boolean back) {
+        if (back ? past.isEmpty() : future.isEmpty()) {
+            return
+        }
+        CodeState now = this.state()
+        CodeState s = back ? past.pop() : future.pop()
+        if (back) { future.add(now) } else { past.add(now) }
+        lines = s.lines
+        cx = s.x
+        cy = s.y
+        this.unselect()
+        lastEdit = ""
+        dirty = this.text() != saved
+        changed = true
+        sent = false
+        follow = true
+        listOpen = false
+    }
+
+    private function void deleteSelection() {
+        if (not this.hasSelection()) {
+            return
+        }
+        Boolean first = this.cursorFirst()
+        Int64 y0 = first ? cy : ay
+        Int64 x0 = first ? cx : ax
+        Int64 y1 = first ? ay : cy
+        Int64 x1 = first ? ax : cx
+        lines[y0] = lines[y0].substring(0, x0) + lines[y1].substring(x1, lines[y1].length())
+        for (Int64 y = y1; y > y0; y -= 1) { lines.remove(y) }
+        cx = x0
+        cy = y0
+        this.unselect()
+    }
+
+    private function void put(String s) {
+        this.deleteSelection()
+        String[] parts = s.replace("\r", "").replace("\t", "    ").split("\n")
+        String head = lines[cy].substring(0, cx)
+        String tail = lines[cy].substring(cx, lines[cy].length())
+        if (parts.length() == 1) {
+            lines[cy] = head + s + tail
+            cx += s.length()
+        } else {
+            lines[cy] = head + parts[0]
+            for (Int64 i = 1; i < parts.length(); i += 1) {
+                lines.insert(cy + i, i == parts.length() - 1 ? parts[i] + tail : parts[i].clone())
+            }
+            cy += parts.length() - 1
+            cx = parts[parts.length() - 1].length()
+        }
+        this.unselect()
+    }
+
+    private function String charAt(Int64 x) {
+        return x >= 0 and x < lines[cy].length() ? lines[cy].substring(x, x + 1) : ""
+    }
+
+    private static function Int64 indentOf(String line) {
+        Int64 n = 0
+        for (; n < line.length() and line.substring(n, n + 1) == " ";) { n += 1 }
+        return n
+    }
+
+    private static function String spaces(Int64 n) {
+        String s = ""
+        for (Int64 i = 0; i < n; i += 1) { s += " " }
+        return s
+    }
+
+    // the word before the cursor
+    private function String word() {
+        Int64 x = cx
+        for (; x > 0 and this.charAt(x - 1).matches("[\\w]");) { x -= 1 }
+        return lines[cy].substring(x, cx)
+    }
+
+    private function void type(String s) {
+        this.before("type")
+        String next = this.charAt(cx)
+        // a closing bracket that is already there is stepped over
+        if ((s == ")" or s == "]" or s == "}" or s == "\"") and next == s and not this.hasSelection()) {
+            cx += 1
+            this.unselect()
+            return
+        }
+        Boolean room = next.isEmpty() or next == " " or next == ")" or next == "]" or next == "}" or next == ","
+        this.put(s)
+        String close = s == "(" ? ")" : (s == "[" ? "]" : (s == "{" ? "}" : (s == "\"" ? "\"" : "")))
+        if (code and room and not close.isEmpty()) {
+            this.put(close)
+            cx -= 1
+            this.unselect()
+        }
+        if (code and s == "}" and lines[cy].trim() == "}" and cx >= 5) {
+            // a lone closing brace moves one step out
+            lines[cy] = lines[cy].substring(4, lines[cy].length())
+            cx -= 4
+            this.unselect()
+        }
+    }
+
+    private function void newLine() {
+        this.before("")
+        this.deleteSelection()
+        String head = lines[cy].substring(0, cx)
+        Int64 n = CodeView.indentOf(head)
+        Boolean opens = head.trim().endsWith("{") or head.trim().endsWith("(") or head.trim().endsWith("[") or (head.trim().startsWith("case ") and head.trim().endsWith(":"))
+        Boolean closes = this.charAt(cx) == "}" or this.charAt(cx) == ")" or this.charAt(cx) == "]"
+        this.put("\n" + CodeView.spaces(opens ? n + 4 : n))
+        if (opens and closes) {
+            Int64 x = cx
+            Int64 y = cy
+            this.put("\n" + CodeView.spaces(n))
+            cx = x
+            cy = y
+            this.unselect()
+        }
+    }
+
+    // calls for every selected line: adds or removes a text at its start
+    private function void eachLine(String kind) {
+        this.before("")
+        Int64 y0 = cy < ay ? cy : ay
+        Int64 y1 = cy < ay ? ay : cy
+        Boolean commented = true
+        for (Int64 y = y0; y <= y1; y += 1) {
+            if (not lines[y].trim().isEmpty() and not lines[y].trim().startsWith("//")) { commented = false }
+        }
+        for (Int64 y = y0; y <= y1; y += 1) {
+            String l = lines[y]
+            Int64 n = CodeView.indentOf(l)
+            if (kind == "in" and not l.isEmpty()) {
+                lines[y] = "    " + l
+            } else if (kind == "out") {
+                lines[y] = l.substring(n < 4 ? n : 4, l.length())
+            } else if (kind == "comment" and not l.trim().isEmpty()) {
+                lines[y] = commented ? l.substring(0, n) + l.substring(n, l.length()).replace(l.trim().startsWith("// ") ? "// " : "//", "", 1) : l.substring(0, n) + "// " + l.substring(n, l.length())
+            }
+        }
+        cx = cx.clamp(0, lines[cy].length())
+        ax = ax.clamp(0, lines[ay].length())
+    }
+
+    // ------------------------------------------------------------------ keys
+    private function void moveTo(Int64 y, Int64 x, Boolean keep) {
+        cy = y.clamp(0, lines.length() - 1)
+        cx = x.clamp(0, lines[cy].length())
+        if (not keep) { this.unselect() }
+        lastEdit = ""
+        follow = true
+    }
+
+    private function Int64 wordEnd(Int64 step) {
+        Int64 x = cx
+        String l = lines[cy]
+        Boolean inWord = false
+        for (; step > 0 ? x < l.length() : x > 0;) {
+            String c = l.substring(step > 0 ? x : x - 1, step > 0 ? x + 1 : x)
+            Boolean w = c.matches("\\w")
+            if (inWord and not w) { break }
+            if (w) { inWord = true }
+            x += step
+        }
+        return x
+    }
+
+    private function void keys(Ui ui, Rect area) {
+        Input i = ui.input
+        Boolean ctrl = ui.ctrl()
+        Boolean shift = ui.shift()
+        String typed = i.typedText()
+        if (not typed.isEmpty() and not ctrl) {
+            this.type(typed)
+            this.afterTyping(typed)
+        }
+        if (not i.composingText().isEmpty()) {
+            return
+        }
+        if (listOpen and this.listKeys(ui)) {
+            return
+        }
+        Int64 page = (area.height / lineHeight).castTo(Int64) - 2
+        Boolean movedAway = false
+        if (i.isTyped(Key.LEFT)) {
+            movedAway = true
+            if (ctrl) { this.moveTo(cy, this.wordEnd(-1), shift) } else if (cx == 0 and cy > 0) { this.moveTo(cy - 1, lines[cy - 1].length(), shift) } else { this.moveTo(cy, cx - 1, shift) }
+        }
+        if (i.isTyped(Key.RIGHT)) {
+            movedAway = true
+            if (ctrl) { this.moveTo(cy, this.wordEnd(1), shift) } else if (cx == lines[cy].length() and cy + 1 < lines.length()) { this.moveTo(cy + 1, 0, shift) } else { this.moveTo(cy, cx + 1, shift) }
+        }
+        if (i.isTyped(Key.UP)) {
+            movedAway = true
+            this.moveTo(cy - 1, cx, shift)
+        }
+        if (i.isTyped(Key.DOWN)) {
+            movedAway = true
+            this.moveTo(cy + 1, cx, shift)
+        }
+        if (i.isTyped(Key.PAGE_UP)) { this.moveTo(cy - page, cx, shift) }
+        if (i.isTyped(Key.PAGE_DOWN)) { this.moveTo(cy + page, cx, shift) }
+        if (i.isTyped(Key.HOME)) {
+            Int64 n = CodeView.indentOf(lines[cy])
+            this.moveTo(ctrl ? 0 : cy, ctrl or cx == n ? 0 : n, shift)
+        }
+        if (i.isTyped(Key.END)) { this.moveTo(ctrl ? lines.length() - 1 : cy, 1000000, shift) }
+        if (i.isTyped(Key.ENTER)) {
+            this.newLine()
+            language.signature = null
+        }
+        if (i.isTyped(Key.TAB)) {
+            if (this.hasSelection() or shift) {
+                this.eachLine(shift ? "out" : "in")
+            } else {
+                this.before("")
+                this.put(CodeView.spaces(4 - cx % 4))
+            }
+        }
+        if (i.isTyped(Key.BACKSPACE)) {
+            this.before("back")
+            if (not this.hasSelection()) {
+                String head = lines[cy].substring(0, cx)
+                if (cx == 0) {
+                    if (cy > 0) {
+                        ay = cy - 1
+                        ax = lines[ay].length()
+                    }
+                } else if (ctrl) {
+                    ax = this.wordEnd(-1)
+                } else if (head.trim().isEmpty() and cx % 4 == 0) {
+                    ax = cx - 4
+                } else {
+                    // an empty pair goes together
+                    String pair = head.substring(cx - 1, cx) + this.charAt(cx)
+                    if (pair == "()" or pair == "[]" or pair == "\{}" or pair == "\"\"") { cx += 1
+                        ax = cx - 2 } else { ax = cx - 1 }
+                }
+            }
+            this.deleteSelection()
+            this.afterTyping("")
+        }
+        if (i.isTyped(Key.DELETE)) {
+            this.before("delete")
+            if (not this.hasSelection()) {
+                if (cx < lines[cy].length()) {
+                    ax = cx + 1
+                } else if (cy + 1 < lines.length()) {
+                    ay = cy + 1
+                    ax = 0
+                }
+            }
+            this.deleteSelection()
+        }
+        if (movedAway) { listOpen = false }
+        if (i.isPressed(Key.ESCAPE)) {
+            language.signature = null
+            finding = false
+        }
+        if (ctrl) {
+            this.shortcuts(ui)
+        }
+        if (i.isPressed(Key.F12) and code) {
+            language.askDefinition(path, cy, cx)
+        }
+    }
+
+    private function void shortcuts(Ui ui) {
+        Input i = ui.input
+        if (i.isPressed(Key.A)) {
+            ay = 0
+            ax = 0
+            cy = lines.length() - 1
+            cx = lines[cy].length()
+        }
+        if (i.isPressed(Key.C) or i.isPressed(Key.X)) {
+            if (this.hasSelection()) {
+                ui.win.setClipboard(this.selection())
+                if (i.isPressed(Key.X)) {
+                    this.before("")
+                    this.deleteSelection()
+                }
+            } else {
+                ui.win.setClipboard(lines[cy] + "\n")
+            }
+        }
+        if (i.isTyped(Key.V)) {
+            this.before("")
+            this.put(ui.win.clipboard())
+        }
+        if (i.isTyped(Key.Z)) { this.swap(not ui.shift()) }
+        if (i.isTyped(Key.Y)) { this.swap(false) }
+        if (i.isPressed(Key.D)) {
+            this.before("")
+            lines.insert(cy + 1, lines[cy].clone())
+            this.moveTo(cy + 1, cx, false)
+        }
+        if (i.isPressed(Key.SLASH)) { this.eachLine("comment") }
+        if (i.isPressed(Key.F)) {
+            finding = true
+            if (this.hasSelection() and ay == cy) { needle = this.selection() }
+            ui.focus = name + " find"
+            ui.edit.set(needle)
+            ui.edit.selectAll()
+        }
+        if (i.isPressed(Key.SPACE)) { this.askList() }
+        if (i.isPressed(Key.S)) {
+            this.save()
+            ui.say("저장했습니다: " + (Path.fileName(path) ?? ""), Theme.GOOD)
+        }
+    }
+
+    // ------------------------------------------------------------------ suggestions
+    private function void send() {
+        if (not sent and code) {
+            sent = true
+            language.change(path, this.text())
+        }
+    }
+
+    private function void askList() {
+        if (not code) {
+            return
+        }
+        this.send()
+        choice = 0
+        String[]? ids = this.namesHere()
+        local = ids != null
+        if (ids != null) {
+            offered = ids!.map((n) -> new Suggestion(n.clone(), "프로젝트의 이름", "이름", n.clone()))
+            this.filterList()
+            return
+        }
+        Suggestion[] methods = this.overrides()
+        if (not methods.isEmpty()) {
+            local = true
+            offered = methods
+            this.filterList()
+            return
+        }
+        language.suggestions = null
+        language.complete(path, cy, cx)
+    }
+
+    private function void afterTyping(String s) {
+        if (not code) {
+            return
+        }
+        // several characters can arrive at once
+        s = s.isEmpty() ? s : s.substring(s.length() - 1, s.length())
+        String w = this.word()
+        Boolean inText = this.inText()
+        if (s == "." and not inText) {
+            this.askList()
+        } else if (s == "\"" and inText) {
+            this.askList()
+        } else if (not s.isEmpty() and s.matches("[\\w/]") and not listOpen and (inText or not w.matches("\\d.*"))) {
+            if (not this.inComment()) { this.askList() }
+        } else if (listOpen) {
+            if (s.isEmpty() and w.isEmpty() and not inText) { listOpen = false } else { this.filterList() }
+        }
+        if (not s.isEmpty() and not s.matches("[\\w/]") and s != "." and s != "\"") { listOpen = false }
+        if (s == "(" or s == "," or language.signature != null) {
+            this.send()
+            language.askSignature(path, cy, cx)
+        }
+    }
+
+    private function Boolean inComment() {
+        String head = lines[cy].substring(0, cx)
+        return comments.length() > cy and comments[cy] or (head.contains("//") and not this.inText())
+    }
+
+    // whether the cursor is between two "
+    private function Boolean inText() {
+        String head = lines[cy].substring(0, cx).replace("\\\\", "").replace("\\\"", "")
+        return (head.split("\"").length() - 1) % 2 == 1
+    }
+
+    // the text from the opening " to the cursor
+    private function String textHere() {
+        String[] parts = lines[cy].substring(0, cx).split("\"")
+        return parts[parts.length() - 1]
+    }
+
+    // what the project offers for the text at the cursor; null outside of texts
+    private function String[]? namesHere() {
+        if (not this.inText()) {
+            return null
+        }
+        String head = lines[cy].substring(0, cx - this.textHere().length() - 1)
+        String[] kinds = []
+        if (head.containsMatch("\\.texture\\s*=\\s*$")) { kinds = ["textures"] }
+        else if (head.containsMatch("(spawn|nearest|find)\\([^()]*$") or head.containsMatch("\\.type\\s*[=!]=\\s*$")) { kinds = ["entities"] }
+        else if (head.containsMatch("(dropItem|addItem|takeItem|countItem|itemName|ItemStack)\\([^()]*$") or head.containsMatch("\\.item\\s*[=!]=\\s*$")) { kinds = ["items"] }
+        else if (head.containsMatch("setBlock\\(.*$") or head.containsMatch("block\\([^()]*\\)\\s*[=!]=\\s*$")) { kinds = ["blocks"] }
+        else if (head.containsMatch("travel\\([^()]*$")) { kinds = ["worlds"] }
+        else if (head.containsMatch("(attack|attackAt|canAttack|shoot)\\(.*$")) { kinds = ["attacks"] }
+        else if (head.containsMatch("(addEffect|removeEffect|hasEffect)\\([^\"]*$")) { kinds = ["effects"] }
+        else if (head.containsMatch("\\.play\\([^()]*$")) { kinds = ["clips"] }
+        else if (head.containsMatch("props\\[\\s*$")) { kinds = ["props"] }
+        String[] out = []
+        for (k in kinds) {
+            if (language.names.containsKey(k)) { out.addAll(language.names[k]) }
+        }
+        return out
+    }
+
+    // whole methods to override, where a method of a script class can begin
+    private function Suggestion[] overrides() {
+        String l = lines[cy]
+        Suggestion[] out = []
+        if (not l.substring(0, cx).matches("\\s{1,4}\\w*") or CodeView.indentOf(l) > 4) {
+            return out
+        }
+        String base = ""
+        for (Int64 y = cy; y >= 0 and base.isEmpty(); y -= 1) {
+            for (b in ["EntityScript", "ItemScript", "BlockScript", "WorldScript"]) {
+                if (lines[y].contains("extends " + b)) { base = b }
+            }
+        }
+        for (m in CodeView.METHODS) {
+            String[] p = m.split("|")
+            if (p[0] == base and not this.text().contains(" " + p[1] + "(")) {
+                Boolean answers = p[2].startsWith("Boolean")
+                String body = "@Override\n    public function " + p[2] + " \{\n        $0" + (answers ? "\n        return true" : "") + "\n    }"
+                out.add(new Suggestion(p[1], p[2], "재정의", body))
+            }
+        }
+        for (k in ["public", "private", "static", "function"]) { out.add(new Suggestion(k, "", "키워드", k)) }
+        return base.isEmpty() ? [] : out
+    }
+
+    private static Immutable String[] METHODS = [
+        "EntityScript|define|void define(*EntityDef def)", "EntityScript|spawned|void spawned(*World world, *Entity self)", "EntityScript|update|void update(*World world, *Entity self, Float32 dt)",
+        "EntityScript|interact|Boolean interact(*World world, *Entity self, Int64 by)", "EntityScript|touch|void touch(*World world, *Entity self, Int64 other)",
+        "EntityScript|damaged|void damaged(*World world, *Entity self, Int64 amount, Int64 by)", "EntityScript|died|void died(*World world, *Entity self, Int64 by)",
+        "ItemScript|define|void define(*ItemDef def)", "ItemScript|use|Boolean use(*World world, *Entity user, *ItemStack stack)", "ItemScript|useOn|Boolean useOn(*World world, *Entity user, *ItemStack stack, Int64 target)",
+        "ItemScript|useOnBlock|Boolean useOnBlock(*World world, *Entity user, *ItemStack stack, Int64 x, Int64 y)", "ItemScript|pickedUp|void pickedUp(*World world, *Entity user, Int64 count)",
+        "BlockScript|define|void define(*BlockDef def)", "BlockScript|interact|Boolean interact(*World world, Int64 x, Int64 y, *Entity by)", "BlockScript|stepped|void stepped(*World world, Int64 x, Int64 y, *Entity by)",
+        "WorldScript|started|void started(*World world, Boolean first)", "WorldScript|update|void update(*World world, Float32 dt)", "WorldScript|entityDied|void entityDied(*World world, &Entity entity, Int64 by)",
+        "WorldScript|phaseChanged|void phaseChanged(*World world, &String phase)", "WorldScript|action|void action(*World world, &String name)"
+    ]
+
+    // the offered things that fit what was typed: beginning with it first, then containing it
+    private function void filterList() {
+        String w = (local and this.inText() ? this.textHere() : this.word()).toLowerCase()
+        Suggestion[] begin = []
+        Suggestion[] other = []
+        for (s in offered) {
+            String l = s.label.toLowerCase()
+            if (l.startsWith(w)) { begin.add(s) } else if (l.contains(w) and w.length() > 1) { other.add(s) }
+        }
+        begin.addAll(other)
+        choices = begin
+        choice = choice.clamp(0, choices.isEmpty() ? 0 : choices.length() - 1)
+        // nothing to choose: the word is complete
+        listOpen = not choices.isEmpty() and not (choices.length() == 1 and choices[0].label.toLowerCase() == w and choices[0].insert.length() == w.length())
+    }
+
+    private function Boolean listKeys(Ui ui) {
+        Input i = ui.input
+        if (i.isTyped(Key.DOWN)) {
+            choice = (choice + 1) % choices.length()
+            return true
+        }
+        if (i.isTyped(Key.UP)) {
+            choice = (choice + choices.length() - 1) % choices.length()
+            return true
+        }
+        if (i.isPressed(Key.ENTER) or i.isPressed(Key.TAB)) {
+            this.accept(choices[choice])
+            return true
+        }
+        if (i.isPressed(Key.ESCAPE)) {
+            listOpen = false
+            return true
+        }
+        return false
+    }
+
+    private function void accept(Suggestion s) {
+        this.before("")
+        cx = cx
+        ay = cy
+        ax = cx - (local and this.inText() ? this.textHere().length() : this.word().length())
+        String t = s.insert
+        Int64 at = t.indexOf("$0")
+        Int64 y = cy
+        if (at < 0) {
+            this.put(t)
+        } else {
+            this.put(t.substring(0, at))
+            Int64 x1 = cx
+            Int64 y1 = cy
+            this.put(t.substring(at + 2, t.length()))
+            cx = x1
+            cy = y1
+            this.unselect()
+        }
+        listOpen = false
+        if (t.contains("($0)")) {
+            this.send()
+            language.askSignature(path, cy, cx)
+        }
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update(Ui ui, Rect area) {
+        cell = ui.mono.measure("0")
+        // a file changed by someone else, for example an agent
+        if (ui.time - checkedAt > 1.0) {
+            checkedAt = ui.time
+            if (File.exists(path) and not dirty and File.lastModified(path).epochMillis() != modified) {
+                this.read()
+                sent = false
+                this.moveTo(cy, cx, false)
+                follow = false
+            }
+        }
+        Rect foot = Rect(area.x, area.y + area.height - 22.0, area.width, 22.0)
+        Rect body = Rect(area.x, area.y, area.width, area.height - 22.0)
+        if (finding) {
+            this.findBar(ui, Rect(area.x, area.y, area.width, 30.0))
+            body.y += 30.0
+            body.height -= 30.0
+        }
+        ui.fill(body, Theme.FIELD)
+        Boolean on = ui.focus == name
+        this.mouse(ui, body)
+        on = ui.focus == name
+        if (on) {
+            this.keys(ui, body)
+        }
+        this.send()
+        if (language.suggestions != null and on) {
+            offered = language.suggestions!
+            language.suggestions = null
+            this.filterList()
+        }
+        if (language.found != null) {
+            Place p = language.found!
+            language.found = null
+            if (Path.absolute(p.path) == path) { this.goTo(p.line, p.column) } else { jump = p }
+        }
+        if (changed) {
+            changed = false
+            comments = Syntax.insideComments(lines)
+        }
+        this.draw(ui, body, on)
+        this.footer(ui, foot)
+        if (on) {
+            Rect at = this.cursorArea(body, ui)
+            ui.useText(at)
+            this.popups(ui, body, at)
+        }
+        this.hovering(ui, body)
+    }
+
+    private function Float32 scrollY(Ui ui) {
+        return ui.scrolls.containsKey(name) ? ui.scrolls[name] : 0.0
+    }
+
+    private function void mouse(Ui ui, Rect body) {
+        Float32 top = ui.scroll(name, body, lines.length().castTo(Float32) * lineHeight + body.height * 0.4)
+        if (ui.hovers(body) and ui.active.isEmpty()) {
+            ui.setCursor(Cursor.TEXT)
+        }
+        if (ui.hovers(body) and ui.pressed) {
+            ui.focus = name
+            ui.active = name
+            listOpen = false
+            Int64 y = ((ui.mouse.y - body.y + top) / lineHeight).floor().castTo(Int64).clamp(0, lines.length() - 1)
+            Int64 x = this.columnAt(lines[y], (ui.mouse.x - body.x - left + shiftX) / cell)
+            this.moveTo(y, x, ui.shift())
+            follow = false
+            Int64 n = ui.input.clickCount()
+            if (n == 2) {
+                Int64 a = x
+                Int64 b = x
+                for (; a > 0 and lines[y].substring(a - 1, a).matches("\\w");) { a -= 1 }
+                for (; b < lines[y].length() and lines[y].substring(b, b + 1).matches("\\w");) { b += 1 }
+                ax = a
+                cx = b
+            } else if (n == 3) {
+                ax = 0
+                cx = lines[y].length()
+            }
+            if (ui.ctrl() and code) { language.askDefinition(path, cy, cx) }
+        } else if (ui.active == name and ui.down and ui.input.mouseMovement().length() > 0.0) {
+            Int64 y = ((ui.mouse.y - body.y + top) / lineHeight).floor().castTo(Int64).clamp(0, lines.length() - 1)
+            cy = y
+            cx = this.columnAt(lines[y], (ui.mouse.x - body.x - left + shiftX) / cell)
+            follow = true
+        }
+    }
+
+    private function Rect cursorArea(Rect body, Ui ui) {
+        return Rect(body.x + left - shiftX + this.cellsTo(lines[cy], cx).castTo(Float32) * cell, body.y + cy.castTo(Float32) * lineHeight - this.scrollY(ui), 2.0, lineHeight)
+    }
+
+    private function void draw(Ui ui, Rect body, Boolean on) {
+        if (follow) {
+            follow = false
+            Float32 y = cy.castTo(Float32) * lineHeight
+            Float32 top = this.scrollY(ui)
+            if (y < top + lineHeight) { top = y - lineHeight }
+            if (y > top + body.height - lineHeight * 2.0) { top = y - body.height + lineHeight * 2.0 }
+            ui.scrolls[name] = top.clamp(0.0, 10000000.0)
+            Float32 x = this.cellsTo(lines[cy], cx).castTo(Float32) * cell
+            Float32 room = body.width - left - 30.0
+            if (x < shiftX) { shiftX = (x - 40.0).clamp(0.0, 1000000.0) }
+            if (x > shiftX + room) { shiftX = x - room }
+        }
+        Float32 top = this.scrollY(ui)
+        ui.clip(body)
+        Int64 first = (top / lineHeight).castTo(Int64)
+        Int64 last = first + (body.height / lineHeight).castTo(Int64) + 1
+        Diagnostic[] all = this.problems()
+        Boolean selecting = this.hasSelection()
+        Int64 y0 = this.cursorFirst() ? cy : ay
+        Int64 x0 = this.cursorFirst() ? cx : ax
+        Int64 y1 = this.cursorFirst() ? ay : cy
+        Int64 x1 = this.cursorFirst() ? ax : cx
+        if (on and not selecting) {
+            ui.fill(Rect(body.x + left - 6.0, body.y + cy.castTo(Float32) * lineHeight - top, body.width, lineHeight), Color(255, 255, 255, 9))
+        }
+        ui.clip(Rect(body.x + left - 4.0, body.y, body.width - left + 4.0, body.height))
+        for (Int64 n = first; n <= last and n < lines.length(); n += 1) {
+            Float32 y = body.y + n.castTo(Float32) * lineHeight - top
+            Float32 x = body.x + left - shiftX
+            String l = lines[n]
+            if (selecting and n >= y0 and n <= y1) {
+                Float32 a = n == y0 ? this.cellsTo(l, x0).castTo(Float32) * cell : 0.0
+                Float32 b = n == y1 ? this.cellsTo(l, x1).castTo(Float32) * cell : this.cellsTo(l, l.length()).castTo(Float32) * cell + cell
+                ui.fill(Rect(x + a, y, b - a, lineHeight), Theme.SELECTED)
+            }
+            if (finding and not needle.isEmpty() and l.contains(needle)) {
+                Int64 at = l.indexOf(needle)
+                ui.frame(Rect(x + this.cellsTo(l, at).castTo(Float32) * cell, y + 1.0, this.cellsTo(needle, needle.length()).castTo(Float32) * cell, lineHeight - 2.0), Theme.WARN)
+            }
+            Boolean plain = l.encode().length() == l.length()
+            for (t in syntax.split(l, comments.length() > n and comments[n])) {
+                Float32 tx = x + (plain ? t.at : this.cellsTo(l, t.at)).castTo(Float32) * cell
+                if (tx > body.x + body.width) { break }
+                if (t.narrow) {
+                    ui.win.drawText(ui.mono, t.text, Vec2(tx, y + 1.0), t.color)
+                } else {
+                    this.drawWide(ui, t, tx, y)
+                }
+            }
+        }
+        for (d in all) {
+            if (d.line >= first and d.line <= last and d.line < lines.length()) {
+                String l = lines[d.line]
+                Float32 a = this.cellsTo(l, d.from).castTo(Float32) * cell
+                Float32 b = this.cellsTo(l, d.to).castTo(Float32) * cell
+                Float32 y = body.y + (d.line + 1).castTo(Float32) * lineHeight - top - 3.0
+                Rect[] dots = Rect.array()
+                for (Float32 x = a; x < (b > a + cell ? b : a + cell); x += 4.0) {
+                    dots.add(Rect(body.x + left - shiftX + x, y, 2.0, 1.0))
+                    dots.add(Rect(body.x + left - shiftX + x + 2.0, y + 1.0, 2.0, 1.0))
+                }
+                ui.win.fillRects(dots, d.error ? Theme.BAD : Theme.WARN)
+            }
+        }
+        if (on) {
+            Rect c = this.cursorArea(body, ui)
+            String unfinished = ui.input.composingText()
+            if (not unfinished.isEmpty()) {
+                Token t = new Token(0, unfinished, Theme.TEXT)
+                Float32 w = this.cellsTo(unfinished, unfinished.length()).castTo(Float32) * cell
+                ui.fill(Rect(c.x, c.y, w, lineHeight), Theme.RAISED)
+                this.drawWide(ui, t, c.x, c.y)
+                ui.fill(Rect(c.x, c.y + lineHeight - 2.0, w, 1.0), Theme.ACCENT)
+            } else if ((ui.time * 2.0).castTo(Int64) % 2 == 0) {
+                ui.fill(c, Theme.TEXT)
+            }
+        }
+        ui.unclip()
+        // line numbers
+        for (Int64 n = first; n <= last and n < lines.length(); n += 1) {
+            String s = f"{n + 1}"
+            Float32 y = body.y + n.castTo(Float32) * lineHeight - top
+            Boolean bad = all.any((d) -> d.line == n and d.error)
+            if (bad) { ui.fill(Rect(body.x + 2.0, y + 6.0, 7.0, 7.0), Theme.BAD) }
+            ui.smallText(s, body.x + left - 12.0 - ui.small.measure(s), y + 1.0, n == cy ? Theme.TEXT : Theme.BORDER)
+        }
+        ui.unclip()
+    }
+
+    // Korean and other wide characters take two cells each
+    private function void drawWide(Ui ui, Token t, Float32 x, Float32 y) {
+        Float32 at = x
+        String run = ""
+        Float32 start = x
+        for (c in t.text.characters()) {
+            if (CodeView.isWide(c)) {
+                if (not run.isEmpty()) { ui.win.drawText(ui.mono, run, Vec2(start, y + 1.0), t.color) }
+                run = ""
+                ui.win.drawText(ui.wide, c, Vec2(at, y - 2.0), t.color)
+                at += cell * 2.0
+                start = at
+            } else {
+                run += c
+                at += cell
+            }
+        }
+        if (not run.isEmpty()) { ui.win.drawText(ui.mono, run, Vec2(start, y + 1.0), t.color) }
+    }
+
+    private function void footer(Ui ui, Rect foot) {
+        ui.fill(foot, Theme.RAISED)
+        Diagnostic[] all = this.problems()
+        Int64 errors = all.count((d) -> d.error)
+        String here = ""
+        for (d in all) {
+            if (d.line == cy) { here = d.text }
+        }
+        String left = not code ? "" : (all.isEmpty() ? "문제 없음" : f"오류 {errors}, 경고 {all.length() - errors}")
+        ui.smallText(left, foot.x + 10.0, foot.y + 2.0, errors > 0 ? Theme.BAD : (all.isEmpty() ? Theme.GOOD : Theme.WARN))
+        Float32 w = ui.small.measure(left)
+        if (not all.isEmpty() and ui.hovers(Rect(foot.x, foot.y, w + 16.0, foot.height))) {
+            ui.setCursor(Cursor.HAND)
+            if (ui.pressed) {
+                // the next problem after the cursor
+                Diagnostic next = all[0]
+                for (Int64 i = all.length() - 1; i >= 0; i -= 1) {
+                    if (all[i].line > cy) { next = all[i] }
+                }
+                this.goTo(next.line, next.from)
+                ui.focus = name
+            }
+        }
+        String place = f"{cy + 1}:{cx + 1}"
+        Float32 pw = ui.small.measure(place)
+        ui.smallText(place, foot.x + foot.width - pw - 10.0, foot.y + 2.0, Theme.DIM)
+        ui.smallLabel(Rect(foot.x + w + 26.0, foot.y, foot.width - w - pw - 56.0, foot.height), here, Theme.TEXT)
+    }
+
+    private function void findBar(Ui ui, Rect bar) {
+        ui.fill(bar, Theme.RAISED)
+        String before = needle
+        needle = ui.search(name + " find", Rect(bar.x + 8.0, bar.y + 3.0, (bar.width - 130.0).clamp(60.0, 260.0), 24.0), needle, "찾기")
+        Boolean next = ui.button(Rect(bar.x + (bar.width - 130.0).clamp(60.0, 260.0) + 14.0, bar.y + 3.0, 50.0, 24.0), "다음", false)
+        if (ui.focus == name + " find" and ui.input.isTyped(Key.ENTER)) { next = true }
+        if (ui.button(Rect(bar.x + bar.width - 30.0, bar.y + 3.0, 24.0, 24.0), "×", false)) {
+            finding = false
+            return
+        }
+        if ((next or needle != before) and not needle.isEmpty()) {
+            for (Int64 i = 0; i <= lines.length(); i += 1) {
+                Int64 y = (cy + i) % lines.length()
+                Int64 from = i == 0 and next ? cx : 0
+                Int64 at = lines[y].substring(from, lines[y].length()).indexOf(needle)
+                if (at >= 0) {
+                    cy = y
+                    cx = from + at + needle.length()
+                    ay = y
+                    ax = from + at
+                    follow = true
+                    break
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ popups
+    private function void popups(Ui ui, Rect body, Rect at) {
+        if (listOpen) {
+            this.drawList(ui, at)
+            return
+        }
+        if (language.signature != null) {
+            String s = language.signature!
+            Float32 w = ui.mono.measure(s) + 16.0
+            Rect r = Rect((at.x - 20.0).clamp(4.0, (ui.width - w - 4.0).clamp(4.0, 100000.0)), at.y - 28.0 < 0.0 ? at.y + 24.0 : at.y - 28.0, w, 24.0)
+            ui.fill(r, Theme.RAISED)
+            ui.frame(r, Theme.BORDER)
+            Int64 a = language.signatureFrom.clamp(0, s.length())
+            Int64 b = language.signatureTo.clamp(a, s.length())
+            Float32 x = r.x + 8.0
+            ui.win.drawText(ui.mono, s.substring(0, a), Vec2(x, r.y + 3.0), Theme.DIM)
+            x += ui.mono.measure(s.substring(0, a))
+            ui.win.drawText(ui.mono, s.substring(a, b), Vec2(x, r.y + 3.0), Theme.ACCENT)
+            x += ui.mono.measure(s.substring(a, b))
+            ui.win.drawText(ui.mono, s.substring(b, s.length()), Vec2(x, r.y + 3.0), Theme.DIM)
+        }
+    }
+
+    private function void drawList(Ui ui, Rect at) {
+        Float32 h = 22.0
+        Int64 visible = choices.length().clamp(1, 10)
+        Float32 labels = 60.0
+        Float32 details = 60.0
+        for (Int64 i = 0; i < choices.length() and i < 60; i += 1) {
+            Float32 a = ui.mono.measure(choices[i].label)
+            Float32 b = ui.small.measure(choices[i].detail)
+            labels = a > labels ? a : labels
+            details = b > details ? b : details
+        }
+        details = details.clamp(60.0, 380.0)
+        Float32 w = 74.0 + labels + details
+        Float32 full = visible.castTo(Float32) * h + 4.0
+        Boolean above = at.y + 24.0 + full > ui.height
+        Rect r = Rect((at.x - 60.0).clamp(2.0, (ui.width - w - 2.0).clamp(2.0, 100000.0)), above ? at.y - full - 4.0 : at.y + 22.0, w, full)
+        ui.overlay = r
+        ui.fill(Rect(r.x + 3.0, r.y + 3.0, r.width, r.height), Theme.SHADE)
+        ui.fill(r, Theme.RAISED)
+        ui.frame(r, Theme.BORDER)
+        Vec2 m = ui.input.mousePosition()
+        if (r.contains(m) and ui.input.wheel() != 0.0) {
+            choice = (choice - ui.input.wheel().castTo(Int64) * 3).clamp(0, choices.length() - 1)
+        }
+        Int64 first = (choice - visible / 2).clamp(0, choices.length() - visible)
+        ui.win.setClip(r)
+        for (Int64 i = 0; i < visible; i += 1) {
+            Suggestion s = choices[first + i]
+            Rect row = Rect(r.x + 1.0, r.y + 2.0 + i.castTo(Float32) * h, w - 2.0, h)
+            if (first + i == choice) { ui.fill(row, Theme.SELECTED) } else if (row.contains(m)) { ui.fill(row, Theme.HOVER) }
+            ui.smallText(ui.fit(ui.small, s.sort, 50.0), row.x + 6.0, row.y + 2.0, Theme.WARN)
+            ui.win.drawText(ui.mono, s.label, Vec2(row.x + 60.0, row.y + 2.0), Theme.TEXT)
+            ui.smallText(ui.fit(ui.small, s.detail, details), row.x + 68.0 + labels, row.y + 2.0, Theme.DIM)
+            if (row.contains(m) and ui.input.isMousePressed(MouseButton.LEFT)) {
+                this.accept(s)
+                break
+            }
+        }
+        ui.win.clearClip()
+        if (listOpen and choice < choices.length() and not choices[choice].doc.isEmpty()) {
+            this.textBox(ui, choices[choice].doc, Vec2(r.x, above ? r.y - 6.0 : r.y + r.height + 4.0), above)
+        }
+    }
+
+    // a box with a few lines of documentation
+    private function void textBox(Ui ui, String markdown, Vec2 at, Boolean up) {
+        String[] shown = []
+        for (l in markdown.split("\n")) {
+            if (not l.startsWith("```") and shown.length() < 12 and not l.trim().isEmpty() and l != "---") { shown.add(l.replace("**", "").replace("`", "")) }
+        }
+        if (shown.isEmpty()) {
+            return
+        }
+        Float32 w = 60.0
+        for (l in shown) {
+            Float32 n = ui.small.measure(l)
+            w = n > w ? n : w
+        }
+        w = (w + 18.0).clamp(60.0, ui.width - 8.0)
+        Float32 h = shown.length().castTo(Float32) * 18.0 + 8.0
+        Rect r = Rect(at.x.clamp(2.0, (ui.width - w - 2.0).clamp(2.0, 100000.0)), up ? at.y - h : (at.y + h > ui.height ? at.y - h - 28.0 : at.y), w, h)
+        ui.fill(r, Theme.PANEL)
+        ui.frame(r, Theme.BORDER)
+        for (i, l in shown.kv()) {
+            ui.smallText(ui.fit(ui.small, l, w - 14.0), r.x + 8.0, r.y + 4.0 + i.castTo(Float32) * 18.0, i == 0 ? Theme.TEXT : Theme.DIM)
+        }
+    }
+
+    // resting on a word shows its declaration, resting on an underline the problem
+    private function void hovering(Ui ui, Rect body) {
+        if (not ui.hovers(body) or listOpen or ui.down) {
+            hoverAsked = false
+            mouseSince = ui.time
+            return
+        }
+        // while one types, the text below a resting mouse is of no interest
+        if (ui.input.typedText().length() > 0 or ui.input.isTyped(Key.BACKSPACE) or ui.input.isTyped(Key.ENTER)) {
+            mouseSince = ui.time + 1000000.0
+            language.hover = null
+        }
+        if (ui.mouse.distanceTo(mouseWas) > 2.0) {
+            mouseWas = ui.mouse
+            mouseSince = ui.time
+            hoverAsked = false
+            language.hover = null
+            return
+        }
+        if (ui.time - mouseSince < 0.45) {
+            ui.busy = mouseSince <= ui.time
+            return
+        }
+        Int64 y = ((ui.mouse.y - body.y + this.scrollY(ui)) / lineHeight).floor().castTo(Int64)
+        Float32 cells = (ui.mouse.x - body.x - left + shiftX) / cell
+        if (y < 0 or y >= lines.length() or cells < 0.0 or cells > this.cellsTo(lines[y], lines[y].length()).castTo(Float32)) {
+            return
+        }
+        Int64 x = this.columnAt(lines[y], cells - 0.5)
+        for (d in this.problems()) {
+            if (d.line == y and x >= d.from and x <= d.to) {
+                this.textBox(ui, d.text, ui.mouse + Vec2(8.0, 18.0), false)
+                return
+            }
+        }
+        if (not code) {
+            return
+        }
+        if (not hoverAsked) {
+            hoverAsked = true
+            language.askHover(path, y, x)
+        }
+        if (language.hover != null) {
+            this.textBox(ui, language.hover!, ui.mouse + Vec2(8.0, 18.0), false)
+        }
+    }
+}

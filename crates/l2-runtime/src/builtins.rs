@@ -51,6 +51,9 @@ builtins! {
     TensorZip, TensorScalar, TensorMatMul, TensorRound, TensorMigrate, TensorTranspose,
     // standard library system services: args[0] is the operation (sys::SysOp)
     Sys,
+    // the value inside a Shared (borrowed); C function call: signature, arguments...;
+    // an array checked to have a fixed length
+    SharedGet, Ffi, FixLength,
 }
 
 impl Builtin {
@@ -345,8 +348,9 @@ pub fn call<H: Host>(b: Builtin, args: Vec<Value>, h: &mut H) -> Result<Value, H
                 (Value::Dict(p), Value::Dict(q)) => Rc::ptr_eq(p, q),
                 (Value::Closure(p), Value::Closure(q)) => Rc::ptr_eq(p, q),
                 (Value::Null, Value::Null) => true,
+                (Value::Null, _) | (_, Value::Null) => false,
                 _ => values_equal(&x, &y, h)?,
-            })
+            } || crate::sys::shared::same(&x, &y))
         }
         Println => {
             let mut s = to_display(&a0(), h)?;
@@ -529,7 +533,15 @@ pub fn call<H: Host>(b: Builtin, args: Vec<Value>, h: &mut H) -> Result<Value, H
                 return Err(h.throw(ExcKind::IllegalArgument, format!("negative array length {}", len)));
             }
             let fixed = args.get(2).map(|v| v.deref().as_bool()).unwrap_or(false);
-            Value::packed(Items::filled(&def.deref(), len as usize), fixed)
+            let def = def.deref();
+            if contains_objects(&def) {
+                let mut v = Vec::with_capacity(len as usize);
+                for _ in 0..len {
+                    v.push(deep_clone(&def, h)?);
+                }
+                return Ok(Value::array(v, fixed));
+            }
+            Value::packed(Items::filled(&def, len as usize), fixed)
         }
         ArrLength => Value::i64(arr_arg(&args[0], h)?.items.len() as i64),
         ArrIsEmpty => Value::Bool(arr_arg(&args[0], h)?.items.is_empty()),
@@ -615,7 +627,8 @@ pub fn call<H: Host>(b: Builtin, args: Vec<Value>, h: &mut H) -> Result<Value, H
         DictGet => {
             let d = dict_arg(&args[0], h)?;
             let k = args[1].deref();
-            match d.get(&k) {
+            let hk = d.key_for(&k, h)?;
+            match d.get_by(&hk) {
                 Some(v) => v.clone(),
                 None => {
                     let ks = to_display_nested(&k, h)?;
@@ -629,7 +642,11 @@ pub fn call<H: Host>(b: Builtin, args: Vec<Value>, h: &mut H) -> Result<Value, H
         }
         DictLength => Value::i64(dict_arg(&args[0], h)?.entries.len() as i64),
         DictIsEmpty => Value::Bool(dict_arg(&args[0], h)?.entries.is_empty()),
-        DictContainsKey => Value::Bool(dict_arg(&args[0], h)?.get(&args[1].deref()).is_some()),
+        DictContainsKey => {
+            let d = dict_arg(&args[0], h)?;
+            let hk = d.key_for(&args[1].deref(), h)?;
+            Value::Bool(d.get_by(&hk).is_some())
+        }
         DictKeys => Value::array(dict_arg(&args[0], h)?.entries.iter().map(|(k, _)| k.clone()).collect(), false),
         DictValues => Value::array(dict_arg(&args[0], h)?.entries.iter().map(|(_, v)| v.clone()).collect(), false),
 
@@ -714,6 +731,24 @@ pub fn call<H: Host>(b: Builtin, args: Vec<Value>, h: &mut H) -> Result<Value, H
             crate::sys::json_convert(&v, &ty, "$", h)?
         }
         Sys => crate::sys::call(arg_int(&args, 0, 0) as u16, &args[1..], h)?,
+        SharedGet => crate::sys::shared::get(&a0(), h)?,
+        Ffi => crate::ffi::call(&arg_str(&args, 0), &args[1..], h)?,
+        FixLength => match a0() {
+            Value::Array(a) => {
+                let n = arg_int(&args, 1, 0);
+                if a.items.len() as i128 != n {
+                    return Err(h.throw(ExcKind::IllegalArgument, format!("expected an array of length {}, got {}", n, a.items.len())));
+                }
+                if a.fixed {
+                    Value::Array(a)
+                } else {
+                    let mut a = Rc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
+                    a.fixed = true;
+                    Value::Array(Rc::new(a))
+                }
+            }
+            other => other,
+        },
 
         _ => {
             if b.is_mutating() {
@@ -792,7 +827,9 @@ pub fn call_mut<H: Host>(b: Builtin, recv: &mut Value, args: Vec<Value>, h: &mut
             if !args.is_empty() {
                 let m = Rc::make_mut(a);
                 for i in 0..m.items.len() {
-                    m.items.set(i, args[i % args.len()].clone());
+                    let x = &args[i % args.len()];
+                    let x = if i >= args.len() && contains_objects(x) { deep_clone(x, h)? } else { x.clone() };
+                    m.items.set(i, x);
                 }
             }
             Value::Void
@@ -907,7 +944,9 @@ pub fn call_mut<H: Host>(b: Builtin, recv: &mut Value, args: Vec<Value>, h: &mut
         }
         DictSet => {
             let Value::Dict(d) = recv else { unreachable!() };
-            Rc::make_mut(d).insert(args[0].deref(), args[1].clone());
+            let k = args[0].deref();
+            let hk = d.key_for(&k, h)?;
+            Rc::make_mut(d).insert_by(hk, k, args[1].clone());
             Value::Void
         }
         DictMerge => {
@@ -915,13 +954,15 @@ pub fn call_mut<H: Host>(b: Builtin, recv: &mut Value, args: Vec<Value>, h: &mut
             let Value::Dict(d) = recv else { unreachable!() };
             let m = Rc::make_mut(d);
             for (k, v) in &other.entries {
-                m.insert(k.clone(), v.clone());
+                let hk = m.key_for(k, h)?;
+                m.insert_by(hk, k.clone(), v.clone());
             }
             Value::Void
         }
         DictRemove => {
             let Value::Dict(d) = recv else { unreachable!() };
-            match Rc::make_mut(d).remove(&args[0].deref()) {
+            let hk = d.key_for(&args[0].deref(), h)?;
+            match Rc::make_mut(d).remove_by(hk) {
                 Some(v) => v,
                 None => {
                     let ks = to_display_nested(&args[0], h)?;
@@ -947,10 +988,13 @@ pub fn elem_ref<H: Host>(parent: RefTarget, key: Value, h: &mut H) -> Result<Ref
         }
         Value::Dict(d) => {
             let k = key.deref();
-            if d.get(&k).is_none() {
+            let hk = d.key_for(&k, h)?;
+            let Some(&at) = d.index.get(&hk) else {
                 let ks = to_display_nested(&k, h)?;
                 return Err(h.throw(ExcKind::IllegalArgument, format!("key not found: {}", ks)));
-            }
+            };
+            // the reference remembers the entry's position and its key
+            let k = Value::Tuple(Rc::new(vec![Value::i64(at as i64), d.entries[at].0.clone()]));
             Ok(RefTarget::Elem(Rc::new((parent, k))))
         }
         Value::Null => Err(h.throw(ExcKind::NullPointer, "indexing null".into())),

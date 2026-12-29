@@ -60,6 +60,33 @@ public class System {
         intr.sysExit(code, true)
     }
 
+    // ------------------------------------------------------------------ own streams as bytes
+    // writes to the standard output at once
+    public static function void writeOutput(&Bytes data) {
+        intr.sysWriteOutput(data.toArray())
+    }
+
+    // what has arrived on the standard input since the last call, without waiting. Do not mix
+    // with stdio.read().
+    public static function Bytes takeInput() {
+        return new Bytes(intr.sysTakeInput())
+    }
+
+    // whether the standard input is closed and everything was taken
+    public static function Boolean inputEnded() {
+        return intr.sysInputEnded()
+    }
+
+    // the path of the running program (language-2 itself for programs started with `run`)
+    public static function String executable() {
+        return intr.sysInfo("exe") ?? ""
+    }
+
+    // the source file given to `run`; null in a compiled program
+    public static function String? program() {
+        return intr.sysEnv("L2_PROGRAM")
+    }
+
     public static function Int64 pid() {
         return intr.sysPid()
     }

@@ -54,6 +54,14 @@ language-2 sdk install | list | path    # SDK 설치 (여러 버전을 나란히
 language-2 lsp                          # 언어 서버 (에디터용, 사양 15.4)
 ```
 
+### 게임 에디터
+
+`game` 라이브러리와 탑다운 엔진 `game.world`(사양 14.19)로 만든 게임을 편집하고 바로 플레이한다. 사용법은 [`game-editor/README.md`](game-editor/README.md)에 있다. SDL 3.4 이상이 필요하다.
+
+```bash
+./target/release/language-2 run --backend bytecode game-editor/Editor.l2 examples/topdown
+```
+
 VS Code 확장(문법 강조, 진단, 호버, 정의로 이동, 자동완성, 시그니처 도움말)의 설치는 [`editors/README.md`](editors/README.md)를 참고하세요.
 
 프로그램의 `@using sdk N`이 이 툴체인의 SDK 버전과 다르면, 설치된 SDK N의 툴체인이 명령을 대신 실행합니다 (사양 2.3).
@@ -126,8 +134,10 @@ function void main() {
 
 | 패키지 | 내용 |
 | --- | --- |
+| `game` | 창, 키보드·마우스·게임패드, 2D 그리기, 이미지, 글꼴, 소리 (SDL 3.4 이상 필요, 사양 14.18) |
+| `ffi` | `extern "C"`로 C 함수 호출, `Pointer[T]` (사양 17장) |
 | 프렐류드 | `Bytes`, `String.encode()`/`Bytes.decode()`, hex/base64, 숫자 `toBytes`/`fromBytes`, `toJson()` |
-| `system` | `System.shell(문자열 \| 배열)`, `sleep`, 환경 변수, `Platform`, `PlatformTask`(운영체제별 명령), `Thread`, `Promise`, `Channel`, `Mutex`, `AtomicInt64`(사양 14.16) |
+| `system` | `System.shell(문자열 \| 배열)`, `sleep`, 환경 변수, `Platform`, `PlatformTask`(운영체제별 명령), `Thread`, `Promise`, `Channel`, `Mutex`, `AtomicInt64`(사양 14.16), 공유 소유권 `Shared`/`Weak`(사양 14.17) |
 | `time` | `Duration`, `Instant`, `DateTime`(형식/파싱, 달력 연산, IANA 시간대와 서머타임), `TimeZone` |
 | `io` | `File`(전체 읽기/쓰기, 스트림), `Directory`, `Path` |
 | `net` | `TcpSocket`, `TcpServer`, `UdpSocket`, `Http`(http/https 클라이언트) |
@@ -157,6 +167,12 @@ function void main() {
     stdio.println(new HashDigest("SHA-256").hexDigest("abc"))
     stdio.println([3, 1, 2].map((x) -> x * 10).filter((i, x) -> i > 0))
 }
+```
+
+게임 예제는 [`examples/pong.l2`](examples/pong.l2)에 있습니다 (SDL 3.4 이상 필요).
+
+```bash
+./target/release/language-2 run --backend bytecode examples/pong.l2
 ```
 
 더 많은 예제는 [`examples/`](examples)와 [`tests/programs/`](tests/programs)에 있습니다.
@@ -223,6 +239,9 @@ cargo test
 ```
 
 - `interpreter`, `bytecode_vm`, `native_compiler`: `tests/programs`의 모든 프로그램을 각 백엔드로 실행해 stdout/stderr/종료 코드를 비교 (네이티브 툴체인이 없으면 건너뜀)
+- `game_library`: `tests/game`의 장면을 화면 없이(SDL dummy 드라이버) 그려 세 백엔드의 출력과 그림을 비교 (SDL 3.4가 없으면 건너뜀)
+- `game_world`, `game_combat`: `game.world` 엔진으로 정해진 입력의 게임을 창 없이 실행해 세 백엔드의 출력을 비교
+- `game_editor`, `game_animation_editor`, `game_frame_editor`: 녹화한 입력(`tests/game/*.replay`)으로 에디터의 각 창을 조작하고 저장된 파일을 확인. `game_editor_files`: 두 창이 같은 정의를 고칠 때의 병합
 - `compile_errors`: `tests/errors`의 각 파일이 기대한 메시지로 컴파일에 실패하는지 확인
 - manual 모드의 해제 후 접근은 네이티브에서 정의되지 않은 동작이므로 차분 테스트에서 제외합니다 (사양 15.3).
 - `tools/fuzz_mutate.py <seed> <count> [native]`: 테스트 프로그램을 무작위로 변형해 컴파일러 패닉과 백엔드 간 출력 차이를 찾는 퍼저
@@ -244,6 +263,8 @@ cargo test
 | 8 | 반환 타입 필수, 다중 반환, 이름 있는 인자, 오버로딩(DTVariable 규칙), 람다/`move` | ✅ |
 | 9 | 복사/이동 타입, 참조 `&`/`*`, `copied`, 참조 반환 규칙, `Droppable`/해제 순서, manual 모드/`free` | ✅ (빌림 검사는 단순화) |
 | 10 | 클래스/상속/인터페이스/`default`/`= origin`/`super(X)`, 생성자 규칙, getter/setter | ✅ |
+| 10.2, 10.9, 10.10 | `abstract class`, 값 타입 `struct`(고정 길이 배열 `T[n]` 포함), `enum` | ✅ |
+| 17 | C 함수 호출 `extern "C"`, `Pointer[T]`, 콜백 | ✅ |
 | 11–13 | String/숫자/배열/Dictionary 메서드, 음수 인덱스, 부호 없는 인덱스 금지 | ✅ |
 | 14 | `using`(파일/함수 스코프), 순환 import, 정적 초기화 순환 검출, stdio, 패키지, 표준 라이브러리(14.4~14.12), SDK 설치(14.13) | ✅ |
 | 15 | 세 백엔드, 크로스 컴파일, 차분 테스트 | ✅ |
@@ -284,8 +305,9 @@ cargo test
 - **제네릭 본문 검사**: 단형화 방식이라 제네릭 본문은 인스턴스화될 때(구체 타입으로) 검사됩니다. 사용되지 않은 제네릭은 검사되지 않습니다 (언어 서버는 예시 타입으로 분석해 호버·자동완성만 제공합니다). 클래스의 제네릭 메서드(`function T f[T](...)`)는 지원하지만 가상 호출 대상이 아니며(오버라이드 불가), 인터페이스의 제네릭 메서드는 아직 지원하지 않습니다.
 - **빌림 검사**: 이동 후 사용·미할당 사용은 흐름 분석으로 정확히 검사하지만, 빌림 충돌은 (1) 같은 호출 안의 `*x`와 다른 사용, (2) 같은 호출에서 빌려 전달한 값을 다른 인자로 이동, (3) 참조 변수가 살아 있는 동안 원본의 이동/대입/변경, (4) for-each로 순회 중인 컬렉션의 변경을 검사하는 단순화된 형태입니다.
 - **IntegerOverflow 범위 순환**: `T.range(a, b, step)`의 마지막 증가가 타입 범위를 넘으면 정책(`error`)에 따라 예외가 날 수 있습니다.
-- **외부 라이브러리 배포**(사양 16.1, 9.8), `Shared[T]`, 스레드 풀, FFI는 추후 작업입니다.
-- **스레드와 네이티브 코드**: 예외 플래그가 스레드마다 있으므로 생성된 함수는 시작할 때 그 주소를 런타임에서 받아 옵니다 (재귀가 많은 코드에서 약 5% 비용). 런타임 ABI가 바뀌었으므로 공유 런타임으로 실행하려면 SDK를 다시 설치해야 합니다 (`language-2 sdk install`).
+- **외부 라이브러리 배포**(사양 16.1, 9.8), 스레드 풀은 추후 작업입니다.
+- **FFI**: 가변 인자 함수와, C 함수가 끝난 뒤나 다른 스레드에서 불리는 콜백은 지원하지 않습니다. 구조체 배열은 C에 넘길 때마다 복사합니다.
+- **스레드와 네이티브 코드**: 예외 플래그가 스레드마다 있으므로 생성된 함수는 시작할 때 그 주소를 런타임에서 받아 옵니다 (재귀가 많은 코드에서 약 5% 비용). 런타임 ABI가 바뀌었으므로(클래스 표에 `hash` 추가 포함) 공유 런타임으로 실행하려면 SDK를 다시 설치해야 합니다 (`language-2 sdk install`).
 - **공유 런타임**: Linux/macOS의 rpath 처리는 구현했지만 이 저장소에서는 Windows에서만 실행해 확인했습니다. 같은 SDK 버전 안에서 런타임과 실행 파일의 빌드가 다를 때의 ABI 검사는 아직 없습니다.
 - **RSA**: `rsa` 크레이트를 감쌉니다. 이 크레이트에는 복호화 시간 차이로 키가 새어 나갈 수 있다는 공개 권고(RUSTSEC-2023-0071, "Marvin attack")가 있으므로, 공격자가 복호화 시간을 많이 잴 수 있는 서버 환경에서는 RSA 복호화를 피하는 것이 좋습니다.
-- **성능**: 네이티브 코드는 숫자 연산·제어 흐름을 직접 컴파일하지만, 문자열·배열·객체 필드 접근은 런타임 호출을 거칩니다.
+- **성능**: 네이티브 코드는 숫자 연산·제어 흐름을 직접 컴파일하지만, 문자열·배열·객체 필드 접근은 런타임 호출을 거칩니다. 숫자·Boolean 배열의 원소는 상자에 담지 않고 읽고 씁니다. 구조체는 아직 객체와 같은 방식으로 저장하므로 복사할 때 메모리를 할당합니다.

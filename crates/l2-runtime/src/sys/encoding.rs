@@ -18,6 +18,17 @@ pub(super) fn call<H: Host>(op: SysOp, a: &Args, h: &mut H) -> Result<Value, H::
             let upper = a.bool(1);
             a.with_bytes(0, h, |b, _| Ok(Value::str(to_hex(b, upper))))?
         }
+        bytesFind => {
+            let part = a.bytes(1, h)?;
+            let from = a.int(2).max(0) as usize;
+            a.with_bytes(0, h, |all, _| {
+                let at = match part.first() {
+                    None => (from <= all.len()).then_some(from),
+                    Some(first) => (from..(all.len() + 1).saturating_sub(part.len())).find(|&i| all[i] == *first && all[i..].starts_with(&part)),
+                };
+                Ok(Value::i64(at.map_or(-1, |i| i as i64)))
+            })?
+        }
         bytesFromHex => match from_hex(&a.str(0)) {
             Some(b) => Value::bytes(b),
             None => return Err(h.throw(ExcKind::IllegalArgument, "invalid hexadecimal text".into())),
@@ -503,6 +514,15 @@ pub fn json_convert<H: Host>(v: &Value, ty: &RtType, path: &str, h: &mut H) -> R
                 return Err(mismatch(h, &h.class_name(*c)));
             }
             match h.obj_from_json(*c, &v)? {
+                // an enum without a value of that name
+                Some(Value::Null) => {
+                    let found = match &v {
+                        Value::Str(s) => format!("\"{}\"", s),
+                        other => json_kind(other).to_string(),
+                    };
+                    let n = h.class_name(*c);
+                    return Err(h.throw(ExcKind::IllegalArgument, format!("{}: expected the name of a {} value, found {}", path, n, found)));
+                }
                 Some(o) => o,
                 None => {
                     let n = h.class_name(*c);
@@ -512,8 +532,11 @@ pub fn json_convert<H: Host>(v: &Value, ty: &RtType, path: &str, h: &mut H) -> R
         }
         RtType::Union(ts) => {
             for t in ts {
-                if let Ok(x) = json_convert(&v, t, path, &mut crate::numeric::ErrHost) {
-                    return Ok(x);
+                match json_convert(&v, t, path, h) {
+                    Ok(x) => return Ok(x),
+                    Err(e) if h.is_illegal_argument(&e) => {}
+                    // thrown by a class's constructor
+                    Err(e) => return Err(e),
                 }
             }
             return Err(mismatch(h, "one of the union's types"));

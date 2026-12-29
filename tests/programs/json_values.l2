@@ -1,0 +1,137 @@
+// Structs and enums to and from JSON (spec 10.8).
+@using sdk 1
+@runtime compiler interpreter bytecode
+
+using stdio as stdio
+using data.Json as Json
+using game.*
+
+enum Direction { UP, DOWN, LEFT, RIGHT }
+enum Layer: UInt8 { GROUND = 3, ROOF = 9 }
+
+struct Tile {
+    public json[encode, decode] Layer layer = Layer.ROOF
+    public json["c", encode, decode] UInt8[3] corners
+    public json[encode, decode] Direction? slope
+    public Int32 cached = 5
+}
+
+class Placement {
+    public json[encode, decode] String def = ""
+    public json[encode, decode] Vec2 position = Vec2(1.0, 2.0)
+    public json[encode, decode] Direction facing = Direction.DOWN
+    public json[encode, decode] Direction? next = null
+    public json[encode, decode] Vec2? target = null
+    public json[encode, decode] Vec2[] path = []
+    public json[encode, decode] Direction[] keys = []
+    public json[encode, decode] Rect area = Rect(0.0, 0.0, 16.0, 16.0)
+    public json[encode, decode] Color tint = Color.WHITE
+    public json[encode, decode] Tile tile = Tile()
+    public Placement() {}
+}
+
+class Circle {
+    public json[encode, decode] Float32 radius = 1.0
+    public Circle() {}
+}
+
+class Picky {
+    public json[encode, decode] Int64 n = 0
+    public Picky() { throw new IllegalStateException("not today") }
+}
+
+class Fussy {
+    public json[encode, decode] Picky | Int64 v = 0
+    public Fussy() {}
+}
+
+class Choice {
+    public json[encode, decode] Direction | Int64 | String way = 3
+    public json[encode, decode] Circle | Vec2[] | Boolean shape = true
+    public json[encode, decode] (Direction | Circle)? extra = null
+    public Choice() {}
+}
+
+class Strict {
+    public json[encode, decode] Direction | Circle only = Direction.UP
+    public Strict() {}
+}
+
+function void main() {
+    Placement p = new Placement()
+    stdio.println(p.toJson())
+    p.def = "slime"
+    p.position.x = 3.5
+    p.facing = Direction.LEFT
+    p.next = Direction.UP
+    p.target = Vec2(-1.0, 0.25)
+    p.path = [Vec2(1.0, 1.0), Vec2(2.0, 2.0)]
+    p.keys = [Direction.RIGHT, Direction.UP]
+    p.tile.corners[1] = 200
+    p.tile.slope = Direction.DOWN
+    p.tile.cached = 77
+    String text = p.toJson()
+    stdio.println(text)
+    Placement q = Json.decode[Placement](text)
+    stdio.println(q.toJson() == text)
+    stdio.println(f"{q.facing == Direction.LEFT} {q.next} {q.position} {q.target} {q.tile.cached} {q.tile.layer.value()}")
+
+    // the decoded value is a value of its own
+    Vec2 v = q.position
+    v.x = 100.0
+    stdio.println(q.position.x)
+
+    // missing keys keep the initial values, or zero in a struct
+    Placement r = Json.decode[Placement]("{\"position\": {\"y\": 7}, \"facing\": \"UP\"}")
+    stdio.println(f"{r.position} {r.facing} {r.area}")
+
+    // on their own and inside containers
+    stdio.println(Direction.UP.toJson() + Vec2(1.0, 2.0).toJson() + [Layer.GROUND].toJson())
+    stdio.println(Json.decode[Direction]("\"RIGHT\"").value())
+    stdio.println(Json.decode[Vec2]("{\"x\": 1, \"y\": 2}").length() > 2.2)
+    Dictionary[String, Direction] byName = Json.decode[Dictionary[String, Direction]]("{\"a\": \"LEFT\"}")
+    stdio.println(byName)
+    Dictionary[String, DTVariable] parsed = {"facing": "DOWN"}
+    stdio.println(Json.convert[Placement](&parsed).facing)
+    switch (q.facing) {
+        case Direction.LEFT: stdio.println("left")
+        default: stdio.println("other")
+    }
+
+    for (bad in ["{\"facing\": \"left\"}", "{\"facing\": 2}", "{\"facing\": null}", "{\"keys\": [\"UP\", \"\"]}", "{\"position\": [1, 2]}", "{\"position\": {\"x\": \"a\"}}", "{\"position\": null}", "{\"tint\": {\"red\": 256}}", "{\"tile\": {\"c\": [1, 2]}}"]) {
+        try {
+            Json.decode[Placement](bad)
+            stdio.println("no error")
+        } catch (IllegalArgumentException e) {
+            stdio.println(f"error: {e.getMessage()}")
+        }
+    }
+    try {
+        q.tile = Json.decode[Tile]("{\"c\": [1, 2, 3]}")
+        q.tile.corners.append(4)
+    } catch (UnsupportedOperationException e) {
+        stdio.println("still a fixed length")
+    }
+
+    // unions: the first type that fits
+    for (json in ["{\"way\": \"LEFT\", \"shape\": {\"radius\": 2.5}, \"extra\": \"UP\"}", "{\"way\": \"north\", \"shape\": [{\"x\": 1, \"y\": 2}], \"extra\": {}}", "{\"way\": 7, \"shape\": false, \"extra\": null}"]) {
+        Choice c = Json.decode[Choice](json)
+        DTVariable way = c.way.clone()
+        stdio.println(f"{c.toJson()} {way.isType(Direction)} {way.isType(String)}")
+    }
+    for (bad in ["{\"only\": \"north\"}", "{\"only\": {\"radius\": \"big\"}}", "{\"only\": null}"]) {
+        try {
+            Json.decode[Strict](bad)
+            stdio.println("no error")
+        } catch (IllegalArgumentException e) {
+            stdio.println(f"error: {e.getMessage()}")
+        }
+    }
+    // an exception of a constructor is not a mismatch
+    try {
+        Json.decode[Fussy]("{\"v\": {\"n\": 1}}")
+        stdio.println("no error")
+    } catch (IllegalStateException e) {
+        stdio.println(f"thrown: {e.getMessage()}")
+    }
+}

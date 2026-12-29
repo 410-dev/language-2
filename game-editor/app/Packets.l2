@@ -1,0 +1,77 @@
+@using sdk 1
+
+// app.Packets: takes the packets of game.world.EditorLink out of a program's output.
+
+public class Packet {
+    public String kind = ""
+    public Bytes data = new Bytes()
+    public Packet() {}
+}
+
+public class Packets {
+    // what was printed between the packets
+    public String text = ""
+    private Bytes rest = new Bytes()
+    private Bytes mark
+
+    public Packets() {
+        UInt8[] m = [0, 76, 50, 80, 75, 84, 0, 1]
+        this.mark = new Bytes(m)
+    }
+
+    public function void add(Bytes more) {
+        if (not more.isEmpty()) {
+            rest.append(more)
+        }
+    }
+
+    // the next complete packet
+    public function Packet? next() {
+        Int64 at = rest.indexOf(mark)
+        if (at < 0) {
+            // keep the end, which may be the beginning of a mark
+            if (rest.length() > 8) {
+                this.print(rest.slice(0, rest.length() - 8))
+                rest = rest.slice(rest.length() - 8, rest.length())
+            }
+            return null
+        }
+        if (at > 0) {
+            this.print(rest.slice(0, at))
+            rest = rest.slice(at, rest.length())
+        }
+        if (rest.length() < 13) {
+            return null
+        }
+        Int64 size = Int32.fromBytes(rest.slice(9, 13), "little")
+        if (rest.length() < 13 + size) {
+            return null
+        }
+        Packet p = new Packet()
+        p.kind = rest.slice(8, 9).decode()
+        p.data = rest.slice(13, 13 + size)
+        rest = rest.slice(13 + size, rest.length())
+        return p
+    }
+
+    // everything that is left, when the program has ended
+    public function void finish() {
+        this.print(rest)
+        rest = new Bytes()
+    }
+
+    private function void print(Bytes b) {
+        try {
+            text += b.decode()
+        } catch (IllegalArgumentException e) {
+            // half a character: not worth showing
+        }
+    }
+
+    // the text so far, once
+    public function String takeText() {
+        String t = text
+        text = ""
+        return t
+    }
+}

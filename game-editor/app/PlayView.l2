@@ -1,0 +1,287 @@
+@using sdk 1
+
+// app.PlayView: runs the game in its own process and shows it in the editor. A script that
+// crashes or never ends cannot harm the editor. See game.world.EditorLink for the protocol.
+
+using data.Json as Json
+using game.*
+using game.world.EditorLink
+using system.*
+using app.*
+
+public class Change {
+    public Float64 at = 0.0
+    public String text = ""
+    public Change(Float64 at, String text) {
+        this.at = at
+        this.text = text
+    }
+}
+
+public class PlayView {
+    public Project project
+    public Boolean running = false
+    public Boolean paused = false
+    // the game just ended with an error
+    public Boolean failed = false
+    // LiveState as a tree, renewed several times a second; null until it arrives
+    public Node? live
+    public Int64 liveVersion = 0
+    // when the value at a path last changed (editor time)
+    public Dictionary[String, Float64] changedAt = {}
+    public Change[] changes = []
+    private Process? process
+    private Packets packets = new Packets()
+    private Texture? picture
+    private Boolean waiting = false
+    private Boolean[] keys = Boolean.array(512, true)
+    private Boolean mouseDown = false
+    private Vec2 mouseAt = Vec2(0.0, 0.0)
+    private Int64 width = 0
+    private Int64 height = 0
+    private Boolean focused = true
+    private Float64 startedAt = 0.0
+
+    public PlayView(Project project) {
+        this.project = project
+    }
+
+    // starts the game in a world, at a place when one is given
+    public function void start(String world, Vec2? at, Float64 now) {
+        this.stop()
+        project.saveAll()
+        String[] args = ["run", "--backend", "bytecode", "main.l2", "--editor", "--world", world]
+        if (at != null) {
+            args.add("--at")
+            args.add(f"{at!.x}")
+            args.add(f"{at!.y}")
+        }
+        project.log = []
+        project.note(f"\"{world}\" 플레이 시작", 1)
+        process = Process.start(Project.command(args), project.root)
+        packets = new Packets()
+        running = true
+        paused = false
+        waiting = false
+        focused = true
+        live = null
+        picture = null
+        changedAt = {}
+        changes = []
+        width = 0
+        startedAt = now
+        keys.fill(false)
+        this.send("{\"type\":\"watch\",\"on\":true}")
+    }
+
+    public function void stop() {
+        if (process != null) {
+            process!.kill()
+            process = null
+        }
+        running = false
+        paused = false
+        live = null
+    }
+
+    private function void send(String line) {
+        if (process != null) {
+            process!.write(line + "\n")
+        }
+    }
+
+    private function void command(String type, Boolean on) {
+        this.send(f"\{\"type\":\"{type}\",\"on\":{on}}")
+    }
+
+    public function void setPaused(Boolean on) {
+        paused = on
+        this.command("pause", on)
+    }
+
+    public function void step() {
+        this.command("step", true)
+    }
+
+    // changes a value of the running game
+    public function void set(String[] path, Node value) {
+        this.send(f"\{\"type\":\"set\",\"path\":{path.toJson()},\"value\":{value.write(-1)}}")
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update(Ui ui, Rect area) {
+        if (not running) {
+            return
+        }
+        ui.busy = true
+        Process p = process!
+        packets.add(p.read())
+        for (Packet? k = packets.next(); k != null; k = packets.next()) {
+            if (k!.kind == "F") {
+                waiting = false
+                this.show(k!.data)
+            } else if (k!.kind == "S") {
+                this.takeValues(Node.parse(k!.data.decode()), ui.time)
+            }
+        }
+        project.note(packets.takeText(), 0)
+        String errors = p.readError().decode()
+        if (not errors.isEmpty()) {
+            project.note(errors, 2)
+        }
+        if (not p.isAlive() and not p.hasOutput() and not p.hasErrorOutput()) {
+            packets.finish()
+            project.note(packets.takeText(), 0)
+            Int64 code = p.wait()
+            this.stop()
+            if (code != 0) {
+                failed = true
+                project.note(f"게임이 오류로 끝났습니다 (코드 {code})", 2)
+                ui.say("게임이 오류로 끝났습니다. 콘솔을 확인하세요.", Theme.BAD)
+            }
+            return
+        }
+        Int64 w = area.width.castTo(Int64)
+        Int64 h = area.height.castTo(Int64)
+        if (w != width or h != height) {
+            width = w
+            height = h
+            this.send(f"\{\"type\":\"size\",\"x\":{w},\"y\":{h}}")
+        }
+        this.sendInput(ui, area)
+        if (not waiting) {
+            waiting = true
+            this.command("next", true)
+        }
+        ui.fill(area, Color(10, 10, 14, 255))
+        if (picture != null) {
+            Float32 pw = picture!.width().castTo(Float32)
+            Float32 ph = picture!.height().castTo(Float32)
+            ui.win.draw(picture!, Vec2(area.x + ((area.width - pw) / 2.0).floor(), area.y + ((area.height - ph) / 2.0).floor()))
+        } else {
+            ui.text("게임을 시작하는 중…", area.x + 20.0, area.y + 16.0, Theme.DIM)
+        }
+        ui.frame(area, focused ? Theme.ACCENT : Theme.BORDER)
+        if (not focused) {
+            ui.smallText("클릭하면 게임이 키를 받습니다", area.x + 10.0, area.y + area.height - 24.0, Theme.WARN)
+        }
+    }
+
+    private function void show(Bytes data) {
+        Int64 w = Int32.fromBytes(data.slice(0, 4), "little")
+        Int64 h = Int32.fromBytes(data.slice(4, 8), "little")
+        UInt8[] pixels = data.slice(8).toArray()
+        if (picture != null and picture!.width() == w and picture!.height() == h) {
+            picture!.update(pixels)
+        } else {
+            picture = Texture.fromPixels(w, h, pixels)
+            picture!.setSmooth(false)
+        }
+    }
+
+    private function void sendInput(Ui ui, Rect area) {
+        // not the click that started the game
+        if (ui.pressed and ui.time - startedAt > 0.1) {
+            focused = ui.hovers(area)
+            if (not focused) {
+                this.command("release", true)
+                keys.fill(false)
+            }
+        }
+        if (not ui.focus.isEmpty() or ui.isCovered()) {
+            focused = false
+        }
+        if (not focused) {
+            return
+        }
+        for (k in Key.values()) {
+            Int32 n = k.value()
+            // F5 to F12 and Ctrl belong to the editor
+            if (n >= 62 and n <= 69) {
+                continue
+            }
+            Boolean on = ui.input.isDown(k) and not ui.ctrl()
+            if (on != keys[n]) {
+                keys[n] = on
+                this.send(f"\{\"type\":\"key\",\"key\":{n},\"on\":{on}}")
+            }
+        }
+        Boolean pressed = ui.down and ui.hovers(area)
+        Vec2 m = ui.mouse - Vec2(area.x, area.y)
+        if (pressed != mouseDown or (ui.hovers(area) and m != mouseAt)) {
+            mouseDown = pressed
+            mouseAt = m
+            this.send(f"\{\"type\":\"mouse\",\"on\":{pressed},\"x\":{m.x},\"y\":{m.y}}")
+        }
+    }
+
+    // ------------------------------------------------------------------ values
+    private function void takeValues(Node now, Float64 time) {
+        if (live != null) {
+            this.compare(live!, now, "", "", time)
+        }
+        live = now
+        liveVersion += 1
+    }
+
+    // notes which values changed since the last time
+    private function void compare(Node a, Node b, String path, String place, Float64 time) {
+        if (a.kind != b.kind or not b.isGroup()) {
+            if (a.kind != b.kind or a.write(-1) != b.write(-1)) {
+                changedAt[path] = time
+                this.noteChange(path, place, a, b, time)
+            }
+            return
+        }
+        for (Int64 i = 0; i < b.items.length(); i += 1) {
+            String step = Form.stepName(b, i)
+            String next = path.isEmpty() ? step : path + "." + step
+            Int64 j = -1
+            if (b.kind == NodeKind.OBJECT) {
+                j = a.indexOf(b.keys[i])
+            } else {
+                for (Int64 k = 0; k < a.items.length() and j < 0; k += 1) {
+                    if (Form.stepName(a, k) == step) { j = k }
+                }
+            }
+            String named = step.startsWith("#") ? b.items[i].summary() + step : (place.isEmpty() ? "" : place)
+            if (j >= 0) {
+                this.compare(a.items[j], b.items[i], next, named, time)
+            } else {
+                changedAt[next] = time
+                this.addChange(time, f"+ {place.isEmpty() ? path : place} {step} {b.items[i].summary()}")
+            }
+        }
+        if (b.kind == NodeKind.LIST) {
+            for (Int64 k = 0; k < a.items.length(); k += 1) {
+                String step = Form.stepName(a, k)
+                Boolean kept = false
+                for (Int64 i = 0; i < b.items.length(); i += 1) {
+                    if (Form.stepName(b, i) == step) { kept = true }
+                }
+                if (not kept) {
+                    this.addChange(time, f"- {path} {step} {a.items[k].summary()}")
+                }
+            }
+        }
+    }
+
+    // positions and clocks change all the time; they are marked but not listed
+    private function void noteChange(String path, String place, Node a, Node b, Float64 time) {
+        String[] steps = path.split(".")
+        String last = steps[steps.length() - 1]
+        for (s in ["x", "y", "time", "playTime", "safeTime", "lifetime", "facing", "nextId"]) {
+            if (last == s) {
+                return
+            }
+        }
+        this.addChange(time, f"{place.isEmpty() ? path : place + " " + last}: {a.summary()} → {b.summary()}")
+    }
+
+    private function void addChange(Float64 time, String text) {
+        changes.insert(0, new Change(time - startedAt, text))
+        if (changes.length() > 200) {
+            changes.pop()
+        }
+    }
+}

@@ -22,6 +22,11 @@ public class Thread {
         return t
     }
 
+    // calls and drops `body`: what it captured is gone before the caller uses the result
+    public static function R __call[R](Function[(), R] body) {
+        return body()
+    }
+
     // runs `body` on a new thread named "Thread-<id>" and returns at once
     public static function Thread start(Function[(), void] body) {
         return Thread.__wrap(intr.threadSpawn(null, body))

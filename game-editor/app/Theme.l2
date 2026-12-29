@@ -1,0 +1,26 @@
+@using sdk 1
+
+// app.Theme: the editor's colors and sizes.
+
+using game.Color
+
+public class Theme {
+    public static Immutable Color BACK = Color(30, 32, 38, 255)
+    public static Immutable Color PANEL = Color(38, 41, 49, 255)
+    public static Immutable Color RAISED = Color(50, 54, 65, 255)
+    public static Immutable Color HOVER = Color(62, 67, 81, 255)
+    public static Immutable Color SELECTED = Color(48, 88, 148, 255)
+    public static Immutable Color ACCENT = Color(92, 156, 245, 255)
+    public static Immutable Color LINE = Color(24, 26, 31, 255)
+    public static Immutable Color BORDER = Color(72, 78, 94, 255)
+    public static Immutable Color FIELD = Color(25, 27, 32, 255)
+    public static Immutable Color TEXT = Color(224, 227, 234, 255)
+    public static Immutable Color DIM = Color(146, 152, 166, 255)
+    public static Immutable Color GOOD = Color(104, 196, 120, 255)
+    public static Immutable Color WARN = Color(236, 188, 84, 255)
+    public static Immutable Color BAD = Color(238, 100, 100, 255)
+    public static Immutable Color SHADE = Color(0, 0, 0, 120)
+
+    // one line of a list, form or menu
+    public static Immutable Float32 ROW = 24.0
+}

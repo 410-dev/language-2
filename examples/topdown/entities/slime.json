@@ -1,0 +1,48 @@
+{
+  "name": "슬라임",
+  "frames": 7,
+  "frameTime": 0.25,
+  "size": {"x": 12, "y": 8},
+  "health": 6,
+  "speed": 28,
+  "props": {"sight": 90},
+  "attacks": ["bump"],
+  "clips": {
+    "idle": {
+      "loop": true,
+      "frames": [
+        {"column": 0, "time": 0.5},
+        {"column": 1, "time": 0.5}
+      ]
+    },
+    "walk": {
+      "loop": true,
+      "frames": [
+        {"column": 0, "time": 0.25},
+        {"column": 1, "time": 0.25}
+      ]
+    },
+    "attack": {
+      "loop": false,
+      "frames": [
+        {"column": 2, "time": 0.3},
+        {"column": 3, "time": 0.15, "event": "hit"},
+        {"column": 0, "time": 0.15}
+      ]
+    },
+    "hurt": {
+      "loop": false,
+      "frames": [
+        {"column": 4, "time": 0.2}
+      ]
+    },
+    "die": {
+      "loop": false,
+      "frames": [
+        {"column": 4, "time": 0.08},
+        {"column": 5, "time": 0.12},
+        {"column": 6, "time": 0.25}
+      ]
+    }
+  }
+}

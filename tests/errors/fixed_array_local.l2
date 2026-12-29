@@ -1,0 +1,2 @@
+// error: a fixed-length array type T[n] can only be the type of a struct field
+function void main() { Int32[4] xs = [1, 2, 3, 4] }

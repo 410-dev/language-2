@@ -69,6 +69,10 @@ impl<'a> Checker<'a> {
     /// Resolves the receiver of a mutating method to a place.
     fn mut_place(&mut self, obj: &'a ast::Expr, name: &str, span: Span) -> Option<Place> {
         match self.place_of(obj) {
+            Some((_, t, _, _)) if self.shared_target(&t).is_some() => {
+                self.err(span, format!("cannot call mutating method '{}' on a Shared value; change it inside edit((*T x) -> {{ ... }})", name));
+                None
+            }
             Some((p, _, true, _)) => Some(p),
             Some((_, _, false, why)) => {
                 self.err(span, format!("cannot call mutating method '{}': {}", name, why));
@@ -173,6 +177,7 @@ impl<'a> Checker<'a> {
                 self.bargs(args, &[], 0, "clone", span)?;
                 HExpr::new(H::Builtin(Builtin::Clone, vec![recv]), rty, span)
             }
+            "copyReference" => self.copy_reference(recv, args, span)?,
             "castTo" => self.cast_expr(recv, args, span),
             "isType" => self.is_type_expr(recv, args, span),
             // JSON text of strings, numbers, Booleans, arrays and dictionaries (spec 14.5)

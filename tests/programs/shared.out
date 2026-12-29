@@ -1,0 +1,17 @@
+edited 10 100 [1, 2, 3] 3 / hero 8
+true false true false
+100
+0 1 5 1
+the shared value is being edited; it cannot be used until edit() returns
+1
+drop hero
+drop edited
+true
+root kid 1
+root0
+root2
+false
+42 43
+1
+drop held
+drop temporary

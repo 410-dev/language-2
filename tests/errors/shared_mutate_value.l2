@@ -1,0 +1,6 @@
+// error: cannot call mutating method 'add' on a Shared value
+using system.*
+function void main() {
+    Shared[Int64[]] e = new Shared[Int64[]]([1])
+    e.add(2)
+}

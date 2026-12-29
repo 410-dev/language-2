@@ -1,0 +1,27 @@
+Vec2(x=1.0, y=2.0) Vec2(x=4.0, y=2.0) false true 8.0
+Vec2(x=100.0, y=2.0) Vec2(x=1.0, y=2.0)
+Vec2(x=1.0, y=3.0)
+[Vec2(x=9.0, y=0.0), Vec2(x=1.0, y=3.0), Vec2(x=0.0, y=0.0)] Vec2(x=9.0, y=77.0)
+[Vec2(x=5.0, y=3.0), Vec2(x=-1.0, y=3.0), Vec2(x=-1.0, y=3.0)]
+Vec2(x=5.0, y=6.0) Vec2(x=0.0, y=6.0) true
+Vec2(x=0.0, y=6.0)
+Vec2(x=-1.0, y=3.0) Vec2(x=-1.0, y=0.5)
+Vec2(x=-1.0, y=0.5) true -1.0
+Tile(kind=7, facing=UP, offset=Vec2(x=0.0, y=0.0), rgba=[0, 0, 0, 0], solid=false)
+[0, 0, 0, 0] [1, 2, 3, 4] 4
+expected an array of length 4, got 2
+add on a length-immutable array
+Named(id=40)
+3.5
+UP=0:up DOWN=1:down LEFT=2:left RIGHT=3:right 
+true false true LEFT RIGHT null DOWN
+45 SPACE
+left
+default
+ball Vec2(x=1.0, y=2.0)
+door 1 false
+{UP: 11, DOWN: 2} 11
+3 uno five
+three five false
+three tres false
+5

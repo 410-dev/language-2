@@ -1,0 +1,449 @@
+@using sdk 1
+@compiler(MemoryManagement=manual)
+@runtime bytecode interpreter compiler
+
+// The image editor in its own window. Run:
+//     language-2 run --backend bytecode game-editor/ImageEditor.l2 <image.png>
+//         [--project <directory>] [--entity <id>] (an entity whose script registers the image)
+
+using stdio as stdio
+using game.*
+using io.*
+using app.*
+
+public class ImageWindow {
+    public Ui ui
+    public PixelView view = new PixelView()
+    public Boolean closing = false
+    private String next = ""
+    private Color[] used = Color.array()
+    private Float64 usedAt = -10.0
+    // the project whose definitions show the image; "" = none
+    private String project
+    private String[] entities
+    private Boolean playing = false
+    private Float32 fps = 8.0
+    private Float32 clock = 0.0
+    private Int64 dragged = -1
+    private Float32 draggedFrom = 0.0
+
+    public ImageWindow(Window win, String path, String project, String[] entities) {
+        this.ui = new Ui(win)
+        this.project = project.isEmpty() ? SheetUses.projectOf(path) : project
+        this.entities = entities
+        this.open(path)
+        if (not used.isEmpty()) { view.color = used[0] }
+    }
+
+    private function void open(String path) {
+        view.open(path)
+        playing = false
+        if (not project.isEmpty()) {
+            SheetUses uses = new SheetUses(project, path, entities)
+            if (uses.columns > 0) { view.divide(uses.columns, uses.rows) }
+        }
+        this.takeColors()
+    }
+
+    private function void takeColors() {
+        used = view.colors()
+        usedAt = ui.time
+    }
+
+    // the images of the same folder, to go through
+    private function String neighbour(Int64 step) {
+        String dir = Path.parent(view.path) ?? "."
+        String[] all = Directory.list(dir).filter((f) -> f.endsWith(".png") or f.endsWith(".bmp"))
+        Int64 i = all.indexOf(Path.fileName(view.path) ?? "")
+        return all.isEmpty() ? view.path : Path.join(dir, all[((i + step) % all.length() + all.length()) % all.length()])
+    }
+
+    private function void go(String path) {
+        if (view.isDirty()) {
+            next = path
+            ui.openDialog("next", "저장하지 않은 변경이 있습니다.", "저장하고 넘어갈까요?", ["저장", "저장하지 않음", "취소"])
+        } else {
+            entities = []
+            this.open(path)
+        }
+    }
+
+    public function void save() {
+        // PNG is the only format that is written
+        if (not view.path.endsWith(".png")) { view.path = view.path.substring(0, view.path.length() - 4) + ".png" }
+        Int64[] before = view.savedIds
+        view.save()
+        String[] changed = project.isEmpty() ? [] : new SheetUses(project, view.path, entities).update(before, view.ids)
+        ui.say("저장했습니다: " + (Path.fileName(view.path) ?? "") + (changed.isEmpty() ? "" : f". 프레임이 바뀌어 함께 고쳤습니다: {changed.join(", ")}"), Theme.GOOD)
+    }
+
+    public function void askClose() {
+        ui.openDialog("close", "저장하지 않은 변경이 있습니다.", "저장하고 닫을까요?", ["저장하고 닫기", "저장하지 않고 닫기", "취소"])
+    }
+
+    public function void update(Float32 dt) {
+        ui.begin(dt)
+        if (ui.time - usedAt > 1.5 and not ui.down) { this.takeColors() }
+        Rect bar = Rect(0.0, 0.0, ui.width, 32.0)
+        ui.fill(bar, Theme.PANEL)
+        Float32 x = 6.0
+        if (this.tool(x, "저장", false, "Ctrl+S")) { this.save() }
+        x += ui.widthOf("저장") + 4.0
+        Float32 w = ui.widthOf("실행 취소")
+        if (ui.button(Rect(x, 4.0, w, 24.0), "실행 취소", false, view.canUndo(true))) { view.undo(true) }
+        x += w + 4.0
+        if (ui.button(Rect(x, 4.0, 46.0, 24.0), "다시", false, view.canUndo(false))) { view.undo(false) }
+        x += 62.0
+        if (this.tool(x, "좌우 뒤집기", false, "프레임마다 좌우로 뒤집기 (H)")) { view.flip(true) }
+        x += ui.widthOf("좌우 뒤집기") + 4.0
+        if (this.tool(x, "상하 뒤집기", false, "V")) { view.flip(false) }
+        x += ui.widthOf("상하 뒤집기") + 4.0
+        if (this.tool(x, "90° 회전", false, "시계 방향")) {
+            if (view.frames * view.rows > 1 and view.frameWidth() != view.frameHeight()) {
+                ui.say("프레임이 정사각형일 때만 돌릴 수 있습니다.", Theme.WARN)
+            } else {
+                view.turn()
+            }
+        }
+        x += ui.widthOf("90° 회전") + 4.0
+        if (this.tool(x, "크기…", false, "캔버스 크기 바꾸기. 프레임이 있으면 프레임마다")) { ui.ask("size", view.frames * view.rows > 1 ? "프레임 하나의 새 크기 (너비 x 높이)" : "새 크기 (너비 x 높이)", f"{view.frameWidth()} x {view.frameHeight()}") }
+        x += ui.widthOf("크기…") + 16.0
+        if (this.tool(x, "< 이전", false, "폴더의 이전 이미지 (Page Up)")) { this.go(this.neighbour(-1)) }
+        x += ui.widthOf("< 이전") + 4.0
+        if (this.tool(x, "다음 >", false, "폴더의 다음 이미지 (Page Down)")) { this.go(this.neighbour(1)) }
+
+        Rect side = Rect(0.0, 32.0, 92.0, ui.height - 32.0)
+        ui.fill(side, Theme.PANEL)
+        String[] names = ["펜", "지우개", "색 복사", "채우기", "선", "사각형", "밀기"]
+        String[] tips = ["B", "E", "I, 또는 언제나 우클릭", "G", "L", "R, Shift를 누르면 속까지 채움", "M: 끌면 그림 전체가 움직이고 반대쪽으로 돌아 나옴"]
+        for (i, t in PixelTool.values().kv()) {
+            Rect r = Rect(6.0, 38.0 + i.castTo(Float32) * 30.0, 80.0, 26.0)
+            ui.tooltip(r, tips[i])
+            if (ui.button(r, names[i], view.tool == t)) { view.tool = t }
+        }
+        ui.smallText("굵기", 10.0, 256.0, Theme.DIM)
+        for (Int64 i = 0; i < 4; i += 1) {
+            if (ui.button(Rect(6.0 + i.castTo(Float32) * 20.0, 274.0, 19.0, 22.0), f"{i + 1}", view.brush == i + 1)) { view.brush = i + 1 }
+        }
+
+        Rect right = Rect(ui.width - 210.0, 32.0, 210.0, ui.height - 32.0)
+        this.colorPanel(right)
+        if (playing and view.frames > 1) {
+            clock += dt * fps
+            view.column = clock.castTo(Int64) % view.frames
+            ui.busy = true
+        }
+        view.update(ui, Rect(92.0, 32.0, ui.width - 302.0, ui.height - 32.0 - 118.0))
+        this.film(Rect(92.0, ui.height - 118.0, ui.width - 302.0, 118.0))
+        this.keys()
+        this.answers()
+        ui.end()
+        ui.win.setTitle((view.isDirty() ? "● " : "") + (Path.fileName(view.path) ?? "") + f" ({view.width} x {view.height}" + (view.frames * view.rows > 1 ? f", 프레임 {view.column + 1}/{view.frames}" : "") + ") - 이미지 편집기")
+        if (view.frames > 1) { ui.busy = true }
+    }
+
+    private function Boolean tool(Float32 x, String label, Boolean on, String tip) {
+        Rect r = Rect(x, 4.0, ui.widthOf(label), 24.0)
+        ui.tooltip(r, tip)
+        return ui.button(r, label, on)
+    }
+
+    // ------------------------------------------------------------------ the frames
+    private function void film(Rect r) {
+        ui.fill(r, Theme.PANEL)
+        Boolean many = view.frames > 1
+        Float32 x = r.x + 6.0
+        Float32 y = r.y + 4.0
+        if (this.small(x, y, playing ? "멈춤" : "▶ 재생", playing, many, "P")) { this.togglePlay() }
+        x += ui.widthOf("▶ 재생") + 3.0
+        ui.smallText("초당", x + 3.0, y + 3.0, Theme.DIM)
+        String? n = ui.field("fps", Rect(x + 32.0, y, 34.0, 24.0), f"{fps.castTo(Int64)}")
+        if (n != null and n!.matches("\\d{1,2}") and n!.parse(Int64) > 0) { fps = n!.parse(Int64).castTo(Float32) }
+        x += 74.0
+        if (this.small(x, y, "어니언 스킨", view.onion and view.single, many, "앞 프레임(빨강)과 뒤 프레임(파랑)을 비쳐 보이기 (O)")) { this.toggleOnion() }
+        x += ui.widthOf("어니언 스킨") + 3.0
+        if (this.small(x, y, view.single ? "프레임만" : "시트 전체", false, view.frames * view.rows > 1, "고른 프레임만 보거나 시트 전체 보기 (T)")) { view.setSingle(not view.single) }
+        x += ui.widthOf("시트 전체") + 10.0
+        String[] labels = ["+ 빈 것", "복제", "삭제", "←", "→"]
+        String[] tips = ["고른 프레임 뒤에 빈 프레임 넣기 (모든 방향)", "고른 프레임을 하나 더 (Ctrl+D)", "고른 프레임 삭제 (모든 방향, Delete)", "앞으로 옮기기", "뒤로 옮기기"]
+        for (i, label in labels.kv()) {
+            Boolean on = i == 0 or i == 1 or (i == 2 and many) or (i == 3 and view.column > 0) or (i == 4 and view.column < view.frames - 1)
+            if (this.small(x, y, label, false, on, tips[i])) { this.change(i) }
+            x += ui.widthOf(label) + 3.0
+        }
+        if (view.rows > 1) {
+            // one row for each direction
+            for (Int64 i = 0; i < view.rows; i += 1) {
+                String label = view.rows == 4 ? ["아래", "왼쪽", "오른쪽", "위"][i] : f"{i + 1}줄"
+                Rect q = Rect(r.x + 6.0, r.y + 33.0 + i.castTo(Float32) * 20.0, 50.0, 19.0)
+                if (q.y + q.height <= r.y + r.height and ui.button(q, label, view.row == i)) { view.row = i }
+            }
+        }
+        this.strip(Rect(r.x + (view.rows > 1 ? 62.0 : 6.0), r.y + 34.0, r.width - (view.rows > 1 ? 68.0 : 12.0), r.height - 40.0))
+    }
+
+    private function Boolean small(Float32 x, Float32 y, String label, Boolean on, Boolean enabled, String tip) {
+        Rect r = Rect(x, y, ui.widthOf(label), 24.0)
+        ui.tooltip(r, tip)
+        return ui.button(r, label, on, enabled)
+    }
+
+    // the frames of the chosen row; they can be dragged to another place
+    private function void strip(Rect r) {
+        ui.fill(r, Theme.BACK)
+        ui.clip(r)
+        Float32 side = r.height
+        Float32 most = (view.frames.castTo(Float32) * side - r.width).clamp(0.0, 1000000.0)
+        Float32 at = ui.scrolls.containsKey("film") ? ui.scrolls["film"] : 0.0
+        if (ui.hovers(r)) { at -= ui.wheel * 60.0 }
+        at = at.clamp(0.0, most)
+        ui.scrolls["film"] = at
+        Int64 over = ((ui.mouse.x - r.x + at) / side).floor().castTo(Int64).clamp(0, view.frames - 1)
+        for (Int64 i = 0; i < view.frames; i += 1) {
+            Rect q = Rect(r.x + i.castTo(Float32) * side - at, r.y, side - 3.0, r.height)
+            if (q.x + q.width < r.x or q.x > r.x + r.width) { continue }
+            Rect s = view.cell(i, view.row)
+            Float32 k = (side - 11.0) / (s.width > s.height ? s.width : s.height)
+            Rect t = Rect(q.x + (q.width - s.width * k) / 2.0, q.y + (q.height - s.height * k) / 2.0, s.width * k, s.height * k)
+            ui.fill(q, ui.hovers(q) ? Theme.HOVER : Theme.RAISED)
+            view.checks(ui, t, r)
+            view.show(ui, s, t)
+            ui.smallText(f"{i + 1}", q.x + 3.0, q.y, Theme.TEXT)
+            if (i == view.column) {
+                ui.frame(q, Theme.ACCENT)
+                ui.frame(Rect(q.x + 1.0, q.y + 1.0, q.width - 2.0, q.height - 2.0), Theme.ACCENT)
+            }
+            if (ui.hovers(q) and ui.pressed) {
+                playing = false
+                view.column = i
+                dragged = i
+                draggedFrom = ui.mouse.x
+                ui.active = "film"
+            }
+        }
+        if (ui.active == "film" and dragged >= 0) {
+            Boolean moved = (ui.mouse.x - draggedFrom).abs() > 8.0 and over != dragged
+            if (moved) { ui.fill(Rect(r.x + (over + (over > dragged ? 1 : 0)).castTo(Float32) * side - at - 3.0, r.y, 3.0, r.height), Theme.ACCENT) }
+            if (ui.released) {
+                if (moved) { this.arrange(() -> view.moveFrame(dragged, over)) }
+                dragged = -1
+            }
+        }
+        ui.unclip()
+    }
+
+    // columns can only be put together again when they are all equally wide
+    private function void arrange(Function[(), void] what) {
+        playing = false
+        if (view.width % view.frames != 0) {
+            ui.say("그림의 너비가 프레임 수로 나누어떨어지지 않습니다. 오른쪽에서 프레임 수를 고치세요.", Theme.WARN)
+            return
+        }
+        what()
+    }
+
+    private function void change(Int64 what) {
+        switch (what) {
+            case what == 0:
+                this.arrange(() -> view.addFrame(false))
+            case what == 1:
+                this.arrange(() -> view.addFrame(true))
+            case what == 2:
+                this.arrange(() -> view.removeFrame())
+            case what == 3:
+                this.arrange(() -> view.moveFrame(view.column, view.column - 1))
+            default:
+                this.arrange(() -> view.moveFrame(view.column, view.column + 1))
+        }
+    }
+
+    private function void togglePlay() {
+        playing = not playing and view.frames > 1
+        clock = view.column.castTo(Float32)
+    }
+
+    private function void toggleOnion() {
+        view.onion = not view.onion
+        if (view.onion and not view.single) { view.setSingle(true) }
+    }
+
+    private function void colorPanel(Rect r) {
+        ui.fill(r, Theme.PANEL)
+        Rect now = Rect(r.x + 10.0, r.y + 10.0, 44.0, 44.0)
+        view.checks(ui, now, now)
+        ui.fill(now, view.color)
+        ui.frame(now, Theme.BORDER)
+        Color c = view.color
+        String hex = f"#{this.hex(c.red)}{this.hex(c.green)}{this.hex(c.blue)}{c.alpha == 255 ? "" : this.hex(c.alpha)}"
+        String? typed = ui.field("hex", Rect(r.x + 64.0, r.y + 20.0, 132.0, 24.0), hex)
+        if (typed != null) {
+            String t = typed!.replace("#", "")
+            if (t.matches("[0-9a-fA-F]{6}([0-9a-fA-F]{2})?")) {
+                Bytes b = Bytes.fromHex(t)
+                view.color = Color(b[0], b[1], b[2], b.length() > 3 ? b[3] : 255)
+            } else {
+                ui.say("#RRGGBB 형식으로 쓰세요.", Theme.BAD)
+            }
+        }
+        Float32 y = r.y + 64.0
+        view.color.red = this.slider("R", y, r, c.red)
+        view.color.green = this.slider("G", y + 24.0, r, c.green)
+        view.color.blue = this.slider("B", y + 48.0, r, c.blue)
+        view.color.alpha = this.slider("A", y + 72.0, r, c.alpha)
+        y += 106.0
+        ui.smallText("이미지의 색", r.x + 10.0, y, Theme.DIM)
+        y += 20.0
+        y = this.swatches(r, y, used) + 10.0
+        ui.smallText("기본 색", r.x + 10.0, y, Theme.DIM)
+        y += 20.0
+        y = this.swatches(r, y, ImageWindow.basics()) + 14.0
+        ui.smallText("프레임 수, 줄 수", r.x + 10.0, y + 3.0, Theme.DIM)
+        ui.tooltip(Rect(r.x + 10.0, y, 100.0, 24.0), "그림을 나누는 방법. 방향별 그림은 네 줄")
+        String? n = ui.field("frames", Rect(r.x + 112.0, y, 40.0, 24.0), f"{view.frames}")
+        if (n != null and n!.matches("\\d{1,3}") and n!.parse(Int64) > 0 and n!.parse(Int64) <= view.width) {
+            if (view.ids != view.savedIds) {
+                // the definitions still have to learn which frames were added or removed
+                ui.say("프레임을 넣거나 뺐습니다. 먼저 저장하세요.", Theme.WARN)
+            } else {
+                view.divide(n!.parse(Int64), view.rows)
+            }
+        }
+        String? m = ui.field("rows", Rect(r.x + 156.0, y, 40.0, 24.0), f"{view.rows}")
+        if (m != null and m!.matches("\\d{1,3}") and m!.parse(Int64) > 0 and m!.parse(Int64) <= view.height) { view.divide(view.frames, m!.parse(Int64)) }
+        y += 34.0
+        // the picture in its real shape, animated
+        Float32 fw = view.frameWidth().castTo(Float32)
+        Float32 fh = view.frameHeight().castTo(Float32)
+        Float32 k = (120.0 / (fw > fh ? fw : fh)).clamp(0.05, 8.0)
+        Rect box = Rect(r.x + 10.0, y, fw * k, fh * k)
+        if (y + box.height < ui.height) {
+            view.checks(ui, box, box)
+            Int64 f = (ui.time * fps.castTo(Float64)).castTo(Int64) % view.frames
+            view.show(ui, view.cell(f, view.row), box)
+        }
+    }
+
+    private static function Color[] basics() {
+        return [Color(0, 0, 0, 255), Color(255, 255, 255, 255), Color(127, 127, 127, 255), Color(190, 38, 51, 255), Color(224, 111, 139, 255), Color(73, 60, 43, 255), Color(164, 100, 34, 255), Color(235, 137, 49, 255),
+            Color(247, 226, 107, 255), Color(47, 72, 78, 255), Color(68, 137, 26, 255), Color(163, 206, 39, 255), Color(27, 38, 50, 255), Color(0, 87, 132, 255), Color(49, 162, 242, 255), Color(178, 220, 239, 255)]
+    }
+
+    private function String hex(UInt8 v) {
+        return new Bytes([v]).toHex(true)
+    }
+
+    private function UInt8 slider(String name, Float32 y, Rect r, UInt8 value) {
+        ui.smallText(name, r.x + 10.0, y, Theme.DIM)
+        Rect line = Rect(r.x + 28.0, y, 136.0, 18.0)
+        ui.fill(Rect(line.x, line.y + 7.0, line.width, 4.0), Theme.FIELD)
+        Float32 at = value.castTo(Float32) / 255.0 * line.width
+        ui.fill(Rect(line.x, line.y + 7.0, at, 4.0), Theme.ACCENT)
+        ui.fill(Rect(line.x + at - 3.0, line.y + 2.0, 6.0, 14.0), Theme.TEXT)
+        ui.smallText(f"{value}", r.x + 172.0, y, Theme.TEXT)
+        if (ui.hovers(line) and ui.pressed) { ui.active = "slider " + name }
+        if (ui.active == "slider " + name) {
+            return ((ui.mouse.x - line.x) / line.width * 255.0).round().clamp(0.0, 255.0).castTo(UInt8)
+        }
+        return value
+    }
+
+    private function Float32 swatches(Rect r, Float32 y, Color[] all) {
+        for (i, c in all.kv()) {
+            Rect q = Rect(r.x + 10.0 + (i % 8).castTo(Float32) * 23.0, y + (i / 8).castTo(Float32) * 23.0, 21.0, 21.0)
+            ui.fill(q, c)
+            ui.frame(q, c == view.color ? Color.WHITE : Theme.LINE)
+            if (ui.hovers(q) and ui.pressed) { view.color = c }
+        }
+        return y + ((all.length() + 7) / 8).castTo(Float32) * 23.0
+    }
+
+    private function void keys() {
+        if (not ui.keysFree()) {
+            return
+        }
+        Input i = ui.input
+        if (ui.ctrl()) {
+            if (i.isPressed(Key.S)) { this.save() }
+            if (i.isTyped(Key.Z)) { view.undo(not ui.shift()) }
+            if (i.isTyped(Key.Y)) { view.undo(false) }
+            if (i.isPressed(Key.D)) { this.change(1) }
+            return
+        }
+        if (i.isPressed(Key.B)) { view.tool = PixelTool.PEN }
+        if (i.isPressed(Key.E)) { view.tool = PixelTool.ERASER }
+        if (i.isPressed(Key.I)) { view.tool = PixelTool.PICK }
+        if (i.isPressed(Key.G)) { view.tool = PixelTool.FILL }
+        if (i.isPressed(Key.L)) { view.tool = PixelTool.LINE }
+        if (i.isPressed(Key.R)) { view.tool = PixelTool.BOX }
+        if (i.isPressed(Key.M)) { view.tool = PixelTool.MOVE }
+        if (i.isPressed(Key.H)) { view.flip(true) }
+        if (i.isPressed(Key.V)) { view.flip(false) }
+        if (i.isTyped(Key.LEFT)) { view.shift(-1, 0) }
+        if (i.isTyped(Key.RIGHT)) { view.shift(1, 0) }
+        if (i.isTyped(Key.UP)) { view.shift(0, -1) }
+        if (i.isTyped(Key.DOWN)) { view.shift(0, 1) }
+        if (i.isPressed(Key.P)) { this.togglePlay() }
+        if (i.isPressed(Key.O)) { this.toggleOnion() }
+        if (i.isPressed(Key.T) and view.frames * view.rows > 1) { view.setSingle(not view.single) }
+        if (i.isTyped(Key.COMMA) or i.isTyped(Key.PERIOD)) {
+            playing = false
+            view.column = (view.column + (i.isTyped(Key.COMMA) ? view.frames - 1 : 1)) % view.frames
+        }
+        if (i.isPressed(Key.DELETE) and view.frames > 1) { this.change(2) }
+        if (i.isPressed(Key.PAGE_UP)) { this.go(this.neighbour(-1)) }
+        if (i.isPressed(Key.PAGE_DOWN)) { this.go(this.neighbour(1)) }
+    }
+
+    private function void answers() {
+        String? size = ui.answer("size")
+        if (size != null) {
+            String[] n = size!.replace(" ", "").split("x")
+            if (n.length() == 2 and n[0].matches("\\d{1,4}") and n[1].matches("\\d{1,4}") and n[0].parse(Int64) > 0 and n[1].parse(Int64) > 0 and n[0].parse(Int64) * view.frames <= 4096 and n[1].parse(Int64) * view.rows <= 4096) {
+                view.resize(n[0].parse(Int64), n[1].parse(Int64))
+            } else {
+                ui.say("\"32 x 16\"처럼 쓰세요 (시트 전체로 최대 4096).", Theme.BAD)
+            }
+        }
+        Int64 d = ui.decided("next")
+        if (d == 0) { this.save() }
+        if (d == 0 or d == 1) {
+            entities = []
+            this.open(next)
+        }
+        Int64 c = ui.decided("close")
+        if (c == 0) { this.save() }
+        if (c == 0 or c == 1) { closing = true }
+    }
+}
+
+function void main(String[] args) {
+    if (args.isEmpty() or not Path.isFile(args[0])) {
+        stdio.println("usage: ImageEditor.l2 <image.png>")
+        return
+    }
+    Replay? replay = null
+    String project = ""
+    String[] entities = []
+    for (Int64 i = 0; i + 1 < args.length(); i += 1) {
+        if (args[i] == "--replay") { replay = new Replay(args[i + 1]) }
+        if (args[i] == "--project") { project = Path.normalize(Path.absolute(args[i + 1])) }
+        if (args[i] == "--entity") { entities.add(args[i + 1]) }
+    }
+    Window win = new Window("이미지 편집기", 1040, 760, true)
+    win.setMinimumSize(980, 560)
+    ImageWindow w = new ImageWindow(win, Path.normalize(Path.absolute(args[0])), project, entities)
+    for (;;) {
+        if (not w.ui.busy and replay == null) { win.waitForInput(100) }
+        Float32 dt = win.beginFrame()
+        if (not win.isOpen()) {
+            if (not w.view.isDirty() or w.closing) { break }
+            win.keepOpen()
+            w.askClose()
+        }
+        if (replay != null and not replay!.feed(win.input())) { break }
+        w.update(dt)
+        if (replay != null) { replay!.picture(win) }
+        win.endFrame()
+        if (w.closing) { break }
+    }
+}

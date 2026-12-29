@@ -488,7 +488,7 @@ fn root_local(e: &Expr) -> Option<LocalId> {
         ExprKind::Field(o, _) | ExprKind::Deref(o) | ExprKind::Convert(o) | ExprKind::Unwrap(o) => root_local(o),
         ExprKind::RefMut(p) => place_root(p),
         ExprKind::Call(_, args) | ExprKind::CallVirtual(_, args) if matches!(e.ty, Type::Ref(..)) => args.first().and_then(root_local),
-        ExprKind::Builtin(l2_runtime::Builtin::ArrAt | l2_runtime::Builtin::ArrFirst | l2_runtime::Builtin::ArrLast | l2_runtime::Builtin::DictGet, args) => {
+        ExprKind::Builtin(l2_runtime::Builtin::ArrAt | l2_runtime::Builtin::ArrFirst | l2_runtime::Builtin::ArrLast | l2_runtime::Builtin::DictGet | l2_runtime::Builtin::SharedGet, args) => {
             args.first().and_then(root_local)
         }
         _ => None,

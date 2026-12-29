@@ -1,0 +1,592 @@
+@using sdk 1
+
+// app.MapView: shows a world and edits its blocks, entities, items and triggers with the mouse.
+
+using data.Json as Json
+using game.*
+using game.world.*
+using app.*
+
+public enum Tool { SELECT, BRUSH, AREA, FILL, ERASE, PICK, SOLID, TRIGGER }
+
+public class MapView {
+    public App app
+    public String world = ""
+    public Tool tool = Tool.SELECT
+    public Int64 layer = 0
+    public Boolean grid = true
+    // what the brush paints: "blocks/grass", "entities/slime", "items/potion"
+    public String stamp = ""
+    public Renderer renderer
+    public Camera camera = Camera(Vec2(0.0, 0.0), 2.0, Rect(0.0, 0.0, 100.0, 100.0))
+    private Boolean drawing = false
+    private Vec2 dragFrom = Vec2(0.0, 0.0)
+    private Boolean dragging = false
+    private Vec2 grabbed = Vec2(0.0, 0.0)
+    private Boolean moved = false
+    private Boolean resizing = false
+    private Boolean panning = false
+    private Int64 lastX = -1
+    private Int64 lastY = -1
+    private String shownWorld = ""
+
+    public MapView(App app) {
+        this.app = app
+        this.renderer = new Renderer(new Images(app.project.root), app.project.info.tileSize)
+    }
+
+    public function Boolean hasWorld() {
+        return app.project.worlds.containsKey(world)
+    }
+
+    public function WorldDef map() {
+        return app.project.worlds[world]
+    }
+
+    public function void open(String name) {
+        world = name
+        renderer.refresh()
+        Float32 t = renderer.tileSize.castTo(Float32)
+        camera.center = this.hasWorld() ? this.map().playerStart : Vec2(0.0, 0.0)
+        layer = 0
+    }
+
+    // goes to the layer on which a block is used most; a new block with transparent places goes
+    // above the ground
+    public function void chooseLayer(String block) {
+        if (not this.hasWorld()) {
+            return
+        }
+        WorldDef m = this.map()
+        Int32 at = (m.palette.indexOf(block) + 1).castTo(Int32)
+        Int64 best = 0
+        for (Int64 l = 0; l < m.layers.length() and at > 0; l += 1) {
+            Int64 n = m.layers[l].tiles.count((t) -> t == at)
+            if (n > best) {
+                best = n
+                layer = l
+            }
+        }
+        if (best == 0 and m.layers.length() > 1 and app.project.defs.blocks.containsKey(block)) {
+            UInt8[] px = renderer.images.get(app.project.defs.blocks[block].texture).pixels()
+            Boolean clear = false
+            for (Int64 i = 3; i < px.length() and not clear; i += 4) { clear = px[i] < 200 }
+            layer = clear ? 1 : 0
+        }
+    }
+
+    public function void lookAt(Vec2 p) {
+        camera.center = p
+    }
+
+    // ------------------------------------------------------------------ changes
+    private function void change(String what, String group) {
+        app.project.change("worlds/" + world, what, group)
+    }
+
+    private function Int64 cellOf(Float32 pixels) {
+        return (pixels / renderer.tileSize.castTo(Float32)).floor().castTo(Int64)
+    }
+
+    private function void setBlock(Ui ui, Int64 x, Int64 y, String block) {
+        WorldDef m = this.map()
+        if (m.contains(x, y) and m.blockAt(layer, x, y) != block) {
+            this.change(block.isEmpty() ? "블록 지우기" : "블록 칠하기", "paint")
+            m.setBlock(layer, x, y, block)
+            renderer.updateCell(ui.win, m, app.project.defs, x, y)
+        }
+    }
+
+    // the straight line between two cells, so that fast strokes have no holes
+    private function void stroke(Ui ui, Int64 x, Int64 y, String block) {
+        if (lastX < 0) {
+            lastX = x
+            lastY = y
+        }
+        Int64 dx = (x - lastX).abs()
+        Int64 dy = (y - lastY).abs()
+        Int64 n = dx > dy ? dx : dy
+        for (Int64 i = 0; i <= n; i += 1) {
+            this.setBlock(ui, n == 0 ? x : lastX + (x - lastX) * i / n, n == 0 ? y : lastY + (y - lastY) * i / n, block)
+        }
+        lastX = x
+        lastY = y
+    }
+
+    private function void flood(Ui ui, Int64 x, Int64 y, String block) {
+        WorldDef m = this.map()
+        String old = m.blockAt(layer, x, y)
+        if (not m.contains(x, y) or old == block) {
+            return
+        }
+        this.change("채우기", "")
+        Int64[] open = [y * m.width + x]
+        m.setBlock(layer, x, y, block)
+        for (; not open.isEmpty();) {
+            Int64 c = open.pop()
+            Int64 cx = c % m.width
+            Int64 cy = c / m.width
+            for (Int64 i = 0; i < 4; i += 1) {
+                Int64 nx = cx + (i == 0 ? 1 : (i == 1 ? -1 : 0))
+                Int64 ny = cy + (i == 2 ? 1 : (i == 3 ? -1 : 0))
+                if (m.contains(nx, ny) and m.blockAt(layer, nx, ny) == old) {
+                    m.setBlock(layer, nx, ny, block)
+                    open.add(ny * m.width + nx)
+                }
+            }
+        }
+        renderer.refresh()
+    }
+
+    // half blocks, or freely with Alt
+    private function Vec2 snap(Ui ui, Vec2 p) {
+        if (ui.input.isDown(Key.LEFT_ALT)) {
+            return Vec2(p.x.round(), p.y.round())
+        }
+        Float32 h = renderer.tileSize.castTo(Float32) / 2.0
+        return Vec2((p.x / h).round() * h, (p.y / h).round() * h)
+    }
+
+    private function void place(Ui ui, Vec2 p) {
+        WorldDef m = this.map()
+        String id = stamp.split("/")[1]
+        this.change("배치", "")
+        if (stamp.startsWith("entities/")) {
+            Placement e = new Placement()
+            e.id = m.takeId()
+            e.entity = id
+            e.position = this.snap(ui, p)
+            m.entities.add(e)
+            app.select(Selection.inWorld("placement", world, e.id))
+        } else {
+            ItemPlacement i = new ItemPlacement()
+            i.id = m.takeId()
+            i.item = id
+            i.position = this.snap(ui, p)
+            m.items.add(i)
+            app.select(Selection.inWorld("drop", world, i.id))
+        }
+    }
+
+    // ------------------------------------------------------------------ things in the world
+    public function Rect entityArea(Placement e) {
+        Definitions d = app.project.defs
+        Vec2 size = d.entities.containsKey(e.entity) ? d.entities[e.entity].size : Vec2(12.0, 10.0)
+        return renderer.spriteArea(d, e.entity, e.position, size)
+    }
+
+    // the thing at a place of the world, the topmost first
+    private function Selection pick(Vec2 p) {
+        WorldDef m = this.map()
+        for (Int64 i = m.entities.length() - 1; i >= 0; i -= 1) {
+            if (this.entityArea(m.entities[i]).contains(p)) {
+                return Selection.inWorld("placement", world, m.entities[i].id)
+            }
+        }
+        for (Int64 i = m.items.length() - 1; i >= 0; i -= 1) {
+            Vec2 q = m.items[i].position
+            if (Rect(q.x - 7.0, q.y - 7.0, 14.0, 14.0).contains(p)) {
+                return Selection.inWorld("drop", world, m.items[i].id)
+            }
+        }
+        Vec2 s = m.playerStart
+        if (Rect(s.x - 8.0, s.y - 12.0, 16.0, 18.0).contains(p)) {
+            return Selection.inWorld("start", world, 0)
+        }
+        Int64 x = this.cellOf(p.x)
+        Int64 y = this.cellOf(p.y)
+        for (Int64 l = 0; l < m.layers.length(); l += 1) {
+            String b = m.blockAt(l, x, y)
+            if (m.dataAt(x, y) >= 0 or (app.project.defs.blocks.containsKey(b) and app.project.defs.blocks[b].container)) {
+                return Selection.cell(world, x, y)
+            }
+        }
+        for (Int64 i = m.triggers.length() - 1; i >= 0; i -= 1) {
+            if (m.triggers[i].area.contains(p)) {
+                return Selection.inWorld("trigger", world, m.triggers[i].id)
+            }
+        }
+        return Selection.definition("worlds", world)
+    }
+
+    public function Vec2 positionOf(Selection s) {
+        WorldDef m = this.map()
+        if (s.kind == "placement") {
+            Int64 i = m.entities.findIndex((e) -> e.id == s.n)
+            return i < 0 ? camera.center : m.entities[i].position
+        }
+        if (s.kind == "drop") {
+            Int64 i = m.items.findIndex((e) -> e.id == s.n)
+            return i < 0 ? camera.center : m.items[i].position
+        }
+        if (s.kind == "trigger") {
+            Int64 i = m.triggers.findIndex((e) -> e.id == s.n)
+            return i < 0 ? camera.center : Vec2(m.triggers[i].area.x, m.triggers[i].area.y)
+        }
+        if (s.kind == "cell") {
+            Float32 t = renderer.tileSize.castTo(Float32)
+            return Vec2((s.x.castTo(Float32) + 0.5) * t, (s.y.castTo(Float32) + 0.5) * t)
+        }
+        return m.playerStart
+    }
+
+    private function void moveTo(Selection s, Vec2 p) {
+        WorldDef m = this.map()
+        if (s.kind == "placement") {
+            m.entities[m.entities.findIndex((e) -> e.id == s.n)].position = p
+        } else if (s.kind == "drop") {
+            m.items[m.items.findIndex((e) -> e.id == s.n)].position = p
+        } else if (s.kind == "trigger") {
+            m.triggers[m.triggers.findIndex((e) -> e.id == s.n)].area.x = p.x
+            m.triggers[m.triggers.findIndex((e) -> e.id == s.n)].area.y = p.y
+        } else if (s.kind == "start") {
+            m.playerStart = p
+        }
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update(Ui ui, Rect area) {
+        if (not this.hasWorld()) {
+            ui.fill(area, Theme.BACK)
+            ui.text("월드가 없습니다. 아래 객체 탭에서 월드를 만드세요.", area.x + 20.0, area.y + 16.0, Theme.DIM)
+            return
+        }
+        if (app.project.worldChanged or shownWorld != world) {
+            app.project.worldChanged = false
+            shownWorld = world
+            renderer.refresh()
+        }
+        renderer.tileSize = app.project.info.tileSize
+        WorldDef m = this.map()
+        camera.view = area
+        this.navigate(ui, area)
+        ui.clip(area)
+        this.draw(ui, area, m)
+        this.useTool(ui, area, m)
+        ui.unclip()
+        ui.frame(area, Theme.BORDER)
+    }
+
+    private function void navigate(Ui ui, Rect area) {
+        if (ui.hovers(area) and ui.wheel != 0.0) {
+            Vec2 before = camera.toWorld(ui.mouse)
+            Float32[] steps = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
+            Int64 at = 0
+            for (Int64 i = 0; i < steps.length(); i += 1) {
+                if (steps[i] <= camera.zoom + 0.01) { at = i }
+            }
+            camera.zoom = steps[(at + (ui.wheel > 0.0 ? 1 : -1)).clamp(0, steps.length() - 1)]
+            Vec2 after = camera.toWorld(ui.mouse)
+            camera.center = camera.center + before - after
+        }
+        Boolean space = ui.keysFree() and ui.input.isDown(Key.SPACE)
+        if (ui.hovers(area) and (ui.middleDown or (space and ui.pressed))) {
+            panning = true
+        }
+        if (not ui.down and not ui.middleDown) {
+            panning = false
+        }
+        if (panning) {
+            camera.center = camera.center - ui.input.mouseMovement() / camera.zoom
+            ui.setCursor(Cursor.MOVE)
+        }
+        if (ui.keysFree() and not ui.ctrl()) {
+            Float32 s = 500.0 * ui.dt / camera.zoom
+            if (ui.input.isDown(Key.LEFT)) { camera.center.x -= s }
+            if (ui.input.isDown(Key.RIGHT)) { camera.center.x += s }
+            if (ui.input.isDown(Key.UP)) { camera.center.y -= s }
+            if (ui.input.isDown(Key.DOWN)) { camera.center.y += s }
+            if (ui.input.isDown(Key.LEFT) or ui.input.isDown(Key.RIGHT) or ui.input.isDown(Key.UP) or ui.input.isDown(Key.DOWN)) { ui.busy = true }
+        }
+    }
+
+    private function void draw(Ui ui, Rect area, WorldDef m) {
+        Definitions defs = app.project.defs
+        Float32 t = renderer.tileSize.castTo(Float32)
+        ui.fill(area, Color(18, 19, 23, 255))
+        Rect all = camera.rectToScreen(Rect(0.0, 0.0, m.width.castTo(Float32) * t, m.height.castTo(Float32) * t))
+        ui.fill(all, m.background)
+        renderer.drawBlocks(ui.win, m, defs, false, camera)
+        for (i in m.items) {
+            renderer.drawItem(ui.win, defs, i.item, camera.rectToScreen(Rect(i.position.x - 6.0, i.position.y - 6.0, 12.0, 12.0)))
+        }
+        for (e in m.entities) {
+            renderer.drawEntity(ui.win, defs, e.entity, e.facing, 0, camera.rectToScreen(this.entityArea(e)), Color.WHITE)
+        }
+        // the roof would hide what is below it while one works on the other layers
+        if (layer < m.layers.length() and (m.layers[layer].above or tool == Tool.SELECT)) {
+            renderer.drawBlocks(ui.win, m, defs, true, camera)
+        }
+        if (grid and camera.zoom >= 1.0) {
+            Color c = Color(255, 255, 255, 22)
+            for (Int64 x = 0; x <= m.width; x += 1) {
+                Float32 sx = all.x + x.castTo(Float32) * t * camera.zoom
+                if (sx >= area.x and sx <= area.x + area.width) { ui.fill(Rect(sx, all.y, 1.0, all.height), c) }
+            }
+            for (Int64 y = 0; y <= m.height; y += 1) {
+                Float32 sy = all.y + y.castTo(Float32) * t * camera.zoom
+                if (sy >= area.y and sy <= area.y + area.height) { ui.fill(Rect(all.x, sy, all.width, 1.0), c) }
+            }
+        }
+        if (tool == Tool.SOLID) {
+            Rect[] solid = Rect.array()
+            Rect[] free = Rect.array()
+            for (Int64 y = 0; y < m.height; y += 1) {
+                for (Int64 x = 0; x < m.width; x += 1) {
+                    Int64 c = m.collision[y * m.width + x].castTo(Int64)
+                    if (c != 0) {
+                        Rect r = camera.rectToScreen(Rect(x.castTo(Float32) * t, y.castTo(Float32) * t, t, t))
+                        if (c == 1) { solid.add(r) } else { free.add(r) }
+                    }
+                }
+            }
+            ui.win.fillRects(solid, Color(230, 60, 60, 110))
+            ui.win.fillRects(free, Color(70, 200, 110, 110))
+        }
+        for (tr in m.triggers) {
+            if (tr.area.width > 0.0) {
+                Rect r = camera.rectToScreen(tr.area)
+                ui.fill(r, Color(240, 190, 60, 36))
+                ui.frame(r, Theme.WARN)
+                ui.smallText(ui.fit(ui.small, tr.label.isEmpty() ? tr.event.name() : tr.label, r.width.clamp(60.0, 400.0)), r.x + 3.0, r.y + 1.0, Theme.WARN)
+            }
+        }
+        Vec2 s = camera.toScreen(m.playerStart)
+        ui.fill(Rect(s.x - 1.0, s.y - 11.0 * camera.zoom, 2.0, 11.0 * camera.zoom), Color.WHITE)
+        ui.fill(Rect(s.x, s.y - 11.0 * camera.zoom, 8.0 * camera.zoom, 5.0 * camera.zoom), Theme.ACCENT)
+        for (b in m.blocks) {
+            if (not b.items.isEmpty()) {
+                Rect r = camera.rectToScreen(Rect(b.x.castTo(Float32) * t, b.y.castTo(Float32) * t, t, t))
+                ui.fill(Rect(r.x + r.width - 7.0, r.y + 2.0, 5.0, 5.0), Theme.GOOD)
+            }
+        }
+        this.drawSelection(ui, m)
+    }
+
+    private function void drawSelection(Ui ui, WorldDef m) {
+        Selection s = app.selection
+        if (s.kind == "stack") {
+            s = s.holder!
+        }
+        if (s.world != world) {
+            return
+        }
+        Float32 t = renderer.tileSize.castTo(Float32)
+        Rect r = Rect(0.0, 0.0, 0.0, 0.0)
+        if (s.kind == "placement") {
+            Int64 i = m.entities.findIndex((e) -> e.id == s.n)
+            if (i >= 0) { r = this.entityArea(m.entities[i]) }
+        } else if (s.kind == "drop") {
+            Vec2 p = this.positionOf(s)
+            r = Rect(p.x - 7.0, p.y - 7.0, 14.0, 14.0)
+        } else if (s.kind == "trigger") {
+            Int64 i = m.triggers.findIndex((e) -> e.id == s.n)
+            if (i >= 0) { r = m.triggers[i].area }
+        } else if (s.kind == "cell") {
+            r = Rect(s.x.castTo(Float32) * t, s.y.castTo(Float32) * t, t, t)
+        } else if (s.kind == "start") {
+            r = Rect(m.playerStart.x - 8.0, m.playerStart.y - 12.0, 16.0, 18.0)
+        }
+        if (r.width > 0.0) {
+            Rect q = camera.rectToScreen(r)
+            ui.frame(q, Color.WHITE)
+            ui.frame(Rect(q.x - 1.0, q.y - 1.0, q.width + 2.0, q.height + 2.0), Theme.ACCENT)
+            if (s.kind == "trigger") {
+                ui.fill(Rect(q.x + q.width - 5.0, q.y + q.height - 5.0, 8.0, 8.0), Color.WHITE)
+            }
+        }
+    }
+
+    private function void useTool(Ui ui, Rect area, WorldDef m) {
+        Vec2 p = camera.toWorld(ui.mouse)
+        Int64 x = this.cellOf(p.x)
+        Int64 y = this.cellOf(p.y)
+        Float32 t = renderer.tileSize.castTo(Float32)
+        Boolean over = ui.hovers(area) and not panning
+        Boolean pressed = over and ui.pressed and not ui.input.isDown(Key.SPACE)
+        Boolean blocks = stamp.startsWith("blocks/")
+        // something dragged here from the browser
+        if (over and ui.released and ui.carried.startsWith("def:")) {
+            stamp = ui.carried.substring(4, ui.carried.length())
+            ui.carried = ""
+            if (stamp.startsWith("blocks/")) {
+                this.setBlock(ui, x, y, stamp.split("/")[1])
+                app.project.endGroup()
+                tool = Tool.BRUSH
+            } else if (not stamp.startsWith("worlds/")) {
+                this.place(ui, p)
+            }
+            return
+        }
+        if (over and tool != Tool.SELECT and tool != Tool.TRIGGER) {
+            Rect cell = camera.rectToScreen(Rect(x.castTo(Float32) * t, y.castTo(Float32) * t, t, t))
+            if (tool == Tool.BRUSH and blocks and m.contains(x, y)) {
+                renderer.drawBlock(ui.win, app.project.defs, stamp.split("/")[1], cell)
+            }
+            if (tool == Tool.BRUSH and not blocks and not stamp.isEmpty()) {
+                Vec2 q = camera.toScreen(this.snap(ui, p))
+                ui.frame(Rect(q.x - 8.0, q.y - 8.0, 16.0, 16.0), Color.WHITE)
+            } else {
+                ui.frame(cell, Color.WHITE)
+            }
+        }
+        if (over) {
+            app.status = f"{x}, {y}   {m.blockAt(layer, x, y)}"
+        }
+        if (not ui.down) {
+            lastX = -1
+        }
+        switch (tool) {
+            case Tool.BRUSH:
+                if (stamp.isEmpty()) {
+                    if (pressed) { ui.say("칠할 블록, 엔티티, 아이템을 아래 객체 탭이나 왼쪽 팔레트에서 고르세요.", Theme.WARN) }
+                } else if (blocks) {
+                    if (pressed) { drawing = true }
+                    if (drawing and ui.down and over) { this.stroke(ui, x, y, stamp.split("/")[1]) }
+                } else if (pressed) {
+                    this.place(ui, p)
+                }
+            case Tool.ERASE:
+                if (pressed) { drawing = true }
+                if (drawing and ui.down and over) { this.stroke(ui, x, y, "") }
+            case Tool.SOLID:
+                if (pressed) {
+                    drawing = true
+                    // the first cell decides what the stroke does: as the block, solid, free
+                    solidValue = m.contains(x, y) ? ((m.collision[y * m.width + x].castTo(Int64) + 1) % 3).castTo(UInt8) : 0
+                }
+                if (drawing and ui.down and over and m.contains(x, y) and m.collision[y * m.width + x] != solidValue) {
+                    this.change("충돌 바꾸기", "paint")
+                    m.collision[y * m.width + x] = solidValue
+                }
+            case Tool.FILL:
+                if (pressed and blocks) { this.flood(ui, x, y, stamp.split("/")[1]) }
+            case Tool.PICK:
+                if (pressed) {
+                    for (Int64 l = m.layers.length() - 1; l >= 0; l -= 1) {
+                        String b = m.blockAt(l, x, y)
+                        if (not b.isEmpty()) {
+                            stamp = "blocks/" + b
+                            layer = l
+                            tool = Tool.BRUSH
+                            break
+                        }
+                    }
+                }
+            case Tool.AREA:
+                this.dragArea(ui, over, pressed, p, m)
+            case Tool.TRIGGER:
+                this.dragArea(ui, over, pressed, p, m)
+            case Tool.SELECT:
+                this.selectAndMove(ui, over, pressed, p, m)
+        }
+        if (not ui.down and drawing) {
+            drawing = false
+            app.project.endGroup()
+        }
+    }
+
+    private UInt8 solidValue = 0
+
+    // whole blocks between the start of the drag and the mouse
+    private function Rect cells(Vec2 a, Vec2 b) {
+        Float32 t = renderer.tileSize.castTo(Float32)
+        Float32 x0 = ((a.x < b.x ? a.x : b.x) / t).floor()
+        Float32 y0 = ((a.y < b.y ? a.y : b.y) / t).floor()
+        Float32 x1 = ((a.x < b.x ? b.x : a.x) / t).floor() + 1.0
+        Float32 y1 = ((a.y < b.y ? b.y : a.y) / t).floor() + 1.0
+        return Rect(x0 * t, y0 * t, (x1 - x0) * t, (y1 - y0) * t)
+    }
+
+    private function void dragArea(Ui ui, Boolean over, Boolean pressed, Vec2 p, WorldDef m) {
+        if (pressed) {
+            dragging = true
+            dragFrom = p
+        }
+        if (not dragging) {
+            return
+        }
+        Rect r = this.cells(dragFrom, p)
+        ui.fill(camera.rectToScreen(r), Color(120, 170, 250, 60))
+        ui.frame(camera.rectToScreen(r), Theme.ACCENT)
+        if (ui.down) {
+            return
+        }
+        dragging = false
+        if (tool == Tool.TRIGGER) {
+            this.change("트리거 만들기", "")
+            Trigger tr = new Trigger()
+            tr.id = m.takeId()
+            tr.label = f"트리거 {tr.id}"
+            tr.area = r
+            m.triggers.add(tr)
+            app.select(Selection.inWorld("trigger", world, tr.id))
+            tool = Tool.SELECT
+        } else if (stamp.startsWith("blocks/")) {
+            String b = ui.shift() ? "" : stamp.split("/")[1]
+            for (Int64 y = this.cellOf(r.y); y < this.cellOf(r.y + r.height); y += 1) {
+                for (Int64 x = this.cellOf(r.x); x < this.cellOf(r.x + r.width); x += 1) {
+                    this.setBlock(ui, x, y, b)
+                }
+            }
+            app.project.endGroup()
+        }
+    }
+
+    private function void selectAndMove(Ui ui, Boolean over, Boolean pressed, Vec2 p, WorldDef m) {
+        if (pressed) {
+            // the corner of a selected trigger changes its size
+            Selection s = app.selection
+            Int64 i = s.kind == "trigger" and s.world == world ? m.triggers.findIndex((e) -> e.id == s.n) : -1
+            if (i >= 0) {
+                Rect r = camera.rectToScreen(m.triggers[i].area)
+                if (Rect(r.x + r.width - 8.0, r.y + r.height - 8.0, 14.0, 14.0).contains(ui.mouse)) {
+                    resizing = true
+                    moved = false
+                    return
+                }
+            }
+            Selection found = this.pick(p)
+            app.select(found)
+            if (found.kind != "cell" and found.kind != "worlds") {
+                dragging = true
+                moved = false
+                grabbed = this.positionOf(found) - p
+            }
+            if (ui.doubleClicked) {
+                app.openSelection(found)
+            }
+        }
+        if (resizing) {
+            Int64 i = m.triggers.findIndex((e) -> e.id == app.selection.n)
+            Rect r = m.triggers[i].area
+            Vec2 end = this.snap(ui, p)
+            Float32 w = (end.x - r.x).clamp(4.0, 100000.0)
+            Float32 h = (end.y - r.y).clamp(4.0, 100000.0)
+            if (w != r.width or h != r.height) {
+                this.change("트리거 크기", "resize")
+                m.triggers[i].area.width = w
+                m.triggers[i].area.height = h
+            }
+            if (not ui.down) {
+                resizing = false
+                app.project.endGroup()
+            }
+            return
+        }
+        if (dragging) {
+            Vec2 to = this.snap(ui, p + grabbed)
+            Vec2 now = this.positionOf(app.selection)
+            // a click alone does not move anything
+            if (to != now and (moved or ui.mouse.distanceTo(camera.toScreen(now - grabbed)) > 4.0)) {
+                this.change("옮기기", "move")
+                this.moveTo(app.selection, to)
+                moved = true
+            }
+            if (not ui.down) {
+                dragging = false
+                app.project.endGroup()
+            }
+        }
+    }
+}

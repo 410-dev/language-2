@@ -1,0 +1,146 @@
+@using sdk 1
+// Attacks, projectiles, effects and clips of the engine, without a window
+// (crates/l2/tests/programs.rs).
+@runtime compiler interpreter bytecode
+using stdio as stdio
+using game.*
+using game.world.*
+using io.*
+
+public class Hero extends EntityScript {
+    @Override
+    public function void update(*World world, *Entity self, Float32 dt) {
+        world.move(self, world.moveInput() * (self.speed * dt))
+        if (world.isPressed(Key.SPACE)) { stdio.println(f"attack {world.attackOf(self)}: {world.attack(self, world.attackOf(self))}") }
+        if (world.isPressed(Key.V)) { self.play("wave") }
+    }
+    @Override
+    public function void hit(*World world, *Entity self, Int64 target, &String attack) { stdio.println(f"hero hit {target} with {attack}") }
+    @Override
+    public function void animationEvent(*World world, *Entity self, &String event) { stdio.println(f"event {event} of {self.shown}") }
+}
+public class Blob extends EntityScript {
+    @Override
+    public function void damaged(*World world, *Entity self, Int64 amount, Int64 by) { stdio.println(f"blob {self.id} -{amount} by {by}, {self.health} left, clip {self.clip}") }
+    @Override
+    public function void died(*World world, *Entity self, Int64 by) { stdio.println(f"blob {self.id} died by {by}") }
+}
+
+function void write(&String root, &String name, String text) { File.writeText(Path.join(root, name), text) }
+
+function void place(*WorldDef w, &String entity, Float32 x, Float32 y) {
+    Placement p = new Placement()
+    p.id = w.takeId()
+    p.entity = entity.clone()
+    p.position = Vec2(x, y)
+    w.entities.add(p)
+}
+
+function void press(*Game g, Key key, Int64 steps) {
+    g.current().controls.set(key.value(), true)
+    g.step(0.02)
+    g.current().controls.release()
+    for (Int64 i = 1; i < steps; i += 1) { g.step(0.02) }
+}
+
+function void run(*Game g, Int64 steps) {
+    for (Int64 i = 0; i < steps; i += 1) { g.step(0.02) }
+}
+
+function void main(String[] args) {
+    String root = args[0].clone()
+    for (d in ["entities", "items", "blocks", "attacks", "effects", "worlds"]) { Directory.create(Path.join(root, d), true) }
+    write(root, "project.json", "{\"startWorld\": \"a\", \"player\": \"hero\"}")
+    write(root, "entities/hero.json", "{\"health\": 20, \"speed\": 100, \"power\": 1, \"attacks\": [\"punch\"], \"items\": [{\"item\": \"sword\"}, {\"item\": \"bow\"}, {\"item\": \"arrow\", \"count\": 2}], \"clips\": {\"idle\": {\"frames\": [{\"column\": 0, \"time\": 0.5}]}, \"attack\": {\"loop\": false, \"frames\": [{\"column\": 1, \"time\": 0.1}, {\"column\": 2, \"time\": 0.1, \"event\": \"hit\"}]}, \"wave\": {\"loop\": false, \"frames\": [{\"time\": 0.1}, {\"time\": 0.1, \"event\": \"hello\"}]}}}")
+    write(root, "entities/blob.json", "{\"health\": 12, \"defense\": 1, \"safeTime\": 0.1, \"attacks\": [\"spit\"], \"clips\": {\"hurt\": {\"loop\": false, \"frames\": [{\"time\": 0.1}]}, \"die\": {\"loop\": false, \"frames\": [{\"time\": 0.3}]}}}")
+    write(root, "items/sword.json", "{\"attack\": \"slash\"}")
+    write(root, "items/bow.json", "{\"attack\": \"shot\"}")
+    write(root, "items/arrow.json", "{}")
+    write(root, "blocks/wall.json", "{\"solid\": true}")
+    write(root, "blocks/water.json", "{\"solid\": true, \"low\": true}")
+    write(root, "attacks/punch.json", "{\"damage\": 1}")
+    write(root, "attacks/slash.json", "{\"damage\": 3, \"windup\": 0.5, \"cooldown\": 0.4, \"knockback\": 6, \"moveFactor\": 0, \"effects\": [\"poison\"]}")
+    write(root, "attacks/shot.json", "{\"kind\": \"PROJECTILE\", \"damage\": 2, \"critChance\": 1, \"critFactor\": 3, \"windup\": 0.04, \"cooldown\": 0, \"knockback\": 0, \"ammo\": \"arrow\", \"projectile\": {\"speed\": 200, \"range\": 200, \"pierce\": 1}}")
+    write(root, "attacks/spit.json", "{\"kind\": \"PROJECTILE\", \"damage\": 1, \"shots\": 3, \"spread\": 30, \"windup\": 0, \"cooldown\": 1, \"effects\": [\"daze\", \"slow\"], \"projectile\": {\"range\": 60}}")
+    write(root, "effects/poison.json", "{\"damage\": 1, \"interval\": 0.2, \"duration\": 0.6, \"maxStacks\": 2}")
+    write(root, "effects/daze.json", "{\"stun\": true, \"duration\": 0.3}")
+    write(root, "effects/slow.json", "{\"speedFactor\": 0.5, \"duration\": 1}")
+    WorldDef a = WorldDef.create("a", 20, 8)
+    a.playerStart = Vec2(40.0, 40.0)
+    a.setBlock(1, 5, 5, "water")
+    a.setBlock(1, 12, 2, "wall")
+    place(*a, "blob", 40.0, 56.0)
+    place(*a, "blob", 120.0, 40.0)
+    place(*a, "blob", 150.0, 40.0)
+    write(root, "worlds/a.json", a.toJson())
+
+    Game g = new Game()
+    g.entity("hero", new Hero())
+    g.entity("blob", new Blob())
+    g.load(root.clone())
+    g.enter("a", null)
+
+    // the sword strikes at the frame "hit" (0.1 s) and not after `windup`; it waits 0.4 s
+    press(*g, Key.SPACE, 5)
+    stdio.println(f"{g.current().player().shown} {Combat.isStriking(g.current().defs, g.current().player())} {g.current().player().pace}")
+    g.current().controls.set(Key.D.value(), true)
+    g.step(0.02)
+    g.current().controls.release()
+    stdio.println(f"{Combat.isStriking(g.current().defs, g.current().player())} {g.current().player().position} {g.current().player().facing}")
+    run(*g, 14)
+    press(*g, Key.SPACE, 1)
+    stdio.println(f"{g.current().player().cooldowns.containsKey("slash")} pushed {g.current().entity(1).position.y > 58.0} {g.current().entity(1).effects.length()}")
+    run(*g, 20)
+    stdio.println(f"{g.current().entity(1).effects.length()} {g.current().entity(1).health} {g.current().popups.isEmpty()}")
+
+    // an arrow flies through one entity and stops in the second; two arrows are all there are
+    g.current().player().facing = Direction.RIGHT
+    g.current().player().selected = 1
+    press(*g, Key.SPACE, 4)
+    stdio.println(f"{g.current().state.projectiles.length()} {g.current().player().countItem("arrow")}")
+    g.save(Path.join(root, "save.json"))
+    run(*g, 30)
+    stdio.println(f"{g.current().state.projectiles.length()} {g.current().entity(2).health} {g.current().entity(3).health}")
+    press(*g, Key.SPACE, 40)
+    stdio.println(f"{g.current().find("blob")} {g.current().player().countItem("arrow")}")
+    press(*g, Key.SPACE, 2)
+
+    // the saved game still has the arrow in the air
+    g.restore(Path.join(root, "save.json"))
+    stdio.println(f"{g.current().state.projectiles.length()} {g.current().entity(2).health}")
+    run(*g, 30)
+
+    // water does not stop projectiles, walls do; without an attacker nobody gets the credit
+    g.current().shoot("shot", Vec2(60.0, 88.0), Vec2(1.0, 0.0), 0)
+    g.current().shoot("shot", Vec2(170.0, 40.0), Vec2(1.0, 0.0), 0)
+    run(*g, 10)
+    stdio.println(f"{g.current().state.projectiles.length()}")
+    run(*g, 60)
+
+    // three shots at once; who is hit cannot do anything and is slow afterwards
+    g.current().player().position = Vec2(100.0, 100.0)
+    g.current().entity(2).position = Vec2(130.0, 100.0)
+    stdio.println(f"{g.current().attackAt(g.current().entity(2), "spit", Vec2(100.0, 100.0))} {g.current().entity(2).facing} {g.current().canAttack(g.current().entity(2), "spit")}")
+    run(*g, 2)
+    stdio.println(f"{g.current().state.projectiles.length()}")
+    run(*g, 8)
+    stdio.println(f"hp {g.current().player().health} {g.current().player().hasEffect("daze")} {g.current().player().pace}")
+    press(*g, Key.SPACE, 25)
+    stdio.println(f"{g.current().player().hasEffect("daze")} {g.current().player().pace}")
+    g.current().removeEffect(g.current().playerId(), "")
+    run(*g, 2)
+    stdio.println(f"{g.current().player().effects.length()} {g.current().player().pace}")
+
+    // a clip that is played once, with an event for the script
+    press(*g, Key.V, 1)
+    stdio.println(g.current().player().shown)
+    run(*g, 12)
+    stdio.println(g.current().player().shown)
+
+    // damage() works as before, but respects defense
+    g.current().damage(2, 100, 0)
+    run(*g, 1)
+    stdio.println(f"{g.current().find("blob")} {g.current().remains.length()}")
+    run(*g, 20)
+    stdio.println(f"{g.current().remains.length()}")
+}
