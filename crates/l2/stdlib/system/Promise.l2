@@ -28,7 +28,7 @@ public class Promise[T] {
         Promise[T] q = new Promise[T](intr.promiseWorker(p.handle), true)
         Thread.start(move () -> {
             try {
-                q.complete(body())
+                q.complete(Thread.__call(body))
             } catch (Throwable e) {
                 q.fail(e)
             }

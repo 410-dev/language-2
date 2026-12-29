@@ -590,7 +590,58 @@ pub fn hkey(v: &Value) -> HKey {
 pub struct Closure {
     pub func: usize,
     pub captures: Vec<Value>,
+    /// Which captures the closure owns and drops (spec 9.6); empty when it owns none. An owned
+    /// capture is a cell that the body uses in place: a value moved out leaves it `Void`.
+    pub owned: Vec<bool>,
 }
+
+impl Closure {
+    /// `owned` marks the captures (values, not cells yet) that the closure owns.
+    pub fn new(func: usize, mut captures: Vec<Value>, owned: Vec<bool>) -> Closure {
+        for (v, _) in captures.iter_mut().zip(&owned).filter(|(_, o)| **o) {
+            let x = std::mem::replace(v, Value::Void);
+            *v = Value::Ref(RefTarget::Cell(Rc::new(RefCell::new(x))));
+        }
+        Closure { func, captures, owned }
+    }
+
+    fn owned_cells(&self) -> impl DoubleEndedIterator<Item = &RefTarget> {
+        self.captures.iter().take(self.owned.len()).enumerate().filter(|(i, _)| self.owned[*i]).filter_map(|(_, v)| match v {
+            Value::Ref(r) => Some(r),
+            _ => None,
+        })
+    }
+
+    pub fn owns_captures(&self) -> bool {
+        self.owned.contains(&true)
+    }
+
+    /// Whether an owned capture is gone: moved out by the body, or dropped.
+    pub fn is_spent(&self) -> bool {
+        self.owned_cells().any(|c| c.get().is_void())
+    }
+
+    /// Takes the owned captures that are left, in the order they are dropped (last first).
+    pub fn take_owned(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for c in self.owned_cells().rev() {
+            let v = c.get();
+            c.set(Value::Void);
+            if !v.is_void() {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// The captures with owned ones as plain values (the form `new` takes).
+    pub fn capture_values(&self) -> Vec<Value> {
+        self.captures.iter().enumerate().map(|(i, v)| if self.owned.get(i) == Some(&true) { v.deref() } else { v.clone() }).collect()
+    }
+}
+
+/// The error for calling a closure that [`Closure::is_spent`].
+pub const SPENT_CLOSURE: &str = "a value captured by this function was moved out by an earlier call";
 
 /// A mutable reference (`*x`) to a storage location.
 #[derive(Clone, Debug)]

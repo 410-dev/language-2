@@ -139,7 +139,8 @@ impl<'p> Host for Interp<'p> {
                     Value::Closure(cl) => it.call_with(cl.func as FuncId, vec![], Some(&cl.captures)),
                     _ => Ok(Value::Void),
                 };
-                if let Err(e) = r {
+                let dropped = it.drop_value(body);
+                if let Err(e) = r.and(dropped.map(|_| Value::Void)) {
                     it.uncaught(e);
                 }
             }),
@@ -460,6 +461,7 @@ impl<'p> Interp<'p> {
                 }
                 Ok(())
             }
+            Value::Closure(c) => c.take_owned().into_iter().try_for_each(|x| self.drop_value(x)),
             Value::Handle(h) => thread::release(&h).into_iter().try_for_each(|x| self.drop_value(x)),
             _ => Ok(()),
         }
@@ -813,6 +815,9 @@ impl<'p> Interp<'p> {
                 let a = self.eval_args(fr, args)?;
                 match cv.deref() {
                     Value::Closure(cl) => {
+                        if cl.is_spent() {
+                            return Err(self.throw(ExcKind::IllegalState, SPENT_CLOSURE.into()).into());
+                        }
                         let caps = cl.captures.clone();
                         self.call_with(cl.func as FuncId, a, Some(&caps))?
                     }
@@ -846,9 +851,10 @@ impl<'p> Interp<'p> {
                         CaptureSrc::Value(x) => self.eval(fr, x)?,
                     });
                 }
-                Value::Closure(Rc::new(Closure { func: *f as usize, captures: cv }))
+                let owned = self.p.funcs[*f as usize].captures.iter().map(|c| c.owned).collect();
+                Value::Closure(Rc::new(Closure::new(*f as usize, cv, owned)))
             }
-            ExprKind::FuncRef(f) => Value::Closure(Rc::new(Closure { func: *f as usize, captures: vec![] })),
+            ExprKind::FuncRef(f) => Value::Closure(Rc::new(Closure::new(*f as usize, vec![], vec![]))),
             ExprKind::Dict(kv) => {
                 let mut d = DictVal::default();
                 for (k, v) in kv {

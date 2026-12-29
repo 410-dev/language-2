@@ -109,15 +109,14 @@ fn detach(v: Value, memo: &mut Memo, own: bool) -> Result<Value, String> {
             Value::Object(copy)
         }
         Value::Closure(c) => {
-            let (func, caps) = match Rc::try_unwrap(c) {
-                Ok(c) => (c.func, c.captures),
-                Err(c) => (c.func, c.captures.clone()),
-            };
+            let (func, owned) = (c.func, c.owned.clone());
+            let caps = c.capture_values();
+            drop(c);
             let mut out = Vec::with_capacity(caps.len());
             for x in caps {
                 out.push(detach(x, memo, own)?);
             }
-            Value::Closure(Rc::new(Closure { func, captures: out }))
+            Value::Closure(Rc::new(Closure::new(func, out, owned)))
         }
         Value::Ref(_) => return Err("a borrowed value cannot be sent to another thread; capture it with a 'move' lambda".into()),
         Value::Handle(x) => {

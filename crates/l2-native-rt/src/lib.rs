@@ -266,6 +266,11 @@ impl Host for NHost {
                     let f: extern "C" fn(BoxPtr) = std::mem::transmute(f);
                     f(b);
                 }
+                let thrown = take_pending();
+                let dropped = drop_rec(&*b).err();
+                if let Some(e) = thrown.or(dropped) {
+                    set_pending(e);
+                }
                 report_uncaught();
                 l2_free(b);
                 let cells = ST.with(|s| std::mem::take(&mut s.borrow_mut().globals));
@@ -726,12 +731,27 @@ pub unsafe extern "C" fn l2_make_dict(items: *const BoxPtr, n: i32) -> BoxPtr {
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_closure_new(f: *const u8, caps: *const BoxPtr, n: i32) -> BoxPtr {
-    bx(Value::Closure(Rc::new(Closure { func: f as usize, captures: vals(caps, n) })))
+    bx(Value::Closure(Rc::new(Closure::new(f as usize, vals(caps, n), Vec::new()))))
+}
+
+/// Marks capture `i` of a new closure as owned by it.
+#[no_mangle]
+pub unsafe extern "C" fn l2_closure_own(c: BoxPtr, i: i32) {
+    if let Value::Closure(cl) = &mut *c {
+        let mut owned = cl.owned.clone();
+        owned.resize(cl.captures.len(), false);
+        owned[i as usize] = true;
+        *cl = Rc::new(Closure::new(cl.func, cl.capture_values(), owned));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_closure_fn(c: BoxPtr) -> *const u8 {
     match val(c).deref() {
+        Value::Closure(cl) if cl.is_spent() => {
+            rt_throw(ExcKind::IllegalState, SPENT_CLOSURE);
+            std::ptr::null()
+        }
         Value::Closure(cl) => cl.func as *const u8,
         Value::Null => {
             rt_throw(ExcKind::NullPointer, "call of a null function");
@@ -746,7 +766,7 @@ pub unsafe extern "C" fn l2_closure_fn(c: BoxPtr) -> *const u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn l2_closure_cap(c: BoxPtr, i: i32) -> BoxPtr {
-    match &*c {
+    match val(c).deref() {
         Value::Closure(cl) => bx(cl.captures[i as usize].clone()),
         _ => std::ptr::null_mut(),
     }
@@ -981,6 +1001,7 @@ fn drop_rec(v: &Value) -> Result<(), Value> {
         Value::Array(a) => a.items.iter().try_for_each(|v| drop_rec(&v)),
         Value::Dict(d) => d.entries.iter().try_for_each(|(_, x)| drop_rec(x)),
         Value::Tuple(t) => t.iter().try_for_each(drop_rec),
+        Value::Closure(c) => c.take_owned().iter().try_for_each(drop_rec),
         Value::Handle(h) => thread::release(h).iter().try_for_each(drop_rec),
         _ => Ok(()),
     }

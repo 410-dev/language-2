@@ -118,7 +118,10 @@ pub struct LocalInfo {
 pub struct Capture {
     /// Local of the lambda that receives the captured value.
     pub inner: LocalId,
+    /// The local shares the captured storage: the outer variable's, or the closure's own.
     pub by_ref: bool,
+    /// The closure owns the value and drops it (spec 9.6); set once all types are known.
+    pub owned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

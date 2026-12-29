@@ -245,7 +245,7 @@ function DTVariable __numberFromBytes(&Bytes b, String type, String order) {
 }
 
 // stable merge sort of an index permutation, then one reordering of the array
-function void __arraySortByRef[T, R](*T[] a, Function[(&T, &T), R] cmp) {
+function void __arraySortByRef[T, R](*T[] a, &Function[(&T, &T), R] cmp) {
     Int64 n = a.length()
     Int64[] idx = Int64.range(0, n)
     Int64[] buf = Int64.array(n)
@@ -272,7 +272,7 @@ function void __arraySortByRef[T, R](*T[] a, Function[(&T, &T), R] cmp) {
     a.__permute(idx)
 }
 
-function void __arraySortByValue[T, R](*T[] a, Function[(T, T), R] cmp) {
+function void __arraySortByValue[T, R](*T[] a, &Function[(T, T), R] cmp) {
     Int64 n = a.length()
     Int64[] idx = Int64.range(0, n)
     Int64[] buf = Int64.array(n)

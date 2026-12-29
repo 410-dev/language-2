@@ -94,7 +94,8 @@ impl<'p> Host for Vm<'p> {
                     Value::Closure(cl) => vm.call(cl.func as u32, vec![], Some(&cl.captures)),
                     _ => Ok(Value::Void),
                 };
-                if let Err(e) = r {
+                let dropped = vm.drop_value(body);
+                if let Err(e) = r.and(dropped.map(|_| Value::Void)) {
                     vm.uncaught(e);
                 }
             }),
@@ -204,6 +205,7 @@ impl<'p> Vm<'p> {
                 }
                 Ok(())
             }
+            Value::Closure(c) => c.take_owned().into_iter().try_for_each(|x| self.drop_value(x)),
             Value::Handle(h) => thread::release(&h).into_iter().try_for_each(|x| self.drop_value(x)),
             _ => Ok(()),
         }
@@ -572,6 +574,7 @@ impl<'p> Vm<'p> {
                     let args = stack.split_off(stack.len() - n as usize);
                     let cv = pop!().deref();
                     let r = match cv {
+                        Value::Closure(cl) if cl.is_spent() => Err(self.throw(ExcKind::IllegalState, SPENT_CLOSURE.into())),
                         Value::Closure(cl) => {
                             let caps = cl.captures.clone();
                             self.call(cl.func as u32, args, Some(&caps))
@@ -616,9 +619,9 @@ impl<'p> Vm<'p> {
                 }
                 Op::MakeClosure(f, n) => {
                     let caps = stack.split_off(stack.len() - n as usize);
-                    stack.push(Value::Closure(Rc::new(Closure { func: f as usize, captures: caps })));
+                    stack.push(Value::Closure(Rc::new(Closure::new(f as usize, caps, self.p.funcs[f as usize].captures.iter().map(|c| c.owned).collect()))));
                 }
-                Op::FuncRef(f) => stack.push(Value::Closure(Rc::new(Closure { func: f as usize, captures: vec![] }))),
+                Op::FuncRef(f) => stack.push(Value::Closure(Rc::new(Closure::new(f as usize, vec![], vec![])))),
                 Op::Return => return Ok(pop!()),
                 Op::ReturnVoid => return Ok(Value::Void),
                 Op::Throw => {

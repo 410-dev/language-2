@@ -595,6 +595,13 @@ pub fn deep_clone<H: Host>(v: &Value, h: &mut H) -> Result<Value, H::Err> {
             Value::Object(Rc::new(Object { class: o.class, fields: std::cell::RefCell::new(nf), freed: std::cell::Cell::new(false) }))
         }
         Value::Ref(r) => deep_clone(&r.get(), h)?,
+        Value::Closure(c) if c.owns_captures() => {
+            let mut caps = c.capture_values();
+            for (x, _) in caps.iter_mut().zip(&c.owned).filter(|(_, o)| **o) {
+                *x = deep_clone(x, h)?;
+            }
+            Value::Closure(Rc::new(Closure::new(c.func, caps, c.owned.clone())))
+        }
         Value::Handle(x) => {
             crate::sys::thread::retain(x);
             v.clone()

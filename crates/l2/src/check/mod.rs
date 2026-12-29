@@ -2026,6 +2026,13 @@ impl<'a> Checker<'a> {
         } else {
             let pc = p.clone();
             for f in &mut p.funcs {
+                // `move` captures are kept in the closure, which drops them; `this` is borrowed
+                for c in f.captures.iter_mut().filter(|c| !c.by_ref) {
+                    let l = &mut f.locals[c.inner as usize];
+                    if l.name != "this" && pc.needs_drop(&l.ty) {
+                        (c.by_ref, c.owned, l.cell) = (true, true, true);
+                    }
+                }
                 let locals = f.locals.clone();
                 filter_drops(&mut f.body, &|l: LocalId| pc.needs_drop(&locals[l as usize].ty));
             }

@@ -260,7 +260,7 @@ impl SysOp {
         use SysOp::*;
         match self {
             cellNew | mutexNew => Some(0),
-            cellSet | promiseComplete | promiseFail | chanSend | mutexUnlock | mutexSet => Some(1),
+            cellSet | promiseComplete | promiseFail | threadSpawn | chanSend | mutexUnlock | mutexSet => Some(1),
             _ => None,
         }
     }
