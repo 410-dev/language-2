@@ -50,6 +50,8 @@ public class Ui {
     // an area that lies above everything in the next frame, e.g. a list of suggestions
     public Rect overlay = Rect(0.0, 0.0, 0.0, 0.0)
 
+    // where the zoom slider of a view lies: the view under it does not get the mouse
+    private Rect shield = Rect(0.0, 0.0, 0.0, 0.0)
     private Rect[] clips = Rect.array()
     private Boolean keysTaken = false
     private String menuId = ""
@@ -105,6 +107,7 @@ public class Ui {
         typing = false
         busy = false
         clips = Rect.array()
+        shield = Rect(0.0, 0.0, 0.0, 0.0)
         win.clear(Theme.LINE)
         // a click anywhere takes the keys away from a field; the field itself takes them back
         if (pressed) {
@@ -215,6 +218,9 @@ public class Ui {
 
     // whether the mouse is over the visible part of an area
     public function Boolean hovers(Rect area) {
+        if (shield.contains(mouse) or active.startsWith("zoom ")) {
+            return false
+        }
         return area.contains(mouse) and (clips.isEmpty() or clips[clips.length() - 1].contains(mouse))
     }
 
@@ -376,6 +382,73 @@ public class Ui {
         at = at.clamp(0.0, most)
         scrolls[id] = at
         return at
+    }
+
+    // ------------------------------------------------------------------ zoom
+    // the place of the zoom slider at the bottom right of a view
+    public function Rect zoomBar(Rect area) {
+        return Rect(area.x + area.width - 226.0, area.y + area.height - 34.0, 218.0, 26.0)
+    }
+
+    // the slider's track inside its bar; the buttons - and + are beside it, the number on the right
+    private static function Rect zoomTrack(Rect bar) {
+        return Rect(bar.x + 30.0, bar.y, bar.width - 108.0, bar.height)
+    }
+
+    // The new zoom of a view after the wheel, by as much as it was turned: a trackpad sends many
+    // small steps, a mouse wheel few whole ones.
+    public function Float32 zoomByWheel(Float32 value, Float32 low, Float32 high) {
+        return (value.castTo(Float64) * (1.05.castTo(Float64) ** wheel.clamp(-2.0, 2.0).castTo(Float64))).castTo(Float32).clamp(low, high)
+    }
+
+    // What the user does with the zoom slider of a view; call it before the view uses the mouse,
+    // and drawZoom() after the view was drawn. Every place of the track is the same factor.
+    public function Float32 useZoom(String id, Rect area, Float32 value, Float32 low, Float32 high) {
+        Rect bar = this.zoomBar(area)
+        Rect track = Ui.zoomTrack(bar)
+        Float32 result = value
+        if (pressed and this.hovers(bar)) {
+            if (track.contains(mouse)) {
+                active = "zoom " + id
+            } else if (mouse.x < track.x) {
+                result = value / 1.25
+            } else if (mouse.x < track.x + track.width + 26.0) {
+                result = value * 1.25
+            }
+            pressed = false
+        }
+        if (active == "zoom " + id) {
+            Float64 t = ((mouse.x - track.x - 6.0) / (track.width - 12.0)).clamp(0.0, 1.0).castTo(Float64)
+            result = (low.castTo(Float64) * ((high / low).castTo(Float64) ** t)).castTo(Float32)
+            // whole and half sizes look best and are easy to hit
+            Float32 near = (result * 2.0).round() / 2.0
+            if (near > 0.0 and (result / near - 1.0).abs() < 0.04) { result = near }
+        }
+        shield = bar
+        return result.clamp(low, high)
+    }
+
+    public function void drawZoom(String id, Rect area, Float32 value, Float32 low, Float32 high) {
+        Rect bar = this.zoomBar(area)
+        Rect track = Ui.zoomTrack(bar)
+        Boolean mine = active == "zoom " + id
+        this.fill(bar, Theme.PANEL)
+        this.frame(bar, Theme.BORDER)
+        Boolean over = bar.contains(mouse) and active.isEmpty()
+        Rect less = Rect(bar.x + 2.0, bar.y + 2.0, 24.0, bar.height - 4.0)
+        Rect more = Rect(track.x + track.width + 2.0, bar.y + 2.0, 24.0, bar.height - 4.0)
+        for (r in [less, more]) {
+            if (over and r.contains(mouse)) { this.fill(r, Theme.HOVER) }
+            this.fill(Rect(r.x + 7.0, r.y + r.height / 2.0 - 1.0, 10.0, 2.0), Theme.TEXT)
+        }
+        this.fill(Rect(more.x + 11.0, more.y + more.height / 2.0 - 5.0, 2.0, 10.0), Theme.TEXT)
+        Float32 t = ((value / low).castTo(Float64).logarithm() / (high / low).castTo(Float64).logarithm()).castTo(Float32).clamp(0.0, 1.0)
+        Float32 x = track.x + 6.0 + t * (track.width - 12.0)
+        Float32 middle = bar.y + bar.height / 2.0
+        this.fill(Rect(track.x + 6.0, middle - 2.0, track.width - 12.0, 4.0), Theme.FIELD)
+        this.fill(Rect(track.x + 6.0, middle - 2.0, x - track.x - 6.0, 4.0), Theme.ACCENT)
+        this.fill(Rect(x - 4.0, middle - 8.0, 8.0, 16.0), mine or (over and track.contains(mouse)) ? Color.WHITE : Theme.TEXT)
+        this.smallText(f"{(value * 100.0).round().castTo(Int64)}%", more.x + 30.0, bar.y + 4.0, Theme.TEXT)
     }
 
     // ------------------------------------------------------------------ fields

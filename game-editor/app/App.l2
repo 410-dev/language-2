@@ -189,7 +189,7 @@ public class App {
         Rect rest = Rect(area.x, area.y + 30.0, area.width, area.height - 30.0)
         this.palette(Rect(rest.x, rest.y, 84.0, rest.height))
         Rect view = Rect(rest.x + 84.0, rest.y, rest.width - 84.0, rest.height)
-        if (startHere and map.hasWorld() and ui.hovers(view) and ui.pressed) {
+        if (startHere and map.hasWorld() and ui.hovers(view) and ui.pressed and not ui.zoomBar(view).contains(ui.mouse)) {
             startHere = false
             ui.pressed = false
             this.togglePlay(map.camera.toWorld(ui.mouse))

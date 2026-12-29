@@ -400,7 +400,8 @@ public class AnimationView {
             }
             zoom = ((r.height - 40.0) / most).floor().clamp(1.0, 12.0)
         }
-        if (ui.hovers(r) and ui.wheel != 0.0) { zoom = (zoom + (ui.wheel > 0.0 ? 1.0 : -1.0)).clamp(1.0, 24.0) }
+        zoom = ui.useZoom("preview", r, zoom, 1.0, 24.0)
+        if (ui.hovers(r) and ui.wheel != 0.0) { zoom = ui.zoomByWheel(zoom, 1.0, 24.0) }
         Camera c = Camera(Vec2(0.0, -4.0), zoom, r)
         // the ground as a grid of blocks
         Float32 t = renderer.tileSize.castTo(Float32) * zoom
@@ -432,8 +433,8 @@ public class AnimationView {
                 this.addClip("walk")
             }
         }
-        ui.smallText(f"{zoom.castTo(Int64)}배", r.x + r.width - 40.0, r.y + r.height - 22.0, Theme.DIM)
         ui.unclip()
+        ui.drawZoom("preview", r, zoom, 1.0, 24.0)
     }
 
     // an attack of this entity that plays the clip; "" = none

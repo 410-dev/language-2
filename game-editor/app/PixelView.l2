@@ -41,6 +41,7 @@ public class PixelView {
     public Int64[] savedIds = Int64.array()
     private Int64 nextId = 0
     public Float32 zoom = 20.0
+    private Float32 wish = 20.0
     private Vec2 offset = Vec2(0.0, 0.0)
     private Boolean centered = false
     private Texture? image
@@ -473,6 +474,7 @@ public class PixelView {
         ui.frame(Rect(all.x - 1.0, all.y - 1.0, all.width + 2.0, all.height + 2.0), Theme.BORDER)
         this.useTool(ui, area, o)
         ui.unclip()
+        ui.drawZoom("pixels", area, zoom, 1.0, 64.0)
     }
 
     // draws a part of the image
@@ -509,12 +511,21 @@ public class PixelView {
 
     private function void navigate(Ui ui, Rect area) {
         Boolean over = ui.hovers(area)
-        if (over and ui.wheel != 0.0) {
-            Vec2 m = ui.mouse - Vec2(area.x, area.y)
-            Float32 before = zoom
-            zoom = (ui.wheel > 0.0 ? zoom * 1.25 + 0.5 : zoom / 1.25 - 0.4).round().clamp(1.0, 64.0)
-            offset = m - (m - offset) * (zoom / before)
+        // whole sizes only, so that all pixels are equally large; `wish` collects small steps
+        if (wish.round() != zoom) { wish = zoom }
+        Float32 before = zoom
+        Vec2 fixed = Vec2(area.width / 2.0, area.height / 2.0)
+        Float32 slid = ui.useZoom("pixels", area, zoom, 1.0, 64.0)
+        if (slid != zoom) {
+            // the buttons change it by at least one
+            wish = (slid - zoom).abs() < 1.0 and not ui.active.startsWith("zoom ") ? zoom + (slid > zoom ? 1.0 : -1.0) : slid
+        } else if (over and ui.wheel != 0.0) {
+            wish = ui.zoomByWheel(wish, 1.0, 64.0)
+            fixed = ui.mouse - Vec2(area.x, area.y)
         }
+        zoom = wish.round().clamp(1.0, 64.0)
+        if (zoom != before) { offset = fixed - (fixed - offset) * (zoom / before) }
+        over = ui.hovers(area)
         if (over and (ui.middleDown or (ui.input.isDown(Key.SPACE) and ui.pressed) or (tool == PixelTool.MOVE and ui.input.isDown(Key.LEFT_ALT) and ui.pressed))) { panning = true }
         if (not ui.down and not ui.middleDown) { panning = false }
         if (panning) {

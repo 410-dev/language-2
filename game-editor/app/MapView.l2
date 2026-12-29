@@ -264,20 +264,17 @@ public class MapView {
         this.draw(ui, area, m)
         this.useTool(ui, area, m)
         ui.unclip()
+        ui.drawZoom("map", area, camera.zoom, 0.25, 8.0)
         ui.frame(area, Theme.BORDER)
     }
 
     private function void navigate(Ui ui, Rect area) {
+        // the slider keeps the middle of the view, the wheel the place under the mouse
+        camera.zoom = ui.useZoom("map", area, camera.zoom, 0.25, 8.0)
         if (ui.hovers(area) and ui.wheel != 0.0) {
             Vec2 before = camera.toWorld(ui.mouse)
-            Float32[] steps = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]
-            Int64 at = 0
-            for (Int64 i = 0; i < steps.length(); i += 1) {
-                if (steps[i] <= camera.zoom + 0.01) { at = i }
-            }
-            camera.zoom = steps[(at + (ui.wheel > 0.0 ? 1 : -1)).clamp(0, steps.length() - 1)]
-            Vec2 after = camera.toWorld(ui.mouse)
-            camera.center = camera.center + before - after
+            camera.zoom = ui.zoomByWheel(camera.zoom, 0.25, 8.0)
+            camera.center = camera.center + before - camera.toWorld(ui.mouse)
         }
         Boolean space = ui.keysFree() and ui.input.isDown(Key.SPACE)
         if (ui.hovers(area) and (ui.middleDown or (space and ui.pressed))) {
