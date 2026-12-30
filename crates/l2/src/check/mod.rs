@@ -355,7 +355,7 @@ pub struct IdeOutput {
 /// Type-checks a program for editor tooling (spec 15.4): like [`check_program`], but the entry
 /// file may be a module of package `entry_package` without `main`, all errors are returned
 /// together, and `rec` records what the names of the entry file refer to.
-pub fn check_program_ide(files: &[ast::FileAst], module_names: &[String], entry: usize, stdlib: &[bool], entry_package: &str, rec: ide::IdeRec) -> IdeOutput {
+pub fn check_program_ide(files: &[ast::FileAst], module_names: &[String], entry: usize, stdlib: &[bool], entry_package: &str, manual: bool, rec: ide::IdeRec) -> IdeOutput {
     let mut c = Checker {
         files,
         diags: Vec::new(),
@@ -379,7 +379,7 @@ pub fn check_program_ide(files: &[ast::FileAst], module_names: &[String], entry:
         global_inits: Vec::new(),
         queue: VecDeque::new(),
         fstack: Vec::new(),
-        config: Config::default(),
+        config: Config { memory: if manual { MemoryMode::Manual } else { MemoryMode::Ownership }, ..Config::default() },
         entry_module: entry,
         lambda_counter: 0,
         prelude_module: 0,

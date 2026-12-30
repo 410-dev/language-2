@@ -3,7 +3,8 @@
 //! in [`Span`]; the language server converts them to LSP positions.
 
 use super::text::{self, is_ident_char};
-use super::{CompItem, IdeRef, SigInfo, SymKind};
+use super::lint::{self, Lint};
+use super::{CompItem, Fit, IdeRef, SigInfo, SymKind};
 use crate::ast::{FileAst, Item};
 use crate::check::ide::{IdeRec, Want};
 use crate::diag::{Diag, SourceMap, Span};
@@ -26,7 +27,11 @@ pub struct Analysis {
     pub diags: Vec<Diag>,
     pub refs: Vec<IdeRef>,
     pub ast: Option<FileAst>,
+    /// Findings about correct code (see [`lint`]).
+    pub lints: Vec<Lint>,
     pub completion: Option<Vec<CompItem>>,
+    /// The type needed at the completed place, as shown to the user.
+    pub needs: Option<String>,
     pub signatures: Option<Vec<SigInfo>>,
 }
 
@@ -53,6 +58,8 @@ pub struct ModuleCtx {
     pub stdlib: bool,
     /// The prelude.
     pub prelude: bool,
+    /// The program it belongs to is compiled with `MemoryManagement=manual`.
+    pub manual: bool,
 }
 
 /// The standard library module a path names: `.../stdlib/io/File.l2` -> `io.File`.
@@ -77,13 +84,13 @@ fn is_prelude(path: &Path) -> bool {
 pub fn module_context(path: &Path, text: &str, ws: &Workspace) -> ModuleCtx {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let dir = path.parent().map(|p| p.to_path_buf());
-    let plain = |base: Option<PathBuf>, module: String, package: String| ModuleCtx { base, module, package, stdlib: false, prelude: false };
+    let plain = |base: Option<PathBuf>, module: String, package: String| ModuleCtx { base, module, package, stdlib: false, prelude: false, manual: false };
     if is_prelude(path) {
-        return ModuleCtx { base: None, module: "<prelude>".into(), package: String::new(), stdlib: true, prelude: true };
+        return ModuleCtx { base: None, module: "<prelude>".into(), package: String::new(), stdlib: true, prelude: true, manual: false };
     }
     if let Some(m) = stdlib_module(path) {
         let package = m.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default();
-        return ModuleCtx { base: None, module: m.to_string(), package, stdlib: true, prelude: false };
+        return ModuleCtx { base: None, module: m.to_string(), package, stdlib: true, prelude: false, manual: false };
     }
     if has_main(text) {
         return plain(dir, stem, String::new());
@@ -93,16 +100,27 @@ pub fn module_context(path: &Path, text: &str, ws: &Workspace) -> ModuleCtx {
     let mut cur = dir.parent().map(|p| p.to_path_buf());
     let mut rel: Vec<String> = vec![dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()];
     while let Some(d) = cur {
-        let entry = std::fs::read_dir(&d).ok().map(|rd| {
-            rd.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().map(|e| e == SOURCE_EXT).unwrap_or(false))
-                .any(|p| ws.overlays.get(&p).cloned().or_else(|| std::fs::read_to_string(&p).ok()).map(|t| has_main(&t)).unwrap_or(false))
-        });
-        if entry == Some(true) {
+        let entries: Vec<String> = std::fs::read_dir(&d)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().map(|e| e == SOURCE_EXT).unwrap_or(false))
+                    .filter_map(|p| ws.overlays.get(&p).cloned().or_else(|| std::fs::read_to_string(&p).ok()))
+                    .filter(|t| has_main(t))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !entries.is_empty() {
             let mut parts = rel.clone();
             parts.reverse();
             let package = parts.join(".");
-            return plain(Some(d), format!("{}.{}", package, stem), package);
+            // the options of the program that uses this package count here too
+            let using = format!("using {}.", package);
+            let mut users: Vec<&String> = entries.iter().filter(|t| t.contains(&using)).collect();
+            if users.is_empty() {
+                users = entries.iter().collect();
+            }
+            let manual = users.iter().any(|t| t.lines().any(|l| l.trim_start().starts_with("@compiler") && l.replace(' ', "").contains("MemoryManagement=manual")));
+            return ModuleCtx { manual, ..plain(Some(d), format!("{}.{}", package, stem), package) };
         }
         if root.as_ref().map(|r| &d == r || !d.starts_with(r)).unwrap_or(true) {
             break;
@@ -116,6 +134,7 @@ pub fn module_context(path: &Path, text: &str, ws: &Workspace) -> ModuleCtx {
 /// Analyses `text` as the contents of `path`.
 pub fn analyze(path: &Path, text: &str, ws: &Workspace, want: Want, target: Option<(u32, u32)>) -> Analysis {
     let m = module_context(path, text, ws);
+    let (stdlib, program) = (m.stdlib, m.package.is_empty() && has_main(text));
     let input = IdeInput {
         path: path.display().to_string(),
         text,
@@ -124,6 +143,7 @@ pub fn analyze(path: &Path, text: &str, ws: &Workspace, want: Want, target: Opti
         package: m.package,
         stdlib: m.stdlib,
         prelude: m.prelude,
+        manual: m.manual,
         overlays: &ws.overlays,
     };
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analyze_for_ide(&input, |file| IdeRec::new(file, text, want, target))));
@@ -133,7 +153,9 @@ pub fn analyze(path: &Path, text: &str, ws: &Workspace, want: Want, target: Opti
             let mut diags: Vec<Diag> = a.diags.into_iter().filter(|d| d.span.file == file && d.span.line > 0).collect();
             diags.sort_by_key(|d| (d.span.line, d.span.col));
             diags.dedup_by(|a, b| a.span == b.span && a.msg == b.msg);
-            Analysis { sources: a.sources, file, diags, refs: a.rec.refs, ast: Some(a.ast), completion: a.rec.completion, signatures: a.rec.signatures }
+            let clean = diags.iter().all(|d| d.severity != crate::diag::Severity::Error);
+            let lints = if want == Want::Refs && !stdlib { lint::check(&a.ast, text, &a.rec.refs, clean, program) } else { Vec::new() };
+            Analysis { sources: a.sources, file, diags, refs: a.rec.refs, ast: Some(a.ast), lints, completion: a.rec.completion, needs: a.rec.needs, signatures: a.rec.signatures }
         }
         Err(_) => {
             let mut sources = SourceMap::default();
@@ -144,6 +166,8 @@ pub fn analyze(path: &Path, text: &str, ws: &Workspace, want: Want, target: Opti
                 diags: vec![Diag::error(Span::new(0, 1, 1), "internal error in the language server while analysing this file")],
                 refs: Vec::new(),
                 ast: None,
+                lints: Vec::new(),
+                needs: None,
                 completion: None,
                 signatures: None,
             }
@@ -293,7 +317,7 @@ fn target_of(a: &Analysis, r: &IdeRef) -> Option<Target> {
 }
 
 /// The `.l2` files of the workspace (or of the file's directory without a workspace).
-fn workspace_files(path: &Path, ws: &Workspace) -> Vec<PathBuf> {
+pub fn workspace_files(path: &Path, ws: &Workspace) -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
         if depth > 12 || out.len() > 5000 {
             return;
@@ -450,7 +474,10 @@ pub fn rename(path: &Path, src: &str, ws: &Workspace, line: u32, col: u32, new_n
 
 // ---------------------------------------------------------------------- completion
 pub struct Completion {
+    /// The best ones first.
     pub items: Vec<CompItem>,
+    /// The type that is needed there, when it is known.
+    pub needs: Option<String>,
     /// Line and character range (1-based, end exclusive) of the word being replaced.
     pub line: u32,
     pub start: u32,
@@ -534,7 +561,7 @@ fn module_items(prefix: &str, base: Option<&Path>) -> Vec<CompItem> {
     let file = base.filter(|_| !pkg.is_empty()).map(|b| pkg.split('.').fold(b.to_path_buf(), |d, p| d.join(p)).with_extension(SOURCE_EXT));
     let text = file.and_then(|f| std::fs::read_to_string(f).ok()).or_else(|| STDLIB.iter().find(|(n, _)| *n == pkg).map(|(_, s)| s.to_string()));
     let types = document_symbols(text.as_deref().unwrap_or("")).into_iter().filter(|s| s.kind != SymKind::Function && !names.iter().any(|(n, _)| *n == s.name));
-    let types: Vec<CompItem> = types.map(|s| CompItem { detail: format!("{} of module {}", s.name, pkg), label: s.name, kind: s.kind, doc: None, def: None, takes_args: None }).collect();
+    let types: Vec<CompItem> = types.map(|s| CompItem { detail: format!("{} of module {}", s.name, pkg), label: s.name, kind: s.kind, doc: None, def: None, takes_args: None, ..Default::default() }).collect();
     names
         .into_iter()
         .map(|(n, module)| CompItem {
@@ -544,7 +571,8 @@ fn module_items(prefix: &str, base: Option<&Path>) -> Vec<CompItem> {
             doc: None,
             def: None,
             takes_args: None,
-        })
+                ..Default::default()
+            })
         .chain(types)
         .collect()
 }
@@ -557,11 +585,123 @@ fn directive_items() -> Vec<CompItem> {
         ("runtimecfg", "@runtimecfg(IntegerOverflow=error)", "런타임 정책 (2.6)"),
     ]
     .iter()
-    .map(|(l, d, doc)| CompItem { label: l.to_string(), kind: SymKind::Keyword, detail: d.to_string(), doc: Some(doc.to_string()), def: None, takes_args: None })
+    .map(|(l, d, doc)| CompItem { label: l.to_string(), kind: SymKind::Keyword, detail: d.to_string(), doc: Some(doc.to_string()), def: None, takes_args: None, ..Default::default() })
     .collect()
 }
 
-/// Completion candidates at (line, col).
+/// What a line can begin with at some place of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    /// Outside of all declarations.
+    File,
+    /// Between the members of a class or interface.
+    Members,
+    /// In a function.
+    Code,
+}
+
+/// The kind of the innermost `{` that is open at (line, character index), by the words before it.
+fn around(lines: &[Vec<char>], line: usize, ci: usize) -> Around {
+    let mut stack: Vec<Around> = Vec::new();
+    let mut head = String::new();
+    for (n, l) in lines.iter().enumerate().take(line + 1) {
+        let code = text::code_positions(l);
+        let end = if n == line { ci.min(l.len()) } else { l.len() };
+        for (i, &c) in l.iter().enumerate().take(end) {
+            if !(code[i] && code[i + 1]) {
+                continue;
+            }
+            match c {
+                '{' => {
+                    let outer = stack.last().copied().unwrap_or(Around::File);
+                    let declares = outer != Around::Code && head.split(|c: char| !is_ident_char(c)).any(|w| matches!(w, "class" | "interface" | "struct" | "enum" | "extern"));
+                    stack.push(if declares { Around::Members } else { Around::Code });
+                    head.clear();
+                }
+                '}' => {
+                    stack.pop();
+                    head.clear();
+                }
+                ';' => head.clear(),
+                c => head.push(c),
+            }
+        }
+        // a declaration's head may go on in the next line only inside brackets
+        if head.matches('(').count() <= head.matches(')').count() {
+            head.clear();
+        } else {
+            head.push(' ');
+        }
+    }
+    stack.last().copied().unwrap_or(Around::File)
+}
+
+/// Whether a statement (or a member declaration) begins at `end`, where the chain `a.b(c).` that
+/// ends there starts.
+fn begins_statement(line: &[char], end: usize) -> bool {
+    let mut i = end;
+    let mut depth = 0;
+    while i > 0 {
+        let c = line[i - 1];
+        match c {
+            ')' | ']' => depth += 1,
+            '(' | '[' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            c if is_ident_char(c) || c == '.' || c == '!' => {}
+            _ => break,
+        }
+        i -= 1;
+    }
+    let before: String = line[..i].iter().collect();
+    let b = before.trim_end();
+    b.is_empty() || b.ends_with(['{', '}', ';']) || (b.ends_with(':') && (b.trim_start().starts_with("case ") || b.trim_start().starts_with("default")))
+}
+
+/// Whether the lines before `line` leave an expression unfinished that goes on there.
+fn continues(lines: &[Vec<char>], line: usize) -> bool {
+    let Some(prev) = lines[..line].iter().rev().find(|l| l.iter().any(|c| !c.is_whitespace())) else { return false };
+    let code = text::code_positions(prev);
+    let kept: String = prev.iter().enumerate().filter(|(i, _)| code[*i]).map(|(_, c)| *c).collect();
+    kept.trim_end().ends_with(['(', '[', ',', '=', '+', '-', '*', '/', '?', '<', '>', '&', '|'])
+}
+
+const STATEMENT_WORDS: &[&str] = &[
+    "return", "if", "else", "for", "switch", "case", "default", "fallthrough", "break", "continue", "try", "catch", "finally", "throw", "new", "this", "super", "using", "Immutable", "copied",
+];
+const VALUE_WORDS: &[&str] = &["true", "false", "null", "this", "super", "new", "not", "move"];
+const OPERATOR_WORDS: &[&str] = &["and", "or", "in", "as"];
+const FILE_WORDS: &[&str] = &["using", "function", "public", "private", "class", "abstract", "interface", "struct", "enum", "extern"];
+const MEMBER_WORDS: &[&str] = &["public", "private", "protected", "static", "abstract", "function", "Immutable", "copied", "getter", "setter", "default"];
+
+fn words(ws: &[&str]) -> impl Iterator<Item = CompItem> {
+    ws.iter().map(|w| CompItem { label: w.to_string(), ..Default::default() }).collect::<Vec<_>>().into_iter()
+}
+
+/// The locals of `names` that cannot be read in `line`: their value was moved away before, or
+/// they have none yet. Asks the ownership checks with a line that reads all of them; without an
+/// answer (the rest of the program has errors) nothing is left out.
+fn unreadable(path: &Path, src: &str, ws: &Workspace, line: u32, names: &[String]) -> Vec<String> {
+    let cur: Vec<char> = text::line_of(src, line as usize - 1).chars().collect();
+    let code = text::code_positions(&cur);
+    let count = |c: char| cur.iter().enumerate().filter(|(i, x)| **x == c && code[*i] && code[*i + 1]).count();
+    let opens = count('{') as i64 - count('}') as i64;
+    if names.is_empty() || !(0..=1).contains(&opens) || cur.iter().find(|c| !c.is_whitespace()) == Some(&'}') || count('(') < count(')') {
+        return Vec::new();
+    }
+    let reads: Vec<String> = names.iter().map(|n| format!("\"\" + {}", n)).collect();
+    let probe = format!("String __l2p = {}{}", reads.join(" + "), if opens == 1 { "; if (true) {" } else { "" });
+    let a = analyze(path, &replace_line(src, line, &probe), ws, Want::Refs, None);
+    names
+        .iter()
+        .filter(|n| {
+            a.diags.iter().any(|d| d.span.line == line && d.msg.contains(&format!("'{}'", n)) && (d.msg.contains("moved") || d.msg.contains("initialized") || d.msg.contains("assigned")))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Completion candidates at (line, col): the names that are valid there, the ones whose type is
+/// the needed one first.
 pub fn complete(path: &Path, src: &str, ws: &Workspace, line: u32, col: u32) -> Option<Completion> {
     let cur: Vec<char> = text::line_of(src, line.checked_sub(1)? as usize).chars().collect();
     let ci = (col.saturating_sub(1) as usize).min(cur.len());
@@ -577,7 +717,7 @@ pub fn complete(path: &Path, src: &str, ws: &Workspace, line: u32, col: u32) -> 
         end += 1;
     }
     let before: String = cur[..start].iter().collect();
-    let result = |items: Vec<CompItem>| Some(Completion { items, line, start: start as u32 + 1, end: end as u32 + 1 });
+    let result = |items: Vec<CompItem>| Some(Completion { items, needs: None, line, start: start as u32 + 1, end: end as u32 + 1 });
     let trimmed = before.trim_start();
     // `using a.b.` : modules and packages
     if let Some(rest) = trimmed.strip_prefix("using ") {
@@ -594,7 +734,21 @@ pub fn complete(path: &Path, src: &str, ws: &Workspace, line: u32, col: u32) -> 
     if trimmed.starts_with('@') {
         return None;
     }
+    if start < ci && cur[start].is_ascii_digit() {
+        return None; // a number
+    }
+    let lines: Vec<Vec<char>> = src.split('\n').map(|l| l.trim_end_matches('\r').chars().collect()).collect();
+    let around = around(&lines, line as usize - 1, start);
+    let begins = begins_statement(&cur, start) && !continues(&lines, line as usize - 1);
+    // the word before: `implements |`, `extends |`, `a |`
+    let last_word: String = {
+        let b = before.trim_end();
+        b.chars().rev().take_while(|c| is_ident_char(*c)).collect::<Vec<_>>().into_iter().rev().collect()
+    };
     let member = start > 0 && cur[start - 1] == '.';
+    if around == Around::File && begins && !member {
+        return result(words(FILE_WORDS).collect());
+    }
     let after_new = {
         let b = before.trim_end();
         b.ends_with("new") && b[..b.len() - 3].chars().last().map(|c| !is_ident_char(c)).unwrap_or(true)
@@ -615,16 +769,89 @@ pub fn complete(path: &Path, src: &str, ws: &Workspace, line: u32, col: u32) -> 
         let indent: String = cur.iter().take_while(|c| c.is_whitespace()).collect();
         variants.push(format!("{}{}", indent, MARK));
     }
+    // `catch (|`: a type, though the parser would recover from a name alone in other ways
+    if open.last() == Some(&'(') && before.rfind('(').map(|p| before[..p].trim_end().ends_with("catch")).unwrap_or(false) {
+        variants.insert(0, format!("{}{} __l2v{} {{}}", head, mark, closers(&open)));
+    }
     let target = (line, start as u32 + 1);
-    for v in variants {
+    let fallback = variants.len() - 1;
+    for (n, v) in variants.into_iter().enumerate() {
         let patched = replace_line(src, line, &v);
         let target = if v.trim_start() == MARK { (line, v.chars().take_while(|c| c.is_whitespace()).count() as u32 + 1) } else { target };
         let a = analyze(path, &patched, ws, Want::Completion, Some(target));
-        if let Some(items) = a.completion {
-            return result(items);
+        let Some(mut items) = a.completion else { continue };
+        let types_only = !items.iter().any(|i| i.kind == SymKind::Keyword);
+        let after_value = !begins && !member && (last_word.chars().next().map(|c| !matches!(last_word.as_str(), "return" | "throw" | "case" | "in" | "and" | "or" | "not" | "as" | "new" | "move") && !c.is_ascii_digit()).unwrap_or(false) || before.trim_end().ends_with([')', ']', '"']));
+        if !member && !after_new {
+            if around != Around::Code {
+                // declarations: types, and the words that begin one
+                items.retain(|i| i.kind != SymKind::Keyword);
+                if begins {
+                    items.retain(|i| matches!(i.kind, SymKind::Class | SymKind::Interface | SymKind::BuiltinType | SymKind::TypeParam));
+                    items.extend(words(MEMBER_WORDS));
+                }
+            } else if !types_only {
+                items.retain(|i| {
+                    let w = i.label.as_str();
+                    i.kind != SymKind::Keyword || if after_value { OPERATOR_WORDS.contains(&w) } else if begins { STATEMENT_WORDS.contains(&w) } else { VALUE_WORDS.contains(&w) }
+                });
+                if !begins && !after_value {
+                    items.extend(words(&["move"]));
+                }
+            }
+            match last_word.as_str() {
+                "implements" => items.retain(|i| i.kind == SymKind::Interface),
+                "extends" if around == Around::File => {
+                    let wanted = if before.split(|c: char| !is_ident_char(c)).any(|w| w == "interface") { SymKind::Interface } else { SymKind::Class };
+                    items.retain(|i| i.kind == wanted);
+                }
+                _ => {}
+            }
+            // after a finished value only an operator (or the name of a declaration) can follow
+            if after_value && around == Around::Code && !types_only && n == fallback {
+                items.retain(|i| OPERATOR_WORDS.contains(&i.label.as_str()));
+            }
         }
+        if !begins && around == Around::Code {
+            // a value is needed: a call without one is an error
+            for i in items.iter_mut().filter(|i| i.value == "void") {
+                i.fit = Fit::Mismatch;
+            }
+        }
+        if !member && around == Around::Code && !types_only {
+            let names: Vec<String> = items.iter().filter(|i| i.kind == SymKind::Variable && !i.ty.as_ref().map(|t| t.is_copy()).unwrap_or(true)).map(|i| i.label.clone()).collect();
+            let gone = unreadable(path, src, ws, line, &names);
+            items.retain(|i| i.kind != SymKind::Variable || !gone.contains(&i.label));
+        }
+        if items.is_empty() {
+            return None;
+        }
+        rank(&mut items);
+        return Some(Completion { items, needs: a.needs, line, start: start as u32 + 1, end: end as u32 + 1 });
     }
     None
+}
+
+/// The nearer a name, the earlier it comes among those that fit equally well.
+fn rank(items: &mut [CompItem]) {
+    items.sort_by_key(|i| {
+        let fit = match i.fit {
+            Fit::Exact => 0,
+            Fit::Converts => 1,
+            Fit::Unknown => 2,
+            Fit::Mismatch => 3,
+        };
+        let near = match i.kind {
+            SymKind::Variable | SymKind::Parameter => 0,
+            SymKind::Field | SymKind::Method | SymKind::Constant => 1,
+            SymKind::Function | SymKind::Constructor => 2,
+            SymKind::BuiltinMethod => 3,
+            SymKind::Module => 4,
+            SymKind::Class | SymKind::Interface | SymKind::TypeParam | SymKind::BuiltinType => 5,
+            SymKind::Keyword => 6,
+        };
+        (fit, near)
+    });
 }
 
 // ---------------------------------------------------------------------- signature help

@@ -5,6 +5,7 @@
 using game.world.*
 using blocks.Chest as block_Chest
 using blocks.Door as block_Door
+using blocks.Water as block_Water
 using entities.Player as entity_Player
 using entities.Slime as entity_Slime
 using entities.SlimeKing as entity_SlimeKing
@@ -17,6 +18,7 @@ function void main(String[] args) {
     Game game = new Game()
     game.block("chest", new block_Chest())
     game.block("door", new block_Door())
+    game.block("water", new block_Water())
     game.entity("player", new entity_Player())
     game.entity("slime", new entity_Slime())
     game.entity("slime_king", new entity_SlimeKing())

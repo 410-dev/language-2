@@ -334,39 +334,50 @@ fn repository_sources() {
         PANICS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         default_hook(info);
     }));
-    let mut failures = Vec::new();
-    for f in &files {
-        let text = std::fs::read_to_string(f).unwrap();
-        let a = ide::analyze(f, &text, &ws, Want::Refs, None);
-        let errors: Vec<String> = a.diags.iter().filter(|d| d.severity == l2::diag::Severity::Error).map(|d| format!("{}:{} {}", d.span.line, d.span.col, d.msg)).collect();
-        if errors.iter().any(|e| e.contains("internal error")) {
-            failures.push(format!("{}: internal error", f.display()));
-        }
-        let must_be_clean = !f.starts_with(root.join("tests/errors"));
-        if must_be_clean && !errors.is_empty() {
-            failures.push(format!("{}: {:?}", f.display(), errors));
-        }
-        for (i, line) in text.lines().enumerate() {
-            let chars: Vec<char> = line.chars().collect();
-            for c in 0..chars.len() {
-                if chars[c].is_alphanumeric() && (c == 0 || !(chars[c - 1].is_alphanumeric() || chars[c - 1] == '_')) {
-                    let _ = ide::hover(&a, i as u32 + 1, c as u32 + 1);
-                    let _ = ide::definition(&a, i as u32 + 1, c as u32 + 1);
+    // the files are independent of each other: several threads take the next one in turn
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::new());
+    let check = || {
+        while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+            let text = std::fs::read_to_string(f).unwrap();
+            let a = ide::analyze(f, &text, &ws, Want::Refs, None);
+            let errors: Vec<String> = a.diags.iter().filter(|d| d.severity == l2::diag::Severity::Error).map(|d| format!("{}:{} {}", d.span.line, d.span.col, d.msg)).collect();
+            if errors.iter().any(|e| e.contains("internal error")) {
+                failures.lock().unwrap().push(format!("{}: internal error", f.display()));
+            }
+            let must_be_clean = !f.starts_with(root.join("tests/errors"));
+            if must_be_clean && !errors.is_empty() {
+                failures.lock().unwrap().push(format!("{}: {:?}", f.display(), errors));
+            }
+            for (i, line) in text.lines().enumerate() {
+                let chars: Vec<char> = line.chars().collect();
+                for c in 0..chars.len() {
+                    if chars[c].is_alphanumeric() && (c == 0 || !(chars[c - 1].is_alphanumeric() || chars[c - 1] == '_')) {
+                        let _ = ide::hover(&a, i as u32 + 1, c as u32 + 1);
+                        let _ = ide::definition(&a, i as u32 + 1, c as u32 + 1);
+                    }
+                }
+                if i % 15 == 1 && !line.trim().is_empty() {
+                    // at the end of the line, and inside its second word
+                    let col = chars.len() as u32 + 1;
+                    let _ = ide::complete(f, &text, &ws, i as u32 + 1, col);
+                    let _ = ide::signature_help(f, &text, &ws, i as u32 + 1, col.saturating_sub(1).max(1));
+                    let words: Vec<usize> = (0..chars.len()).filter(|&c| chars[c].is_alphabetic() && (c == 0 || !chars[c - 1].is_alphanumeric())).collect();
+                    if let Some(&w) = words.get(1) {
+                        let _ = ide::complete(f, &text, &ws, i as u32 + 1, w as u32 + 2);
+                    }
                 }
             }
-            if i % 15 == 1 && !line.trim().is_empty() {
-                // at the end of the line, and inside its second word
-                let col = chars.len() as u32 + 1;
-                let _ = ide::complete(f, &text, &ws, i as u32 + 1, col);
-                let _ = ide::signature_help(f, &text, &ws, i as u32 + 1, col.saturating_sub(1).max(1));
-                let words: Vec<usize> = (0..chars.len()).filter(|&c| chars[c].is_alphabetic() && (c == 0 || !chars[c - 1].is_alphanumeric())).collect();
-                if let Some(&w) = words.get(1) {
-                    let _ = ide::complete(f, &text, &ws, i as u32 + 1, w as u32 + 2);
-                }
-            }
+            let _ = ide::document_symbols(&text);
         }
-        let _ = ide::document_symbols(&text);
-    }
+    };
+    let threads = std::thread::available_parallelism().map(|n| n.get().clamp(1, 8)).unwrap_or(1);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, check).unwrap();
+        }
+    });
+    let failures = failures.into_inner().unwrap();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(PANICS.load(std::sync::atomic::Ordering::SeqCst), 0, "the analysis panicked");
 }
@@ -564,4 +575,253 @@ fn value_types() {
     assert!(way.contains(&"UP".to_string()) && way.contains(&"values".to_string()), "{:?}", way);
     let spot = complete("s.");
     assert!(spot.contains(&"way".to_string()), "{:?}", spot);
+}
+
+// ---------------------------------------------------------------------- completion by type
+const TYPED: &str = r#"@using sdk 1
+using stdio as stdio
+
+public enum Mood { HAPPY, SAD }
+
+public class Animal {
+    public String name = "x"
+    public Int32 legs = 4
+    public Animal() {}
+    public function String greet() { return this.name.clone() }
+    public function Boolean isBig() { return legs > 4 }
+    public function void rest() {}
+}
+
+public class Dog extends Animal {
+    public Dog() {}
+}
+
+public abstract class Shape {
+    public Shape() {}
+}
+
+function Int64 total(Int64 a, Int64 b) { return a + b }
+function void say(String text) { stdio.println(text) }
+function void change(*Animal a) { a.legs = 3 }
+function Mood mood(Mood m) { return m }
+
+function void main() {
+    Int64 count = 3
+    Int32 small = 2
+    Float64 ratio = 0.5
+    String title = "t"
+    Boolean ready = true
+    Animal pet = new Animal()
+    Dog rex = new Dog()
+    Int64[] xs = [1, 2]
+    String? maybe = null
+    //MARK
+    Int64 later = 1
+}
+"#;
+
+fn typed(code: &str) -> ide::Completion {
+    let at = code.find('|').unwrap();
+    let src = TYPED.replace("    //MARK", &format!("    {}", code.replacen('|', "", 1)));
+    let line = TYPED.lines().position(|l| l.contains("//MARK")).unwrap() as u32 + 1;
+    ide::complete(&main_path(), &src, &Workspace::default(), line, 5 + code[..at].chars().count() as u32).unwrap_or_else(|| panic!("no completion for {}", code))
+}
+
+/// The candidates of `code` that fit, best first, and how `label` fits.
+fn fit(c: &ide::Completion, label: &str) -> Option<ide::Fit> {
+    c.items.iter().find(|i| i.label == label).map(|i| i.fit)
+}
+
+#[test]
+fn completion_compares_types() {
+    use ide::Fit::*;
+    let c = typed("Int64 n = |");
+    assert_eq!(c.needs.as_deref(), Some("Int64"));
+    assert_eq!((fit(&c, "count"), fit(&c, "small"), fit(&c, "ratio"), fit(&c, "title"), fit(&c, "total")), (Some(Exact), Some(Converts), Some(Mismatch), Some(Mismatch), Some(Exact)));
+    assert_eq!(c.items[0].label, "count");
+    assert_eq!(c.items[0].value, "Int64");
+    // what is declared later, or by this very line, is no candidate; neither are other keywords
+    for no in ["later", "n", "for", "return", "class"] {
+        assert_eq!(fit(&c, no), None, "{}", no);
+    }
+    // a partly written name, and members
+    assert_eq!(typed("Int64 n = co|").items[0].label, "count");
+    let c = typed("Boolean b = pet.|");
+    assert_eq!((c.items[0].label.as_str(), fit(&c, "greet"), fit(&c, "rest"), fit(&c, "legs")), ("isBig", Some(Mismatch), Some(Mismatch), Some(Mismatch)));
+    let c = typed("String s = pet.|");
+    assert_eq!(c.items[0].fit, Exact);
+    assert!(fit(&c, "name") == Some(Exact) && fit(&c, "greet") == Some(Exact) && fit(&c, "legs") == Some(Mismatch));
+    // built-in members too
+    let c = typed("Int64 n = title.|");
+    assert_eq!((fit(&c, "length"), fit(&c, "trim")), (Some(Exact), Some(Mismatch)));
+    let c = typed("Int64 n = xs.|");
+    assert_eq!((fit(&c, "first"), fit(&c, "slice"), fit(&c, "sort")), (Some(Exact), Some(Mismatch), Some(Mismatch)));
+    // conditions, comparisons and arithmetic
+    let c = typed("if (|) { }");
+    assert_eq!((c.items[0].label.as_str(), fit(&c, "count"), fit(&c, "true")), ("ready", Some(Mismatch), Some(Exact)));
+    let c = typed("Boolean b = small == |");
+    assert_eq!((fit(&c, "small"), fit(&c, "count"), fit(&c, "title")), (Some(Exact), Some(Converts), Some(Mismatch)));
+    let c = typed("count += |");
+    assert_eq!((fit(&c, "count"), fit(&c, "title")), (Some(Exact), Some(Mismatch)));
+    // text takes everything but a call without a result
+    let c = typed("String s = title + |");
+    assert_eq!((fit(&c, "count"), fit(&c, "say")), (Some(Unknown), Some(Mismatch)));
+    let c = typed("for (x in |) { }");
+    assert_eq!((c.items[0].label.as_str(), fit(&c, "count")), ("xs", Some(Mismatch)));
+    // subclasses fit, abstract classes cannot be made
+    let c = typed("Animal a = |");
+    assert_eq!((fit(&c, "pet"), fit(&c, "rex"), fit(&c, "new Animal"), fit(&c, "title")), (Some(Exact), Some(Converts), Some(Exact), Some(Mismatch)));
+    let c = typed("Animal a = new |");
+    assert_eq!((c.items[0].label.as_str(), fit(&c, "Dog"), fit(&c, "Shape"), fit(&c, "Mood")), ("Animal", Some(Converts), None, None));
+    // nullable
+    assert_eq!(fit(&typed("String s = |"), "maybe"), Some(Mismatch));
+    let c = typed("String? s = |");
+    assert_eq!((fit(&c, "maybe"), fit(&c, "title"), fit(&c, "null")), (Some(Exact), Some(Exact), Some(Converts)));
+    // in a branch where it cannot be null
+    assert_eq!(fit(&typed("if (maybe != null) { String s = | }"), "maybe"), Some(Exact));
+}
+
+#[test]
+fn completion_of_arguments() {
+    use ide::Fit::*;
+    // also while arguments are missing
+    for code in ["total(|)", "total(1, |)", "total(count, |", "Int64 k = total(|)"] {
+        let c = typed(code);
+        assert_eq!((c.items[0].label.as_str(), fit(&c, "title")), ("count", Some(Mismatch)), "{}", code);
+    }
+    let c = typed("say(|)");
+    assert_eq!((c.items[0].label.as_str(), c.needs.as_deref()), ("title", Some("String")));
+    // the first of `from` and `(from, to)`
+    let c = typed("title.substring(|)");
+    assert_eq!((c.items[0].label.as_str(), fit(&c, "title")), ("count", Some(Mismatch)));
+    let c = typed("xs.add(|)");
+    assert_eq!((c.items[0].label.as_str(), c.needs.as_deref()), ("count", Some("Int64")));
+    // a mutable reference is written with `*`
+    let c = typed("change(|)");
+    let pet = c.items.iter().find(|i| i.label == "pet").unwrap();
+    assert_eq!((pet.fit, pet.prefix), (Exact, "*"));
+    let c = typed("change(*|)");
+    let pet = c.items.iter().find(|i| i.label == "pet").unwrap();
+    assert_eq!((pet.fit, pet.prefix), (Exact, ""));
+    // the values of an enum
+    let c = typed("mood(|)");
+    assert_eq!(c.items[0].label, "Mood.HAPPY");
+    assert_eq!(c.items.iter().filter(|i| i.label.starts_with("Mood.")).count(), 2);
+}
+
+#[test]
+fn completion_offers_valid_names() {
+    // moved away: reading it would be an error
+    let src = TYPED.replace("    //MARK", "    Animal other = pet\n    Animal third = ");
+    let (l, _) = pos(&src, "Animal third", 0, 0);
+    let d = ide::complete(&main_path(), &src, &Workspace::default(), l, 20).unwrap();
+    assert!(d.items.iter().any(|i| i.label == "other") && !d.items.iter().any(|i| i.label == "pet"), "{:?}", labels(&d.items));
+    // statements begin with other words than values
+    let c = typed("|");
+    let l = labels(&c.items);
+    assert!(l.contains(&"return") && l.contains(&"for") && !l.contains(&"class") && !l.contains(&"extends") && !l.contains(&"and"), "{:?}", l);
+    // members of a class, and the top of a file
+    let src = TYPED.replace("    public Dog() {}", "    pu");
+    let (l, col) = pos(&src, "    pu\n", 0, 6);
+    let d = ide::complete(&main_path(), &src, &Workspace::default(), l, col).unwrap();
+    assert!(d.items.iter().any(|i| i.label == "public") && !d.items.iter().any(|i| i.label == "return" || i.label == "count"), "{:?}", labels(&d.items));
+    let src = TYPED.replace("function Int64 total", "fu\nfunction Int64 total");
+    let (l, col) = pos(&src, "fu\n", 0, 2);
+    let d = ide::complete(&main_path(), &src, &Workspace::default(), l, col).unwrap();
+    assert!(d.items.iter().any(|i| i.label == "function") && !d.items.iter().any(|i| i.label == "return"), "{:?}", labels(&d.items));
+    // only exceptions can be caught
+    let c = typed("try { say(\"a\") } catch (|) { }");
+    let l = labels(&c.items);
+    assert!(l.contains(&"RuntimeException") && !l.contains(&"Animal") && !l.contains(&"Int64"), "{:?}", l);
+    // nothing in a number
+    let src = TYPED.replace("    //MARK", "    Int64 n = 12");
+    let (l, col) = pos(&src, "n = 12", 0, 6);
+    assert!(ide::complete(&main_path(), &src, &Workspace::default(), l, col).is_none());
+}
+
+// ---------------------------------------------------------------------- lint
+fn lints(src: &str) -> Vec<(String, u32)> {
+    let a = analyze(src);
+    assert!(a.diags.iter().all(|d| d.severity != l2::diag::Severity::Error), "{:?}", a.diags);
+    a.lints.iter().map(|l| (l.rule.to_string(), l.line)).collect()
+}
+
+#[test]
+fn lint_rules() {
+    let src = r#"@using sdk 1
+using stdio as stdio
+using io.File as File
+using io.Path as Path
+
+public class Lamp implements Droppable {
+    private Int64 used = 1
+    private Int64 idle = 2
+    public Lamp() {}
+    @Override
+    public function void drop() { stdio.println(f"{this.used}") }
+    private function void never() {}
+}
+
+function Int64 early(Int64 x) {
+    if (x > 1) {
+        return 1
+        stdio.println("no")
+    }
+    return 2
+}
+
+function void lonely() {}
+
+function void main() {
+    Int64 spare = 1
+    Int64 written = 1
+    written = 2
+    Lamp guard = new Lamp()
+    Int64 y = early(3)
+    if (true) { stdio.println(Path.join("a", "b")) }
+    if (y == y) { stdio.println("same") }
+    Boolean on = y > 2
+    if (on == true) { stdio.println("on") }
+    y = y
+    try { stdio.println(f"{y / 1}") } catch (RuntimeException e) { }
+    try { stdio.println("b") } catch (RuntimeException e) {
+        // nothing to do
+    }
+    Int64 quiet = 1 // lint: ignore
+    Int64 loud = 1 // lint: ignore naming
+}
+"#;
+    let line = |s: &str| pos(src, s, 0, 0).0;
+    let mut want: Vec<(String, u32)> = [
+        ("unused-import", "using io.File"),
+        ("unused-private", "idle"),
+        ("unused-private", "never"),
+        ("unreachable-code", "stdio.println(\"no\")"),
+        ("unused-function", "lonely"),
+        ("unused-variable", "spare"),
+        ("unused-variable", "written = 1"),
+        ("constant-condition", "if (true)"),
+        ("self-compare", "y == y"),
+        ("boolean-literal-compare", "on == true"),
+        ("self-assign", "    y = y"),
+        ("empty-catch", "y / 1"),
+        ("unused-variable", "loud"),
+    ]
+    .iter()
+    .map(|(r, s)| (r.to_string(), line(s)))
+    .collect();
+    want.sort_by_key(|x| x.1);
+    assert_eq!(lints(src), want);
+}
+
+/// A module of a program with manual memory management is checked by the rules of that program.
+#[test]
+fn modules_follow_the_memory_mode_of_their_program() {
+    let root = dir().join("manualtest");
+    std::fs::create_dir_all(root.join("parts")).unwrap();
+    std::fs::write(root.join("app.l2"), "@using sdk 1\n@compiler(MemoryManagement=manual)\nusing parts.Box as Box\nfunction void main() {\n    Box b = new Box()\n}\n").unwrap();
+    let part = "@using sdk 1\npublic class Box {\n    private String name = \"a\"\n    public Box() {}\n    public function String get() { return name }\n    public function String other() {\n        String t = name\n        return t\n    }\n}\n";
+    let ws = Workspace { roots: vec![root.clone()], ..Default::default() };
+    let a = ide::analyze(&root.join("parts/Box.l2"), part, &ws, Want::Refs, None);
+    assert!(a.diags.is_empty(), "{:?}", a.diags);
 }

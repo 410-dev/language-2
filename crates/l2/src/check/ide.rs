@@ -4,9 +4,9 @@
 //! Nothing is recorded, and nothing changes, when `ide` is `None` (normal compilation).
 
 use super::*;
-use crate::ast::ExprKind as A;
+use crate::ast::{BinOp, ExprKind as A};
 use crate::ide::builtins::{self, Recv};
-use crate::ide::{text, CompItem, IdeRef, SigInfo, SymKind};
+use crate::ide::{text, CompItem, Fit, IdeRef, SigInfo, SymKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -16,6 +16,20 @@ pub enum Want {
     Completion,
     /// Signatures of the call whose callee name is at the target position.
     Signature,
+}
+
+/// The type that the completed place needs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Slot {
+    /// Anything, or not known.
+    #[default]
+    Any,
+    /// One of these: a declared type, or the parameters of several overloads.
+    OneOf(Vec<Type>),
+    /// A number that arithmetic or a comparison can combine with this one.
+    Number(Type),
+    /// Something `for (x in ...)` can walk through.
+    Iterable,
 }
 
 pub struct IdeRec {
@@ -28,6 +42,12 @@ pub struct IdeRec {
     pub target: Option<(u32, u32)>,
     pub want: Want,
     pub completion: Option<Vec<CompItem>>,
+    /// What the completed place needs. `slot_fixed`: checks of the same expression with fewer
+    /// facts do not change it any more.
+    pub slot: Slot,
+    slot_fixed: bool,
+    /// `slot` as shown to the user.
+    pub needs: Option<String>,
     pub signatures: Option<Vec<SigInfo>>,
     /// Callee names of the calls being checked: (position, name, recorded).
     calls: Vec<(Span, String, bool)>,
@@ -43,6 +63,9 @@ impl IdeRec {
             target,
             want,
             completion: None,
+            slot: Slot::Any,
+            slot_fixed: false,
+            needs: None,
             signatures: None,
             calls: Vec::new(),
             seen: HashSet::new(),
@@ -199,7 +222,7 @@ impl<'a> Checker<'a> {
         if pos.file != r.file || !r.seen.insert((pos.line, pos.col)) {
             return;
         }
-        r.refs.push(IdeRef { line: pos.line, col: pos.col, len: len as u32, kind, code, about, doc, def });
+        r.refs.push(IdeRef { line: pos.line, col: pos.col, len: len as u32, kind, code, about, doc, def, releases: false });
     }
 
     /// Short name of a type for display.
@@ -379,6 +402,32 @@ impl<'a> Checker<'a> {
         let Some(pos) = self.ide_name_pos(span, &info.name) else { return };
         let code = self.local_code(&info.name, &info.ty);
         self.ide_add(pos, info.name.chars().count(), SymKind::Variable, code, "local variable".into(), None, Some((pos, info.name.clone())));
+        let releases = self.ide_releases(&info.ty, 0);
+        if let Some(last) = self.ide.as_mut().and_then(|r| r.refs.last_mut()).filter(|r| (r.line, r.col) == (pos.line, pos.col)) {
+            last.releases = releases;
+        }
+    }
+
+    /// Whether releasing a value of this type can have an effect.
+    fn ide_releases(&self, t: &Type, depth: u32) -> bool {
+        match t {
+            Type::Class(c) => {
+                let mut cur = Some(*c);
+                while let Some(k) = cur {
+                    let ci = &self.classes[k as usize];
+                    if ci.drop_fn.is_some() || self.cmeta[k as usize].methods.iter().any(|m| m.name == "drop") {
+                        return true;
+                    }
+                    cur = ci.parent;
+                }
+                depth > 4 || self.classes[*c as usize].fields.iter().any(|f| self.ide_releases(&f.ty, depth + 1))
+            }
+            Type::Array(e) | Type::Nullable(e) => self.ide_releases(e, depth),
+            Type::Dict(k, v) => self.ide_releases(k, depth) || self.ide_releases(v, depth),
+            Type::Union(ts) | Type::Tuple(ts) => ts.iter().any(|t| self.ide_releases(t, depth)),
+            Type::Iface(_) | Type::Dyn | Type::Func(..) => true,
+            _ => false,
+        }
     }
 
     /// Marks the local declared last as a parameter.
@@ -752,7 +801,9 @@ impl<'a> Checker<'a> {
         }
         match self.ide_want() {
             Want::Completion => {
-                let items = self.ide_scope_items();
+                let mut items = self.ide_scope_items();
+                self.ide_suggest_values(&mut items);
+                self.ide_rate(&mut items);
                 self.ide.as_mut().unwrap().completion = Some(items);
             }
             Want::Signature if call => {
@@ -779,7 +830,8 @@ impl<'a> Checker<'a> {
         self.ide.as_mut().unwrap().target = saved;
         match want {
             Want::Completion => {
-                let items = self.ide_member_items(&src);
+                let mut items = self.ide_member_items(&src);
+                self.ide_rate(&mut items);
                 self.ide.as_mut().unwrap().completion = Some(items);
             }
             Want::Signature => {
@@ -798,7 +850,16 @@ impl<'a> Checker<'a> {
         match self.ide_want() {
             Want::Completion => {
                 let m = self.ide_module();
-                let items = self.ide_type_items(m, ctor.is_some());
+                let mut items = self.ide_type_items(m, ctor.is_some());
+                let slot = self.ide.as_ref().map(|r| r.slot.clone()).unwrap_or_default();
+                if ctor.is_some() || slot != Slot::Any {
+                    self.ide_type_values(&mut items, ctor.is_some());
+                    self.ide_rate(&mut items);
+                    if ctor.is_none() {
+                        // `catch (`: only exceptions can stand here
+                        items.retain(|i| matches!(i.fit, Fit::Exact | Fit::Converts));
+                    }
+                }
                 self.ide.as_mut().unwrap().completion = Some(items);
             }
             Want::Signature => {
@@ -808,6 +869,324 @@ impl<'a> Checker<'a> {
                 }
             }
             Want::Refs => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ types of the place
+    /// The position of the name that completion would replace in `e`: `x`, `x()`, `a.x`, `a.x()`.
+    fn ide_slot_pos(&self, e: &ast::Expr) -> Option<Span> {
+        match &e.kind {
+            A::Ident(_) => Some(e.span),
+            A::Member(..) => self.ide_member_pos(e.span),
+            A::Call(f, _) => self.ide_slot_pos(f),
+            A::New(c, _) => self.ide_slot_pos(c),
+            A::Index(b, _) if matches!(b.kind, A::Ident(_)) => None,
+            _ => None,
+        }
+    }
+
+    pub fn ide_completing(&self) -> bool {
+        self.ide.as_ref().map(|r| r.want == Want::Completion && r.completion.is_none()).unwrap_or(false)
+    }
+
+    /// Notes what the expression `e` is needed for, if it is the one being completed. `fixed`:
+    /// this says more than the type it will be checked against.
+    pub fn ide_expect(&mut self, e: &ast::Expr, slot: Slot, fixed: bool) {
+        if !self.ide_completing() {
+            return;
+        }
+        if let A::Unary(ast::UnOp::Ref | ast::UnOp::RefMut, inner) = &e.kind {
+            let slot = match slot {
+                Slot::OneOf(ts) => Slot::OneOf(ts.into_iter().map(|t| t.deref().clone()).collect()),
+                s => s,
+            };
+            return self.ide_expect(inner, slot, fixed);
+        }
+        let Some(pos) = self.ide_slot_pos(e) else { return };
+        if !self.ide_is_target(pos) {
+            return;
+        }
+        let r = self.ide.as_mut().unwrap();
+        if !r.slot_fixed || fixed {
+            r.slot = slot;
+            r.slot_fixed = fixed;
+        }
+    }
+
+    pub fn ide_expect_type(&mut self, e: &ast::Expr, expected: Option<&Type>) {
+        if let Some(t) = expected.filter(|t| !t.is_error()) {
+            self.ide_expect(e, Slot::OneOf(vec![t.clone()]), false);
+        }
+    }
+
+    /// The operand of `op` next to one of type `other`.
+    pub fn ide_expect_operand(&mut self, e: &ast::Expr, op: BinOp, other: &Type) {
+        if !self.ide_completing() {
+            return;
+        }
+        let t = other.deref();
+        let slot = match op {
+            // a String takes anything; its own `+` is no reason to prefer Strings
+            BinOp::Add if *t == Type::Str => Slot::Any,
+            _ if t.is_numeric() => Slot::Number(t.clone()),
+            BinOp::Eq | BinOp::Ne if !t.is_error() => Slot::OneOf(vec![t.clone(), t.clone().nullable()]),
+            _ if t.is_error() || self.is_object(t) => Slot::Any,
+            _ => Slot::OneOf(vec![t.clone()]),
+        };
+        self.ide_expect(e, slot, true);
+    }
+
+    /// The arguments of a call with several possible signatures: each may be what any signature
+    /// with enough parameters has in its place.
+    pub fn ide_expect_args(&mut self, cands: &[(Vec<Type>, Vec<String>)], args: &'a [ast::Arg]) {
+        if !self.ide_completing() {
+            return;
+        }
+        for (i, a) in args.iter().enumerate() {
+            let mut ts: Vec<Type> = Vec::new();
+            for (params, names) in cands.iter().filter(|c| c.0.len() >= args.len()) {
+                let k = match &a.name {
+                    Some(n) => names.iter().position(|x| x == n),
+                    None => Some(i),
+                };
+                if let Some(t) = k.and_then(|k| params.get(k)) {
+                    // the arguments before it decide which signatures are left
+                    let mut fits = |j: usize, b: &ast::Arg| match &b.value.kind {
+                        A::Int(_) | A::Float(_) | A::Str(_) | A::Bool(_) | A::Null | A::FStr(_) => {
+                            matches!(&b.value.kind, A::Str(_) | A::FStr(_) if self.assignable(&Type::Str, &params[j]))
+                                || matches!(&b.value.kind, A::Bool(_) if self.assignable(&Type::Bool, &params[j]))
+                                || self.literal_fits_pub(&b.value, &params[j])
+                        }
+                        A::Ident(n) => self.lookup_local(n).map(|id| self.assignable(self.local_ty(id).deref(), params[j].deref())).unwrap_or(true),
+                        _ => true,
+                    };
+                    let left = a.name.is_some() || args.iter().take(i).enumerate().all(|(j, b)| fits(j, b));
+                    if left && !ts.contains(t) {
+                        ts.push(t.clone());
+                    }
+                }
+            }
+            if !ts.is_empty() {
+                self.ide_expect(&a.value, Slot::OneOf(ts), true);
+            }
+        }
+    }
+
+    /// Checks the arguments of a call that has the wrong number of them, so that the names in
+    /// them are known to the editor. What is wrong in them is not reported.
+    pub fn ide_visit_args(&mut self, args: &'a [ast::Arg]) {
+        if self.ide.is_none() {
+            return;
+        }
+        let nd = self.diags.len();
+        for a in args {
+            if !matches!(a.value.kind, A::Lambda { .. }) {
+                self.expr(&a.value, None);
+            }
+        }
+        self.diags.truncate(nd);
+    }
+
+    // ------------------------------------------------------------------ comparing types
+    /// How a value of type `t` fits the completed place.
+    fn ide_fit(&self, t: &Type) -> Fit {
+        let slot = match &self.ide {
+            Some(r) => &r.slot,
+            None => return Fit::Unknown,
+        };
+        if t.is_error() {
+            return Fit::Unknown;
+        }
+        let d = t.deref();
+        match slot {
+            Slot::Any => Fit::Unknown,
+            Slot::Number(n) => {
+                if d == n {
+                    Fit::Exact
+                } else if common_numeric(d, n).is_some() {
+                    Fit::Converts
+                } else {
+                    Fit::Mismatch
+                }
+            }
+            Slot::Iterable => match d {
+                Type::Array(_) | Type::Dict(..) => Fit::Exact,
+                Type::Dyn => Fit::Unknown,
+                _ => Fit::Mismatch,
+            },
+            Slot::OneOf(ts) => {
+                if *d == Type::Void {
+                    return Fit::Mismatch;
+                }
+                if ts.iter().any(|x| x.deref() == d || x.deref().non_null() == *d) {
+                    return Fit::Exact;
+                }
+                if ts.iter().any(|x| *x.deref() == Type::Dyn) {
+                    return Fit::Unknown;
+                }
+                if ts.iter().any(|x| match x {
+                    Type::Ref(true, inner) => **inner == *d,
+                    x => self.assignable(t, x) || self.assignable(d, x),
+                }) {
+                    return Fit::Converts;
+                }
+                Fit::Mismatch
+            }
+        }
+    }
+
+    /// Compares every candidate with what the place needs and describes both.
+    fn ide_rate(&mut self, items: &mut [CompItem]) {
+        let slot = self.ide.as_ref().map(|r| r.slot.clone()).unwrap_or_default();
+        let only_mutable = matches!(&slot, Slot::OneOf(ts) if ts.iter().all(|t| matches!(t, Type::Ref(true, _))));
+        for it in items.iter_mut() {
+            let Some(t) = it.ty.clone() else { continue };
+            it.value = self.ide_tname(&t);
+            it.fit = self.ide_fit(&t);
+            // a function itself, where a function value is needed
+            if let (Slot::OneOf(ts), SymKind::Function, Some((span, name))) = (&slot, it.kind, &it.def) {
+                let sig = self.sigs.iter().zip(self.funcs.iter()).find(|(_, f)| f.span == *span && f.name.rsplit('.').next() == Some(name.as_str())).map(|(s, _)| Type::Func(s.params.clone(), Box::new(s.ret.clone())));
+                if let Some(f) = sig.filter(|f| ts.iter().any(|t| self.assignable(f, t))) {
+                    it.value = self.ide_tname(&f);
+                    it.fit = Fit::Exact;
+                    it.takes_args = None;
+                }
+            }
+            if matches!(t, Type::Func(..)) && it.fit != Fit::Mismatch && slot != Slot::Any {
+                it.takes_args = None; // the function value itself, not a call of it
+            }
+            if only_mutable && it.fit != Fit::Mismatch && !matches!(t, Type::Ref(true, _)) && matches!(it.kind, SymKind::Variable | SymKind::Field) && !self.manual() {
+                it.prefix = "*";
+            }
+        }
+        let needs = match &slot {
+            Slot::Any => None,
+            Slot::Number(t) => Some(self.ide_tname(t)),
+            Slot::Iterable => Some("T[] | Dictionary[K, V]".to_string()),
+            Slot::OneOf(ts) => {
+                let mut names: Vec<String> = Vec::new();
+                for t in ts {
+                    let n = self.ide_tname(t);
+                    if !names.contains(&n) && !names.contains(&n.trim_end_matches('?').to_string()) {
+                        names.push(n);
+                    }
+                }
+                Some(names.join(" | "))
+            }
+        };
+        if let Some(r) = self.ide.as_mut() {
+            r.needs = needs;
+        }
+    }
+
+    /// Values that can be written for the needed type itself: the values of an enum, and a new
+    /// object of a class.
+    fn ide_suggest_values(&mut self, items: &mut Vec<CompItem>) {
+        let ts = match self.ide.as_ref().map(|r| r.slot.clone()) {
+            Some(Slot::OneOf(ts)) => ts,
+            _ => return,
+        };
+        let m = self.ide_module();
+        for t in ts {
+            let t = t.deref().non_null();
+            let Type::Class(c) = t else { continue };
+            let meta = &self.cmeta[c as usize];
+            let fqn = meta.template.clone();
+            let simple = fqn.rsplit('.').next().unwrap_or(&fqn).to_string();
+            if !self.find_type(m, &simple).ok().flatten().map(|f| f == fqn).unwrap_or(false) {
+                continue;
+            }
+            if let Some(vs) = self.enum_variants(&t) {
+                for (n, _) in vs {
+                    let label = format!("{}.{}", simple, n);
+                    if !items.iter().any(|i| i.label == label) {
+                        let def = self.field_def(c, &n);
+                        items.push(CompItem { label, kind: SymKind::Constant, detail: format!("enum {}", simple), def, ty: Some(t.clone()), ..Default::default() });
+                    }
+                }
+                continue;
+            }
+            let Some(d) = meta.decl else { continue };
+            if d.mods.is_abstract || d.kind == ast::ClassKind::Opaque || !meta.targs.is_empty() {
+                continue;
+            }
+            let sigs = self.ctor_sigs(c);
+            if let Some(s) = sigs.first() {
+                let word = if self.value_class(&t).is_some() { "" } else { "new " };
+                items.push(CompItem {
+                    label: format!("{}{}", word, simple),
+                    kind: SymKind::Constructor,
+                    detail: s.label.clone(),
+                    def: s.def.clone(),
+                    takes_args: Some(sigs.iter().any(|s| !s.params.is_empty())),
+                    ty: Some(t.clone()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Gives class names the type of their objects (`new |`, `catch (|`) and leaves out the ones
+    /// that `new` cannot make.
+    fn ide_type_values(&mut self, items: &mut Vec<CompItem>, ctor: bool) {
+        let m = self.ide_module();
+        let slot = self.ide.as_ref().map(|r| r.slot.clone()).unwrap_or_default();
+        items.retain_mut(|it| {
+            let Ok(Some(fqn)) = self.find_type(m, &it.label) else { return !ctor };
+            let Some((_, d)) = self.class_decls.get(&fqn) else { return !ctor };
+            if ctor && (d.mods.is_abstract || !matches!(d.kind, ast::ClassKind::Class | ast::ClassKind::Struct)) {
+                return false;
+            }
+            it.ty = match &slot {
+                // `Box[Int64] b = new |`: the generic class of the needed type
+                Slot::OneOf(ts) if !d.type_params.is_empty() => {
+                    ts.iter().map(|t| t.deref().non_null()).find(|t| matches!(t, Type::Class(c) if self.cmeta[*c as usize].template == fqn))
+                }
+                _ => self.class_by_name(&fqn).map(Type::Class),
+            };
+            if ctor && it.ty.is_none() {
+                it.ty = Some(Type::Error);
+            }
+            if ctor {
+                it.takes_args = Some(d.ctors.iter().any(|c| !c.params.is_empty()) || d.kind == ast::ClassKind::Struct);
+                it.kind = SymKind::Constructor;
+            }
+            true
+        });
+        for it in items.iter_mut() {
+            if it.ty == Some(Type::Error) {
+                it.ty = None;
+            }
+        }
+    }
+
+    /// The result type of a built-in member; `None` when it depends on the arguments.
+    fn builtin_value(&self, ret: &str, recv: &Type) -> Option<Type> {
+        let r = ret.trim();
+        if let Some(x) = r.strip_suffix("[]") {
+            return Some(Type::Array(Box::new(self.builtin_value(x, recv)?)));
+        }
+        if let Some(x) = r.strip_suffix('?') {
+            return Some(self.builtin_value(x, recv)?.nullable());
+        }
+        if let Some(x) = r.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+            let parts: Option<Vec<Type>> = split_params(x).iter().map(|p| self.builtin_value(p, recv)).collect();
+            return Some(Type::Tuple(parts?));
+        }
+        let recv = recv.deref().non_null();
+        match (r, &recv) {
+            ("Self", _) => Some(recv),
+            ("T", Type::Array(e)) => Some((**e).clone()),
+            ("K", Type::Dict(k, _)) => Some((**k).clone()),
+            ("V", Type::Dict(_, v)) => Some((**v).clone()),
+            ("R", Type::Func(_, r)) => Some((**r).clone()),
+            ("Float", Type::Float(_)) => Some(recv),
+            ("Float", _) => Some(Type::Float(l2_runtime::FloatTy::F64)),
+            ("void", _) => Some(Type::Void),
+            ("Boolean", _) => Some(Type::Bool),
+            ("String", _) => Some(Type::Str),
+            ("Bytes", _) => self.class_by_name("Bytes").map(Type::Class),
+            (n, _) => int_type_by_name(n).map(Type::Int).or_else(|| float_type_by_name(n).map(Type::Float)),
         }
     }
 
@@ -856,6 +1235,8 @@ impl<'a> Checker<'a> {
                 doc: None,
                 def: Some((m.span, m.name.clone())),
                 takes_args: Some(!params.is_empty()),
+                ty: if m.generic.is_some() { None } else { Some(m.ret.clone()) },
+                ..Default::default()
             });
         }
     }
@@ -892,7 +1273,7 @@ impl<'a> Checker<'a> {
         out
     }
 
-    fn builtin_items(&self, recvs: &[Recv], subst: &[(&str, String)], owner: &str, out: &mut Vec<CompItem>) {
+    fn builtin_items(&self, recvs: &[Recv], recv: &Type, subst: &[(&str, String)], owner: &str, out: &mut Vec<CompItem>) {
         for m in builtins::MEMBERS.iter().filter(|m| recvs.contains(&m.recv)) {
             if out.iter().any(|x| x.label == m.name) {
                 continue;
@@ -905,6 +1286,8 @@ impl<'a> Checker<'a> {
                 doc: Some(m.doc.to_string()),
                 def: None,
                 takes_args: m.params.map(|_| !params.is_empty() || builtins::MEMBERS.iter().any(|x| x.recv == m.recv && x.name == m.name && x.params.map(|p| !p.is_empty()).unwrap_or(false))),
+                ty: self.builtin_value(m.ret, recv),
+                ..Default::default()
             });
         }
     }
@@ -919,7 +1302,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let (code, _, def) = self.field_code(*c, i as u32);
-                    out.push(CompItem { label: f.name.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None });
+                    out.push(CompItem { label: f.name.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None, ty: Some(f.ty.clone()), ..Default::default() });
                 }
                 let ms = self.all_methods(Owner::Class(*c));
                 self.method_items(&ms, Some(false), out);
@@ -931,7 +1314,7 @@ impl<'a> Checker<'a> {
             _ => {}
         }
         let subst = self.builtin_subst(&t);
-        self.builtin_items(&Self::builtin_recvs(&t), &subst, &self.ide_tname(&t), out);
+        self.builtin_items(&Self::builtin_recvs(&t), &t, &subst, &self.ide_tname(&t), out);
     }
 
     fn static_items(&self, c: ClassId, out: &mut Vec<CompItem>) {
@@ -944,7 +1327,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 let (code, _, def) = self.static_code(c, n, s);
-                out.push(CompItem { label: n.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None });
+                out.push(CompItem { label: n.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None, ty: Some(self.globals[s.global as usize].ty.clone()), ..Default::default() });
             }
             cur = self.classes[cc as usize].parent;
         }
@@ -958,12 +1341,13 @@ impl<'a> Checker<'a> {
             doc: Some("배열 생성: `array()`는 빈 가변 길이 배열, `array(length = n)`은 길이 n의 배열.".into()),
             def: None,
             takes_args: Some(false),
-        });
+                ..Default::default()
+            });
     }
 
     fn type_item(&self, fqn: &str, label: String) -> CompItem {
         let (code, kind, def) = self.class_code(fqn);
-        CompItem { label, kind, detail: code, doc: None, def, takes_args: None }
+        CompItem { label, kind, detail: code, def, ..Default::default() }
     }
 
     /// Types visible by simple name in module `m`.
@@ -985,13 +1369,13 @@ impl<'a> Checker<'a> {
         }
         if !classes_only {
             for (n, d) in builtins::TYPES {
-                out.push(CompItem { label: n.to_string(), kind: SymKind::BuiltinType, detail: format!("built-in type {}", n), doc: Some(d.to_string()), def: None, takes_args: None });
+                out.push(CompItem { label: n.to_string(), kind: SymKind::BuiltinType, detail: format!("built-in type {}", n), doc: Some(d.to_string()), def: None, takes_args: None, ..Default::default() });
             }
             if let Some(ctx) = self.fstack.last() {
                 let mut tps: Vec<&String> = ctx.subst.keys().collect();
                 tps.sort();
                 for n in tps {
-                    out.push(CompItem { label: n.clone(), kind: SymKind::TypeParam, detail: format!("type parameter {}", n), doc: None, def: None, takes_args: None });
+                    out.push(CompItem { label: n.clone(), kind: SymKind::TypeParam, detail: format!("type parameter {}", n), doc: None, def: None, takes_args: None, ..Default::default() });
                 }
             }
         }
@@ -1002,24 +1386,27 @@ impl<'a> Checker<'a> {
     fn ide_scope_items(&mut self) -> Vec<CompItem> {
         let mut out: Vec<CompItem> = Vec::new();
         // locals, innermost first, through enclosing functions of lambdas
-        for ctx in self.fstack.iter().rev() {
+        for (depth, ctx) in self.fstack.iter().rev().enumerate() {
             for s in ctx.scopes.iter().rev() {
                 for (n, id) in s.names.iter().rev() {
                     if n == "this" || n == "_" || n.starts_with('$') || out.iter().any(|x| &x.label == n) {
                         continue;
                     }
                     let info = &ctx.locals[*id as usize];
+                    let ty = if depth == 0 { self.narrowed(*id) } else { None }.unwrap_or_else(|| info.ty.clone());
                     out.push(CompItem {
                         label: n.clone(),
                         kind: SymKind::Variable,
-                        detail: self.local_code(n, &info.ty),
+                        detail: self.local_code(n, &ty),
                         doc: None,
                         def: Some((info.span, n.clone())),
                         takes_args: match info.ty.deref() {
                             Type::Func(ps, _) => Some(!ps.is_empty()),
                             _ => None,
                         },
-                    });
+                        ty: Some(ty),
+                ..Default::default()
+            });
                 }
             }
             if ctx.kind != FuncKind::Lambda {
@@ -1040,7 +1427,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     let (code, _, def) = self.field_code(c, i as u32);
-                    members.push(CompItem { label: f.name.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None });
+                    members.push(CompItem { label: f.name.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None, ty: Some(f.ty.clone()), ..Default::default() });
                 }
                 let ms = self.all_methods(Owner::Class(c));
                 self.method_items(&ms, None, &mut members);
@@ -1053,7 +1440,7 @@ impl<'a> Checker<'a> {
                 for (n, s) in self.cmeta[cc as usize].statics.iter() {
                     if !n.starts_with("__") && !members.iter().any(|x| &x.label == n) {
                         let (code, _, def) = self.static_code(c, n, s);
-                        members.push(CompItem { label: n.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None });
+                        members.push(CompItem { label: n.clone(), kind: SymKind::Field, detail: code, doc: None, def, takes_args: None, ty: Some(self.globals[s.global as usize].ty.clone()), ..Default::default() });
                     }
                 }
                 cur = self.classes[cc as usize].parent;
@@ -1082,6 +1469,8 @@ impl<'a> Checker<'a> {
                 doc: None,
                 def: Some((fs[0].decl.span, n.clone())),
                 takes_args: Some(!params.is_empty()),
+                ty: fs[0].func.map(|f| self.sigs[f as usize].ret.clone()),
+                ..Default::default()
             });
         }
         // imported modules and packages
@@ -1097,7 +1486,7 @@ impl<'a> Checker<'a> {
                 Import::Module(mi) => format!("using {}", self.modules[*mi].name),
                 Import::Package(p) => format!("using {}", p),
             };
-            out.push(CompItem { label: alias.clone(), kind: SymKind::Module, detail, doc: None, def: None, takes_args: None });
+            out.push(CompItem { label: alias.clone(), kind: SymKind::Module, detail, doc: None, def: None, takes_args: None, ..Default::default() });
         }
         // types and keywords
         for it in self.ide_type_items(m, false) {
@@ -1107,7 +1496,16 @@ impl<'a> Checker<'a> {
         }
         for k in builtins::KEYWORDS {
             if !out.iter().any(|x| x.label == *k) {
-                out.push(CompItem { label: k.to_string(), kind: SymKind::Keyword, detail: String::new(), doc: None, def: None, takes_args: None });
+                let ty = match *k {
+                    "true" | "false" => Some(Type::Bool),
+                    "null" => Some(Type::Null),
+                    "this" => match self.current_class_pub() {
+                        Some(c) if !self.cur_ref().is_static => Some(Type::Class(c)),
+                        _ => continue,
+                    },
+                    _ => None,
+                };
+                out.push(CompItem { ty, label: k.to_string(), kind: SymKind::Keyword, detail: String::new(), doc: None, def: None, takes_args: None, ..Default::default() });
             }
         }
         out
@@ -1185,9 +1583,10 @@ impl<'a> Checker<'a> {
             }
             MemberSrc::BuiltinStatic(rs, owner) => {
                 let subst = vec![("Self", owner.clone())];
-                self.builtin_items(rs, &subst, owner, &mut out);
+                let own = builtin_type(owner).unwrap_or(Type::Error);
+                self.builtin_items(rs, &own, &subst, owner, &mut out);
             }
-            MemberSrc::Stdio => self.builtin_items(&[Recv::Stdio], &[], "stdio", &mut out),
+            MemberSrc::Stdio => self.builtin_items(&[Recv::Stdio], &Type::Void, &[], "stdio", &mut out),
             MemberSrc::Module(mi) => {
                 let mi = *mi;
                 let mut fnames: Vec<&String> = self.modules[mi].funcs.keys().collect();
@@ -1198,7 +1597,7 @@ impl<'a> Checker<'a> {
                     }
                     let fs = &self.modules[mi].funcs[n];
                     let (code, params) = self.fn_text(&fs[0]);
-                    out.push(CompItem { label: n.clone(), kind: SymKind::Function, detail: code, doc: None, def: Some((fs[0].decl.span, n.clone())), takes_args: Some(!params.is_empty()) });
+                    out.push(CompItem { label: n.clone(), kind: SymKind::Function, detail: code, doc: None, def: Some((fs[0].decl.span, n.clone())), takes_args: Some(!params.is_empty()), ty: fs[0].func.map(|f| self.sigs[f as usize].ret.clone()), ..Default::default() });
                 }
                 let pkg = self.modules[mi].package.clone();
                 for d in self.modules[mi].declared.iter() {
@@ -1223,7 +1622,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 for s in subs {
-                    out.push(CompItem { label: s.clone(), kind: SymKind::Module, detail: format!("package {}{}", prefix, s), doc: None, def: None, takes_args: None });
+                    out.push(CompItem { label: s.clone(), kind: SymKind::Module, detail: format!("package {}{}", prefix, s), doc: None, def: None, takes_args: None, ..Default::default() });
                 }
             }
             MemberSrc::Nothing => {}
@@ -1347,6 +1746,16 @@ impl<'a> Checker<'a> {
             }
             MemberSrc::Nothing => Vec::new(),
         }
+    }
+}
+
+/// The type written `name`, for the built-in types without arguments.
+fn builtin_type(name: &str) -> Option<Type> {
+    match name {
+        "String" => Some(Type::Str),
+        "Boolean" => Some(Type::Bool),
+        "IntLarge" => Some(Type::Big),
+        n => int_type_by_name(n).map(Type::Int).or_else(|| float_type_by_name(n).map(Type::Float)),
     }
 }
 

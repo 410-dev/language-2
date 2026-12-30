@@ -268,3 +268,52 @@ fn game_frame_editor() {
     // the width in the header of the PNG file
     assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 96);
 }
+
+/// Uses the code editor: completes a value of the needed type and a method, saves, and debugs
+/// the program with a conditional breakpoint, a step and a second breakpoint. The program writes
+/// down how far it came.
+#[test]
+fn code_editor() {
+    let project = std::env::temp_dir().join(format!("l2-code-{}", std::process::id()));
+    std::fs::create_dir_all(&project).unwrap();
+    let src = r#"@using sdk 1
+
+using io.File as File
+
+function void main(String[] args) {
+    String name = "a"
+    Int64 total = 1
+    //
+    for (Int64 i = 0; i < 9; i += 1) {
+        total += i
+        File.writeText("loop.txt", f"{i}")
+    }
+    File.writeText("after.txt", name + word)
+    File.writeText("last.txt", f"{more}")
+}
+"#;
+    std::fs::write(project.join("main.l2"), src).unwrap();
+    let out = Command::new(bin())
+        .args(["run", "--backend", "bytecode"])
+        .arg(root().join("../game-editor/CodeEditor.l2"))
+        .arg(&project)
+        .arg("--replay")
+        .arg(root().join("game/code.replay"))
+        .env("SDL_VIDEODRIVER", "dummy")
+        // its list of recent projects
+        .env("XDG_CONFIG_HOME", project.join("config"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let read = |f: &str| std::fs::read_to_string(project.join(f)).unwrap_or_default();
+    let (code, loops, after, last) = (read("main.l2"), read("loop.txt"), read("after.txt"), read("last.txt"));
+    let _ = std::fs::remove_dir_all(&project);
+    if stderr.contains("SDL3'") || stderr.contains("no usable font") {
+        eprintln!("skipping the test of the code editor: SDL 3.4 or a font was not found");
+        return;
+    }
+    assert!(out.status.success(), "{}", stderr);
+    assert!(code.contains("    Int64 more = total\n    String word = name.trim()\n"), "{}", code);
+    // stopped at i == 2 and stepped on to the line that writes; then went on to the second breakpoint
+    assert_eq!((loops.as_str(), after.as_str(), last.as_str()), ("8", "aa", ""), "{}", code);
+}

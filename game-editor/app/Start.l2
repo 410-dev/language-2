@@ -1,0 +1,135 @@
+@using sdk 1
+
+// app.Start: the first screen of the code editor when it is started without a file, for example
+// from the desktop: opens or makes a project, and remembers the last ones.
+
+using game.*
+using io.*
+using system.*
+using app.*
+
+public class Start {
+    // what was chosen: a file or folder; the owner takes it
+    public String? chosen
+    public String[] recent = []
+    private Ui ui
+    // the file dialog of the desktop while it is open
+    private Process? dialog
+    private String answer = ""
+
+    public Start(Ui ui) {
+        this.ui = ui
+        try {
+            if (File.exists(Start.listFile())) {
+                recent = File.readLines(Start.listFile()).filter((p) -> not p.isEmpty() and Path.exists(p))
+            }
+        } catch (RuntimeException e) {
+            recent = [] // a list that cannot be read is no reason not to start
+        }
+    }
+
+    private static function String listFile() {
+        String base = System.env("XDG_CONFIG_HOME") ?? (System.env("APPDATA") ?? "")
+        if (base.isEmpty()) { base = Path.join(Directory.home() ?? ".", ".config") }
+        return Path.join(base, "l2-studio", "recent.txt")
+    }
+
+    public function void remember(String path) {
+        recent = recent.filter((p) -> p != path)
+        recent.insert(0, path)
+        recent = recent.slice(0, recent.length().clamp(0, 12))
+        try {
+            Directory.create(Path.parent(Start.listFile())!, true)
+            File.writeText(Start.listFile(), recent.join("\n") + "\n")
+        } catch (IOException e) {
+            ui.say("최근 목록을 저장할 수 없습니다: " + e.getMessage(), Theme.WARN)
+        }
+    }
+
+    // asks with the desktop's own dialog, or for the path where there is none
+    private function void browse(Boolean folder) {
+        if (dialog != null) { return }
+        String[][] programs = [["zenity", "--file-selection", folder ? "--title=폴더 열기" : "--title=파일 열기"], ["kdialog", folder ? "--getexistingdirectory" : "--getopenfilename", Directory.home() ?? "."]]
+        if (folder) { programs[0].add("--directory") } else { programs[0].add("--file-filter=language-2 | *.l2") }
+        for (p in programs) {
+            try {
+                dialog = Process.start(p)
+                answer = ""
+                return
+            } catch (IOException e) {
+                continue // not installed
+            }
+        }
+        ui.ask("open path", folder ? "열 폴더의 경로" : "열 파일의 경로", Directory.home() ?? "")
+    }
+
+    public function Boolean isBusy() {
+        return dialog != null
+    }
+
+    private function void take(String path) {
+        if (path.isEmpty()) { return }
+        if (Path.exists(path)) { chosen = Path.absolute(path) } else { ui.say("없는 경로입니다: " + path, Theme.WARN) }
+    }
+
+    private function void make(String name) {
+        String folder = name.contains("/") or name.contains("\\") ? name : Path.join(Directory.home() ?? ".", name)
+        if (Path.exists(folder)) {
+            ui.say("이미 있습니다: " + folder, Theme.WARN)
+            return
+        }
+        try {
+            Directory.create(folder, true)
+            File.writeText(Path.join(folder, "main.l2"), "@using sdk 1\n\nusing stdio as stdio\n\nfunction void main() {\n    stdio.println(\"안녕하세요\")\n}\n")
+            chosen = Path.absolute(folder)
+        } catch (IOException e) {
+            ui.say("만들 수 없습니다: " + e.getMessage(), Theme.BAD)
+        }
+    }
+
+    // `back`: there is an open project to go back to. Returns whether to go back.
+    public function Boolean update(Boolean back) {
+        if (dialog != null) {
+            Boolean over = not dialog!.isAlive() and not dialog!.hasOutput()
+            answer += dialog!.read().decode()
+            if (over) {
+                dialog = null
+                this.take(answer.trim())
+            }
+        }
+        String? path = ui.answer("open path")
+        if (path != null) { this.take(path!.trim()) }
+        String? name = ui.answer("new project")
+        if (name != null and not name!.trim().isEmpty()) { this.make(name!.trim()) }
+
+        ui.fill(Rect(0.0, 0.0, ui.width, ui.height), Theme.BACK)
+        Float32 w = (ui.width - 80.0).clamp(300.0, 640.0)
+        Float32 x = (ui.width - w) / 2.0
+        Float32 y = 90.0
+        ui.text("L2 Studio", x, y, Theme.TEXT)
+        ui.smallText("language-2 코드 에디터", x, y + 24.0, Theme.DIM)
+        y += 64.0
+        if (ui.button(Rect(x, y, 130.0, 32.0), "폴더 열기...", false, dialog == null)) { this.browse(true) }
+        if (ui.button(Rect(x + 140.0, y, 130.0, 32.0), "파일 열기...", false, dialog == null)) { this.browse(false) }
+        if (ui.button(Rect(x + 280.0, y, 130.0, 32.0), "새 프로젝트...", false)) { ui.ask("new project", "새 프로젝트의 이름 (홈 폴더에 만듭니다)", "my-program") }
+        Boolean leave = back and (ui.button(Rect(x + 420.0, y, 90.0, 32.0), "돌아가기", false) or (not ui.isCovered() and ui.input.isPressed(Key.ESCAPE)))
+        y += 60.0
+        ui.smallText(recent.isEmpty() ? "최근에 연 것이 여기에 나옵니다." : "최근", x, y, Theme.DIM)
+        y += 24.0
+        for (p in recent) {
+            Rect row = Rect(x, y, w, 40.0)
+            y += 42.0
+            if (row.y + 40.0 > ui.height) { break }
+            Boolean over = ui.hovers(row)
+            ui.fill(row, over ? Theme.HOVER : Theme.PANEL)
+            ui.label(Rect(x + 12.0, row.y + 1.0, w - 24.0, 22.0), Path.fileName(p) ?? p, Theme.TEXT)
+            ui.smallLabel(Rect(x + 12.0, row.y + 20.0, w - 24.0, 18.0), p, Theme.DIM)
+            if (over) { ui.setCursor(Cursor.HAND) }
+            if (over and ui.pressed) {
+                ui.pressed = false
+                this.take(p)
+            }
+        }
+        return leave
+    }
+}

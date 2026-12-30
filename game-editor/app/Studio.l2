@@ -1,0 +1,1008 @@
+@using sdk 1
+
+// app.Studio: the window of the code editor: files on the left, code in the middle, problems,
+// output and bytecode below, and what the debugger knows on the right. Runs, builds and debugs
+// the program that the open file belongs to.
+
+using game.*
+using io.*
+using system.*
+using text.Regex
+using app.*
+
+// a file or folder in the tree
+public class FileRow {
+    public String path = ""
+    public String name = ""
+    public Int64 depth = 0
+    public Boolean folder = false
+    public FileRow() {}
+}
+
+// a program that runs along with the editor, and what it is for
+public class Task {
+    public Process process
+    public String kind
+    public String text = ""
+    public Task(Process process, String kind) {
+        this.process = process
+        this.kind = kind
+    }
+}
+
+public class Studio {
+    public Ui ui
+    public String root
+    public Language language
+    public Debugger debugger
+    public Console console = new Console()
+    public CodeView[] open = []
+    public Int64 current = 0
+
+    private static Immutable String[] RUNTIMES = ["bytecode", "interpreter", "compiler"]
+    private static Immutable String[] RUNTIME_NAMES = ["바이트코드", "인터프리터", "네이티브"]
+    // keywords on the buttons, their keys in the tooltips
+    private static Immutable String[] STEPS = ["다음 줄|F10|next", "안으로|F11|stepIn", "밖으로|Shift+F11|stepOut"]
+
+    // another project is wanted: the owner shows the first screen
+    public Boolean leaving = false
+
+    private Int64 made = 0
+    private FileRow[] rows = []
+    private Dictionary[String, Boolean] unfolded = {}
+    private Float64 listedAt = -100.0
+    private Boolean showFiles = true
+    private Float32 filesWidth = 230.0
+    private Float32 sideWidth = 330.0
+    private Float32 lowerHeight = 210.0
+    private Boolean showLower = true
+    // 0 = problems, 1 = output, 2 = bytecode
+    private Int64 tab = 0
+    private Int64 runtime = 0
+    // the program to run; "" = the one of the open file
+    private String entry = ""
+    private String arguments = ""
+    private Task? task
+    // the program that the running build makes
+    private String product = ""
+    private String typed = ""
+    private Int64 seenOutput = 0
+    private Int64 seenStop = 0
+    private Boolean debugging = false
+    private String expression = ""
+    // problems of files that are not open, from a check of the whole project
+    private Dictionary[String, Diagnostic[]] others = {}
+    // Ctrl+P
+    private Boolean finding = false
+    private String wanted = ""
+    private Int64 pick = 0
+    private String[] found = []
+    private String[] everything = []
+    // the row under the menu of the tree
+    private String menuPath = ""
+
+    public Studio(Ui ui, String root) {
+        this.ui = ui
+        this.root = Path.absolute(root)
+        this.language = new Language(this.root)
+        language.loadNames()
+        this.debugger = new Debugger(console)
+    }
+
+    // ------------------------------------------------------------------ files
+    private static function Boolean isText(String path) {
+        return path.matches(".*\\.(l2|md|txt|json|toml|yml|yaml|csv|xml|html|css|js|rs|py|sh|cfg|ini|out|err|in)") or (Path.fileName(path) ?? "").startsWith(".git")
+    }
+
+    // opens a file, or shows it when it is open; returns whether that worked
+    public function Boolean show(String path, Int64 line, Int64 column) {
+        String full = Path.absolute(path)
+        Int64 at = open.findIndex((v) -> v.path == full)
+        if (at < 0) {
+            if (not File.exists(full) or not Studio.isText(full)) {
+                ui.say("열 수 없는 파일입니다: " + (Path.fileName(full) ?? ""), Theme.WARN)
+                return false
+            }
+            try {
+                CodeView v = new CodeView(full, language, f"{made} code")
+                v.debugger = debugger
+                open.add(v)
+            } catch (RuntimeException e) {
+                ui.say("글이 아닌 파일입니다: " + (Path.fileName(full) ?? ""), Theme.WARN)
+                return false
+            }
+            made += 1
+            at = open.length() - 1
+        }
+        current = at
+        if (line >= 0) { open[at].goTo(line, column) }
+        ui.focus = open[at].id()
+        return true
+    }
+
+    public function Boolean isDirty() {
+        return open.any((v) -> v.isDirty())
+    }
+
+    public function void saveAll() {
+        for (v in open) { v.save() }
+    }
+
+    private function void closeTab(Int64 i) {
+        if (open[i].isDirty()) {
+            ui.say("먼저 저장하세요 (Ctrl+S).", Theme.WARN)
+            return
+        }
+        open.remove(i).close()
+        if (current > i or current >= open.length()) { current = (current - 1).clamp(0, 100000) }
+        ui.focus = open.isEmpty() ? "" : open[current].id()
+    }
+
+    private function void list() {
+        listedAt = ui.time
+        rows = []
+        this.listFolder(root, 0)
+    }
+
+    private function void listFolder(String folder, Int64 depth) {
+        String[] files = []
+        String[] names = []
+        try {
+            names = Directory.list(folder)
+        } catch (IOException e) {
+            return // removed in the meantime
+        }
+        for (n in names) {
+            if (n.startsWith(".") or n == "target" or n == "node_modules") { continue }
+            String p = Path.join(folder, n)
+            if (Path.isDirectory(p)) {
+                this.addRow(p, n, depth, true)
+                if (unfolded.containsKey(p)) { this.listFolder(p, depth + 1) }
+            } else {
+                files.add(n.clone())
+            }
+        }
+        for (n in files) { this.addRow(Path.join(folder, n), n, depth, false) }
+    }
+
+    private function void addRow(String path, String name, Int64 depth, Boolean folder) {
+        FileRow r = new FileRow()
+        r.path = path
+        r.name = name.clone()
+        r.depth = depth
+        r.folder = folder
+        rows.add(r)
+    }
+
+    private function void drawFiles(Rect area) {
+        ui.fill(area, Theme.PANEL)
+        if (ui.time - listedAt > 2.0) { this.list() }
+        ui.label(Rect(area.x + 10.0, area.y, area.width - 104.0, 28.0), Path.fileName(root) ?? root, Theme.DIM)
+        Rect other = Rect(area.x + area.width - 88.0, area.y + 3.0, 50.0, 22.0)
+        ui.tooltip(other, "다른 프로젝트 열기 (Ctrl+O)")
+        if (ui.button(other, "열기", false)) { leaving = true }
+        if (ui.button(Rect(area.x + area.width - 34.0, area.y + 3.0, 26.0, 22.0), "+", false)) {
+            menuPath = root
+            ui.ask("new file", "새 파일의 이름", "New.l2")
+        }
+        Rect body = Rect(area.x, area.y + 28.0, area.width, area.height - 28.0)
+        Float32 top = ui.scroll("files", body, rows.length().castTo(Float32) * 23.0 + 40.0)
+        ui.clip(body)
+        String shown = open.isEmpty() ? "" : open[current].path
+        for (i, r in rows.kv()) {
+            Rect row = Rect(body.x, body.y + i.castTo(Float32) * 23.0 - top, body.width, 23.0)
+            if (row.y + row.height < body.y or row.y > body.y + body.height) { continue }
+            Boolean over = ui.hovers(row)
+            if (r.path == shown) { ui.fill(row, Theme.SELECTED) } else if (over) { ui.fill(row, Theme.HOVER) }
+            Float32 x = row.x + 10.0 + r.depth.castTo(Float32) * 14.0
+            if (r.folder) { ui.arrow(x, row.y + 8.0, unfolded.containsKey(r.path), Theme.DIM) }
+            Diagnostic[] bad = this.problemsOf(r.path)
+            Color c = bad.any((d) -> d.error) ? Theme.BAD : (r.folder or Studio.isText(r.path) ? Theme.TEXT : Theme.BORDER)
+            ui.label(Rect(x + 14.0, row.y, row.x + row.width - x - 18.0, row.height), r.name, c)
+            if (over and ui.pressed) {
+                ui.pressed = false
+                if (not r.folder) {
+                    this.show(r.path, -1, 0)
+                } else {
+                    if (unfolded.containsKey(r.path)) { unfolded.remove(r.path) } else { unfolded[r.path] = true }
+                    this.list()
+                    break
+                }
+            }
+            if (over and ui.rightPressed) {
+                menuPath = r.path
+                ui.openMenu("file", ui.mouse, ["새 파일...", "새 폴더...", "-", "이름 바꾸기...", "경로 복사"])
+            }
+        }
+        ui.unclip()
+        this.fileMenu()
+    }
+
+    private function String folderOf(String path) {
+        return Path.isDirectory(path) ? path : (Path.parent(path) ?? root)
+    }
+
+    private function void fileMenu() {
+        switch (ui.chosen("file") as n) {
+            case n == 0:
+                ui.ask("new file", "새 파일의 이름", "New.l2")
+            case n == 1:
+                ui.ask("new folder", "새 폴더의 이름", "")
+            case n == 3:
+                ui.ask("rename", "새 이름", Path.fileName(menuPath) ?? "")
+            case n == 4:
+                ui.win.setClipboard(menuPath)
+            default:
+                break
+        }
+        String? name = ui.answer("new file")
+        if (name != null and not name!.trim().isEmpty()) {
+            String p = Path.join(this.folderOf(menuPath), name!.trim())
+            if (File.exists(p)) {
+                ui.say("같은 이름이 이미 있습니다.", Theme.WARN)
+            } else {
+                this.attempt("파일을 만들 수 없습니다", () -> { File.writeText(p, Studio.template(p)) })
+                this.list()
+                if (File.exists(p)) { this.show(p, 0, 0) }
+            }
+        }
+        name = ui.answer("new folder")
+        if (name != null and not name!.trim().isEmpty()) {
+            String p = Path.join(this.folderOf(menuPath), name!.trim())
+            this.attempt("폴더를 만들 수 없습니다", () -> { Directory.create(p, true) })
+            this.list()
+        }
+        name = ui.answer("rename")
+        if (name != null and not name!.trim().isEmpty() and name!.trim() != Path.fileName(menuPath)) {
+            String p = Path.join(Path.parent(menuPath) ?? root, name!.trim())
+            if (File.exists(p)) {
+                ui.say("같은 이름이 이미 있습니다.", Theme.WARN)
+            } else if (open.any((v) -> v.path == menuPath or v.path.startsWith(menuPath + "/"))) {
+                ui.say("먼저 파일을 닫으세요.", Theme.WARN)
+            } else {
+                this.attempt("이름을 바꿀 수 없습니다", () -> { File.move(menuPath, p) })
+                this.list()
+            }
+        }
+    }
+
+    private function void attempt(String what, Function[(), void] action) {
+        try {
+            action()
+        } catch (IOException e) {
+            ui.say(what + ": " + e.getMessage(), Theme.BAD)
+        }
+    }
+
+    // what a new file begins with: a class of the file's name, or a program
+    private static function String template(String path) {
+        String name = Path.stem(path) ?? ""
+        if (not path.endsWith(".l2")) { return "" }
+        if (name.matches("[A-Z]\\w*")) {
+            return f"@using sdk 1\n\npublic class {name} \{\n    public {name}() \{}\n}\n"
+        }
+        return "@using sdk 1\n\nusing stdio as stdio\n\nfunction void main() {\n    stdio.println(\"안녕하세요\")\n}\n"
+    }
+
+    // ------------------------------------------------------------------ running and building
+    private static function Boolean hasMain(String text) {
+        return text.containsMatch("(?m)^\\s*(public\\s+)?function\\s+\\w+\\s+main\\s*\\(")
+    }
+
+    // The program that a file belongs to: itself, or the nearest file with a `main` in a folder
+    // above it; "" = none.
+    private function String programOf(String path) {
+        if (not entry.isEmpty() and File.exists(entry)) { return entry }
+        Int64 at = open.findIndex((v) -> v.path == path)
+        if (at >= 0 and Studio.hasMain(open[at].text())) { return path }
+        String? folder = path.isEmpty() ? root : Path.parent(path)
+        for (; folder != null; folder = Path.parent(folder!)) {
+            String first = ""
+            for (n in Directory.list(folder!)) {
+                String p = Path.join(folder!, n)
+                if (n.endsWith(".l2") and Studio.hasMain(File.readText(p)) and (first.isEmpty() or n == "main.l2")) { first = p }
+            }
+            if (not first.isEmpty()) { return first }
+            if (folder! == root or folder!.length() <= root.length()) { break }
+        }
+        return ""
+    }
+
+    private function String[] argumentList() {
+        return arguments.findAll("\"[^\"]*\"|\\S+").map((a) -> a.replace("\"", ""))
+    }
+
+    // saves everything and finds the program; "" when there is none
+    private function String prepare() {
+        this.saveAll()
+        String p = this.programOf(open.isEmpty() ? "" : open[current].path)
+        if (p.isEmpty()) { ui.say("실행할 프로그램이 없습니다: main 함수가 있는 파일을 여세요.", Theme.WARN) }
+        return p
+    }
+
+    public function Boolean isBusy() {
+        return task != null or debugger.isOn()
+    }
+
+    public function void run() {
+        String p = this.prepare()
+        if (p.isEmpty() or this.isBusy()) { return }
+        String[] all = ["run", "--backend", RUNTIMES[runtime], p]
+        all.addAll(this.argumentList())
+        this.begin("run", all, Path.parent(p) ?? root, f"▶ {Path.fileName(p)} ({RUNTIME_NAMES[runtime]})")
+    }
+
+    public function void build() {
+        String p = this.prepare()
+        if (p.isEmpty() or this.isBusy()) { return }
+        String folder = Path.join(Path.parent(p) ?? root, "out")
+        this.attempt("폴더를 만들 수 없습니다", () -> { Directory.create(folder, true) })
+        String machine = System.arch()
+        String target = machine == "aarch64" ? "arm64" : (machine == "x86" ? "i386" : "amd64")
+        product = Path.join(folder, (Path.stem(p) ?? "program") + (System.os() == "windows" ? ".exe" : ""))
+        this.begin("build", ["build", "-q", p, "--target", target, "-o", Path.join(folder, Path.stem(p) ?? "program")], Path.parent(p) ?? root, f"빌드: {Path.fileName(p)} ({target})")
+    }
+
+    // errors, warnings and lint findings of all files
+    public function void checkAll() {
+        this.saveAll()
+        if (not this.isBusy()) { this.begin("lint", ["lint", root], root, "") }
+    }
+
+    private function void begin(String kind, String[] arguments, String folder, String title) {
+        try {
+            task = new Task(Process.start(Project.command(arguments), folder), kind)
+        } catch (IOException e) {
+            ui.say("language-2를 실행할 수 없습니다: " + e.getMessage(), Theme.BAD)
+            return
+        }
+        showLower = true
+        if (kind == "lint") {
+            tab = 0
+            return
+        }
+        console.clear()
+        console.note(title, Theme.ACCENT)
+        tab = 1
+        if (kind == "run") { ui.focus = "typed" }
+    }
+
+    public function void debug() {
+        if (debugger.phase == Phase.STOPPED) {
+            debugger.go("continue")
+            return
+        }
+        if (this.isBusy()) { return }
+        String p = this.prepare()
+        if (p.isEmpty()) { return }
+        console.clear()
+        console.note(f"디버그: {Path.fileName(p)}", Theme.ACCENT)
+        showLower = true
+        tab = 1
+        seenStop = debugger.stops
+        debugger.start(p, this.argumentList(), Path.parent(p) ?? root)
+    }
+
+    public function void stop() {
+        if (debugger.isOn()) {
+            debugger.stop()
+            console.note("디버그를 멈췄습니다.", Theme.WARN)
+        }
+        if (task != null) {
+            task!.process.kill()
+            if (task!.kind != "lint") { console.note("멈췄습니다.", Theme.WARN) }
+            task = null
+        }
+    }
+
+    // ends everything that runs for this window
+    public function void close() {
+        this.stop()
+        for (v in open) { v.close() }
+        language.stop()
+    }
+
+    // takes in what the other programs have done; returns whether there was something
+    public function Boolean poll() {
+        Boolean any = language.poll()
+        if (debugger.poll()) { any = true }
+        if (debugger.phase == Phase.STOPPED and seenStop != debugger.stops and not debugger.frames.isEmpty()) {
+            seenStop = debugger.stops
+            this.showFrame(debugger.frame)
+        }
+        if (task == null) { return any }
+        Task t = task!
+        // asked before the last reading, so that nothing is left behind
+        Boolean over = not t.process.isAlive() and not t.process.hasOutput() and not t.process.hasErrorOutput()
+        String out = t.process.read().decode("utf-8")
+        String err = t.process.readError().decode("utf-8")
+        if (t.kind == "lint") {
+            t.text += out
+        } else {
+            console.add(out, Theme.TEXT)
+            console.add(err, Theme.BAD)
+        }
+        if (over) {
+            Int64 code = t.process.wait()
+            task = null
+            if (t.kind == "lint") {
+                this.takeProblems(t.text)
+            } else if (t.kind == "build") {
+                // without a runtime for the target there is only an object file
+                Boolean made = code == 0 and File.exists(product)
+                console.note(made ? "빌드했습니다: " + product : "실행 파일을 만들지 못했습니다.", made ? Theme.GOOD : Theme.BAD)
+                ui.say(made ? "빌드했습니다." : "실행 파일을 만들지 못했습니다.", made ? Theme.GOOD : Theme.BAD)
+            } else {
+                console.note(f"프로그램이 끝났습니다 (종료 코드 {code})", code == 0 ? Theme.GOOD : Theme.WARN)
+            }
+        }
+        return any or over or not out.isEmpty() or not err.isEmpty()
+    }
+
+    // `path:line:column: error|warning: text [rule]`
+    private function void takeProblems(String text) {
+        others = {}
+        Regex form = new Regex(r"^(.+?):(\d+):(\d+): (error|warning): (.*?)(?: \[([a-z-]+)\])?$")
+        Int64 n = 0
+        for (l in text.split("\n")) {
+            Match? m = form.find(l.trim())
+            if (m == null) { continue }
+            Diagnostic d = new Diagnostic()
+            d.line = (m!.group(2) ?? "1").parse(Int64) - 1
+            d.from = (m!.group(3) ?? "1").parse(Int64) - 1
+            d.to = d.from + 1
+            d.error = m!.group(4) == "error"
+            d.text = m!.group(5) ?? ""
+            d.rule = m!.group(6) ?? ""
+            String p = m!.group(1) ?? ""
+            Diagnostic[] all = others.containsKey(p) ? others[p] : []
+            all.add(d)
+            others[p] = all
+            n += 1
+        }
+        ui.say(n == 0 ? "프로젝트에 문제가 없습니다." : f"프로젝트에서 문제 {n}개를 찾았습니다.", n == 0 ? Theme.GOOD : Theme.WARN)
+    }
+
+    // the open file knows best; for the others the last check of the project
+    private function Diagnostic[] problemsOf(String path) {
+        if (language.problems.containsKey(path) and open.any((v) -> v.path == path)) { return language.problems[path] }
+        return others.containsKey(path) ? others[path] : []
+    }
+
+    private function void showFrame(Int64 i) {
+        if (i < debugger.frames.length() and not debugger.frames[i].path.isEmpty()) {
+            CallFrame f = debugger.frames[i]
+            this.show(f.path, f.line, 0)
+        }
+    }
+
+    // ------------------------------------------------------------------ one frame
+    public function void update() {
+        this.keys()
+        // the panels of the debugger come and go with it
+        if (debugger.isOn() != debugging) {
+            debugging = debugger.isOn()
+            if (not debugging and tab == 2) { tab = 1 }
+        }
+        Float32 top = 36.0
+        this.toolbar(Rect(0.0, 0.0, ui.width, top))
+        Float32 x = 0.0
+        Float32 right = ui.width
+        Float32 bottom = ui.height
+        if (showLower) {
+            lowerHeight = (ui.height - ui.splitter("lower", Rect(0.0, ui.height - lowerHeight - 4.0, ui.width, 4.0), false, ui.height - lowerHeight)).clamp(80.0, (ui.height - 200.0).clamp(80.0, 100000.0))
+            bottom = ui.height - lowerHeight - 4.0
+        }
+        if (showFiles) {
+            filesWidth = ui.splitter("tree", Rect(filesWidth, top, 4.0, bottom - top), true, filesWidth).clamp(120.0, (ui.width / 2.0).clamp(120.0, 100000.0))
+            x = filesWidth + 4.0
+        }
+        if (debugging) {
+            sideWidth = (ui.width - ui.splitter("side", Rect(ui.width - sideWidth - 4.0, top, 4.0, bottom - top), true, ui.width - sideWidth)).clamp(180.0, (ui.width / 2.0).clamp(180.0, 100000.0))
+            right = ui.width - sideWidth - 4.0
+        }
+        if (showFiles) { this.drawFiles(Rect(0.0, top, filesWidth, bottom - top)) }
+        if (debugging) { this.drawSide(Rect(right + 4.0, top, sideWidth, bottom - top)) }
+        if (showLower) { this.drawLower(Rect(0.0, bottom + 4.0, ui.width, lowerHeight)) }
+        this.drawCode(Rect(x, top, right - x, bottom - top))
+        if (finding) { this.drawFinder() }
+    }
+
+    private function void keys() {
+        if (ui.isCovered()) { return }
+        Input i = ui.input
+        Boolean shift = ui.shift()
+        if (i.isPressed(Key.F5)) {
+            if (shift) { this.stop() } else if (ui.ctrl()) { this.run() } else { this.debug() }
+        }
+        if (i.isPressed(Key.F7)) { this.build() }
+        if (i.isPressed(Key.F9) and not open.isEmpty()) { debugger.toggle(open[current].path, open[current].line()) }
+        if (i.isTyped(Key.F8)) { debugger.goInstruction() }
+        if (i.isTyped(Key.F10)) { debugger.go("next") }
+        if (i.isTyped(Key.F11)) { debugger.go(shift ? "stepOut" : "stepIn") }
+        if (ui.shortcut(Key.O)) { leaving = true }
+        if (ui.shortcut(Key.P)) { this.openFinder() }
+        if (ui.shortcut(Key.W) and not open.isEmpty()) { this.closeTab(current) }
+        if (ui.shortcut(Key.B)) { showFiles = not showFiles }
+        if (ui.shortcut(Key.J)) { showLower = not showLower }
+        if (ui.shortcut(Key.TAB) and open.length() > 1) {
+            current = (current + (shift ? open.length() - 1 : 1)) % open.length()
+            ui.focus = open[current].id()
+        }
+    }
+
+    // a button of the toolbar; returns where the next one begins
+    private Float32 barX = 0.0
+    private function Boolean tool(String label, String tip, Boolean enabled) {
+        Float32 w = ui.widthOf(label)
+        Rect r = Rect(barX, 5.0, w, 26.0)
+        barX += w + 5.0
+        ui.tooltip(r, tip)
+        return ui.button(r, label, false, enabled)
+    }
+
+    private function void toolbar(Rect bar) {
+        ui.fill(bar, Theme.PANEL)
+        barX = 8.0
+        Boolean free = not this.isBusy()
+        if (free) {
+            if (this.tool("실행", "실행 (Ctrl+F5)", not open.isEmpty())) { this.run() }
+            if (this.tool("디버그", "바이트코드 디버거로 실행 (F5)", not open.isEmpty())) { this.debug() }
+            if (this.tool("빌드", "실행 파일 만들기 (F7)", not open.isEmpty())) { this.build() }
+        } else {
+            if (debugger.isOn()) {
+                Boolean stopped = debugger.phase == Phase.STOPPED
+                if (stopped) {
+                    if (this.tool("계속", "다음 중단점까지 (F5)", true)) { debugger.go("continue") }
+                } else if (this.tool("일시정지", "지금 있는 곳에서 멈추기", debugger.phase == Phase.RUNNING)) {
+                    debugger.pause()
+                }
+                for (s in STEPS) {
+                    String[] p = s.split("|")
+                    if (this.tool(p[0], p[0] + " (" + p[1] + ")", stopped)) { debugger.go(p[2]) }
+                }
+                if (this.tool("명령 하나", "바이트코드 명령 하나 (F8)", stopped)) {
+                    debugger.goInstruction()
+                    tab = 2
+                    showLower = true
+                }
+            }
+            if (this.tool("중지", "끝내기 (Shift+F5)", true)) { this.stop() }
+        }
+        barX += 12.0
+        Rect way = Rect(barX, 5.0, 118.0, 26.0)
+        ui.tooltip(way, "'실행'에 쓰는 런타임. 디버그는 늘 바이트코드입니다.")
+        if (ui.dropdown(way, RUNTIME_NAMES[runtime])) { ui.openMenu("runtime", Vec2(way.x, 32.0), RUNTIME_NAMES) }
+        Int64 n = ui.chosen("runtime")
+        if (n >= 0) { runtime = n }
+        barX += 124.0
+        Rect which = Rect(barX, 5.0, 170.0, 26.0)
+        String now = open.isEmpty() ? "" : open[current].path
+        ui.tooltip(which, "실행할 프로그램")
+        if (ui.dropdown(which, entry.isEmpty() ? "열린 파일의 프로그램" : (Path.fileName(entry) ?? ""))) {
+            ui.openMenu("entry", Vec2(which.x, 32.0), ["열린 파일의 프로그램", now.isEmpty() or not Studio.hasMain(open[current].text()) ? "!이 파일로 고정" : "이 파일로 고정"])
+        }
+        n = ui.chosen("entry")
+        if (n == 0) { entry = "" }
+        if (n == 1) { entry = now }
+        barX += 176.0
+        Float32 room = (bar.width - barX - 90.0).clamp(0.0, 260.0)
+        if (room > 60.0) { arguments = ui.search("arguments", Rect(barX, 5.0, room, 26.0), arguments, "인자") }
+        Boolean dirty = this.isDirty()
+        if (ui.button(Rect(bar.width - 78.0, 5.0, 70.0, 26.0), "저장", false, dirty)) { this.saveAll() }
+    }
+
+    private function void drawCode(Rect area) {
+        Rect bar = Rect(area.x, area.y, area.width, 30.0)
+        ui.fill(bar, Theme.LINE)
+        ui.clip(bar)
+        // one tab for every open file; the current one is always in sight
+        Float32 before = 0.0
+        Float32 own = 0.0
+        for (i, v in open.kv()) {
+            Float32 w = ui.font.measure((v.isDirty() ? "● " : "") + (Path.fileName(v.path) ?? "")) + 49.0
+            if (i < current) { before += w }
+            if (i == current) { own = w }
+        }
+        Float32 x = area.x - (before + own - area.width).clamp(0.0, 1000000.0)
+        Int64 close = -1
+        for (i, v in open.kv()) {
+            String name = (v.isDirty() ? "● " : "") + (Path.fileName(v.path) ?? "")
+            Float32 w = ui.font.measure(name) + 48.0
+            Rect tab = Rect(x, bar.y, w, 30.0)
+            ui.fill(tab, i == current ? Theme.PANEL : Theme.BACK)
+            if (i == current) { ui.fill(Rect(x, bar.y, w, 2.0), Theme.ACCENT) }
+            ui.label(Rect(x + 12.0, bar.y, w - 40.0, 30.0), name, i == current ? Theme.TEXT : Theme.DIM)
+            if (ui.cross(Rect(x + w - 24.0, bar.y + 6.0, 18.0, 18.0))) {
+                close = i
+            } else if (ui.hovers(tab) and ui.pressed) {
+                current = i
+                ui.focus = v.id()
+                ui.pressed = false
+            }
+            ui.tooltip(tab, v.path)
+            x += w + 1.0
+        }
+        ui.unclip()
+        Rect body = Rect(area.x, area.y + 30.0, area.width, area.height - 30.0)
+        if (open.isEmpty()) {
+            ui.fill(body, Theme.BACK)
+            ui.text("왼쪽에서 파일을 고르거나 Ctrl+P로 찾으세요.", body.x + 24.0, body.y + 24.0, Theme.DIM)
+        } else {
+            CodeView view = open[current]
+            view.update(ui, body)
+            // F12 or Ctrl+click led to another file
+            if (view.jump != null) {
+                Place p = view.jump!
+                view.jump = null
+                this.show(p.path, p.line, p.column)
+            }
+        }
+        if (close >= 0) { this.closeTab(close) }
+    }
+
+    // ------------------------------------------------------------------ below the code
+    private function void drawLower(Rect area) {
+        ui.fill(area, Theme.PANEL)
+        Int64 errors = 0
+        Int64 warnings = 0
+        String[] files = this.problemFiles()
+        for (f in files) {
+            for (d in this.problemsOf(f)) {
+                if (d.error) { errors += 1 } else { warnings += 1 }
+            }
+        }
+        String[] names = [f"문제 {errors + warnings}", "출력"]
+        if (debugger.isOn()) { names.add("바이트코드") }
+        tab = ui.tabs(Rect(area.x, area.y, area.width, 28.0), names, tab.clamp(0, names.length() - 1))
+        Rect body = Rect(area.x, area.y + 28.0, area.width, area.height - 28.0)
+        if (tab == 0) {
+            Boolean checking = task != null and task!.kind == "lint"
+            if (ui.button(Rect(area.x + area.width - 134.0, area.y + 3.0, 126.0, 22.0), checking ? "검사하는 중..." : "프로젝트 검사", false, not this.isBusy())) { this.checkAll() }
+            this.drawProblems(body, files)
+        } else if (tab == 1) {
+            if (ui.button(Rect(area.x + area.width - 74.0, area.y + 3.0, 66.0, 22.0), "지우기", false)) { console.clear() }
+            this.drawOutput(body)
+        } else {
+            this.drawBytecode(body)
+        }
+    }
+
+    private function String[] problemFiles() {
+        String[] out = open.map((v) -> v.path)
+        for (p in others.keys()) {
+            if (not out.contains(p)) { out.add(p) }
+        }
+        return out.filter((p) -> not this.problemsOf(p).isEmpty())
+    }
+
+    private function void drawProblems(Rect body, String[] files) {
+        Int64 n = 0
+        for (f in files) { n += this.problemsOf(f).length() }
+        Float32 top = ui.scroll("problems", body, n.castTo(Float32) * 23.0)
+        if (n == 0) {
+            ui.text("열린 파일에 문제가 없습니다.", body.x + 14.0, body.y + 10.0, Theme.DIM)
+            return
+        }
+        ui.clip(body)
+        Float32 y = body.y - top
+        for (f in files) {
+            for (d in this.problemsOf(f)) {
+                Rect row = Rect(body.x, y, body.width - 10.0, 23.0)
+                y += 23.0
+                if (row.y + 23.0 < body.y or row.y > body.y + body.height) { continue }
+                Boolean over = ui.hovers(row)
+                if (over) { ui.fill(row, Theme.HOVER) }
+                ui.fill(Rect(row.x + 12.0, row.y + 8.0, 7.0, 7.0), d.error ? Theme.BAD : Theme.WARN)
+                String place = f"{Path.fileName(f)}:{d.line + 1}"
+                Float32 w = ui.small.measure(place)
+                Float32 rule = d.rule.isEmpty() ? 0.0 : ui.small.measure(d.rule) + 16.0
+                ui.label(Rect(row.x + 28.0, row.y, row.width - w - rule - 60.0, 23.0), d.text, Theme.TEXT)
+                if (rule > 0.0) { ui.smallText(d.rule, row.x + row.width - w - rule - 12.0, row.y + 3.0, Theme.BORDER) }
+                ui.smallText(place, row.x + row.width - w - 12.0, row.y + 3.0, Theme.DIM)
+                if (over and ui.pressed) {
+                    ui.pressed = false
+                    this.show(f, d.line, d.from)
+                }
+            }
+        }
+        ui.unclip()
+    }
+
+    private function void drawOutput(Rect area) {
+        Boolean input = (task != null and task!.kind == "run") or debugger.phase == Phase.RUNNING or debugger.phase == Phase.STOPPED
+        Rect body = Rect(area.x, area.y, area.width, area.height - (input ? 32.0 : 0.0))
+        Float32 content = console.lines.length().castTo(Float32) * 19.0 + 10.0
+        if (seenOutput != console.version) {
+            // follow the end, unless one has scrolled up to read
+            Float32 now = ui.scrolls.containsKey("output") ? ui.scrolls["output"] : 0.0
+            if (now + body.height + 60.0 >= outputHeight or now == 0.0) { ui.scrolls["output"] = 10000000.0 }
+            seenOutput = console.version
+            outputHeight = content
+        }
+        Float32 top = ui.scroll("output", body, content)
+        ui.clip(body)
+        Int64 first = (top / 19.0).castTo(Int64)
+        for (Int64 i = first; i < console.lines.length() and i < first + (body.height / 19.0).castTo(Int64) + 2; i += 1) {
+            ConsoleLine l = console.lines[i]
+            Rect row = Rect(body.x, body.y + 4.0 + i.castTo(Float32) * 19.0 - top, body.width - 10.0, 19.0)
+            Boolean leads = not l.path.isEmpty()
+            if (leads and ui.hovers(row)) {
+                ui.fill(row, Theme.HOVER)
+                ui.setCursor(Cursor.HAND)
+                if (ui.pressed) {
+                    ui.pressed = false
+                    String p = File.exists(l.path) ? l.path : Path.join(root, l.path)
+                    this.show(p, l.line, l.column)
+                }
+            }
+            String shown = l.text.length() > 600 ? l.text.substring(0, 600) + "…" : l.text
+            ui.win.drawText(ui.mono, shown, Vec2(row.x + 12.0, row.y), leads ? Theme.ACCENT : l.color)
+        }
+        ui.unclip()
+        if (input) {
+            Rect field = Rect(area.x + 8.0, area.y + area.height - 29.0, area.width - 16.0, 25.0)
+            typed = ui.search("typed", field, typed, "프로그램에 보낼 입력 (Enter)")
+            if (ui.focus == "typed" and ui.input.isTyped(Key.ENTER) and ui.input.composingText().isEmpty()) {
+                console.add(typed + "\n", Theme.GOOD)
+                if (task != null) { task!.process.write(typed + "\n") } else { debugger.write(typed + "\n") }
+                typed = ""
+                ui.edit.set("")
+            }
+        }
+    }
+
+    private Float32 outputHeight = 0.0
+
+    // ------------------------------------------------------------------ bytecode
+    private Int64 shownPc = -1
+
+    private function void drawBytecode(Rect area) {
+        Debugger d = debugger
+        Float32 side = (area.width * 0.32).clamp(160.0, 420.0)
+        Rect body = Rect(area.x, area.y, area.width - side - 4.0, area.height)
+        if (d.instructions.isEmpty()) {
+            ui.text("프로그램이 멈추면 바이트코드와 피연산자 스택이 보입니다.", area.x + 14.0, area.y + 10.0, Theme.DIM)
+            return
+        }
+        // a heading above the instructions of every source line
+        Float32 h = 20.0
+        Float32 content = 30.0
+        Float32 at = 0.0
+        Int64 line = -1
+        for (i in d.instructions) {
+            if (i.line != line) { content += h }
+            line = i.line
+            if (i.pc == d.pc) { at = content }
+            content += h
+        }
+        Int64 key = d.stops * 100000 + d.pc + d.chunk
+        if (key != shownPc) {
+            shownPc = key
+            Float32 now = ui.scrolls.containsKey("bytecode") ? ui.scrolls["bytecode"] : 0.0
+            if (at < now + h * 2.0 or at > now + body.height - h * 3.0) { ui.scrolls["bytecode"] = (at - body.height / 2.0).clamp(0.0, 10000000.0) }
+        }
+        Float32 top = ui.scroll("bytecode", body, content)
+        ui.clip(body)
+        Float32 y = body.y + 4.0 - top
+        String path = d.frame < d.frames.length() ? d.frames[d.frame].path : ""
+        Int64 file = open.findIndex((v) -> v.path == path)
+        ui.smallText(f"함수 {d.code}", body.x + 12.0, y, Theme.DIM)
+        y += h
+        line = -1
+        for (i in d.instructions) {
+            if (i.line != line) {
+                line = i.line
+                if (y > body.y - h and y < body.y + body.height) {
+                    String text = file >= 0 and line >= 1 and line <= open[file].lines.length() ? open[file].lines[line - 1].trim() : ""
+                    ui.smallText(ui.fit(ui.small, f"{line}줄  {text}", body.width - 30.0), body.x + 12.0, y + 2.0, Theme.GOOD)
+                }
+                y += h
+            }
+            Rect row = Rect(body.x, y, body.width - 10.0, h)
+            y += h
+            if (row.y + h < body.y or row.y > body.y + body.height) { continue }
+            Boolean marked = d.instructionMarks.containsKey(f"{d.chunk}:{i.pc}")
+            if (i.pc == d.pc) { ui.fill(row, Theme.WARN.withAlpha(48)) } else if (ui.hovers(row)) { ui.fill(row, Theme.HOVER) }
+            if (marked) { ui.win.fillCircle(Vec2(row.x + 14.0, row.y + h / 2.0), 5.0, Theme.BAD) }
+            if (i.pc == d.pc) { ui.arrow(row.x + 24.0, row.y + 6.0, false, Theme.WARN) }
+            String n = f"{i.pc}"
+            ui.win.drawText(ui.mono, n, Vec2(row.x + 72.0 - ui.mono.measure(n), row.y), Theme.DIM)
+            ui.win.drawText(ui.mono, i.op, Vec2(row.x + 86.0, row.y), Theme.TEXT)
+            ui.win.drawText(ui.mono, ui.fit(ui.mono, i.note, row.width - 330.0), Vec2(row.x + 320.0, row.y), Theme.DIM)
+            if (ui.hovers(row) and ui.pressed) {
+                ui.pressed = false
+                d.toggleInstruction(i.pc)
+            }
+        }
+        ui.unclip()
+        // the operand stack, its top first
+        Rect right = Rect(area.x + area.width - side, area.y, side, area.height)
+        ui.fill(Rect(right.x - 4.0, right.y, 4.0, right.height), Theme.LINE)
+        Float32 to = ui.scroll("stack", right, d.stack.length().castTo(Float32) * h + 40.0)
+        ui.clip(right)
+        ui.smallText("피연산자 스택 (위가 꼭대기)", right.x + 10.0, right.y + 4.0 - to, Theme.DIM)
+        if (d.stack.isEmpty()) { ui.smallText("비어 있음", right.x + 10.0, right.y + 24.0 - to, Theme.BORDER) }
+        for (Int64 k = 0; k < d.stack.length(); k += 1) {
+            Variable v = d.stack[d.stack.length() - 1 - k]
+            Float32 sy = right.y + 24.0 + k.castTo(Float32) * h - to
+            String kind = ui.fit(ui.small, v.kind, 110.0)
+            ui.smallText(kind, right.x + right.width - 16.0 - ui.small.measure(kind), sy + 2.0, Theme.BORDER)
+            ui.win.drawText(ui.mono, ui.fit(ui.mono, v.value, right.width - 46.0 - ui.small.measure(kind)), Vec2(right.x + 10.0, sy), Theme.TEXT)
+        }
+        ui.unclip()
+    }
+
+    // ------------------------------------------------------------------ the debugger's side
+    private Float32 sideY = 0.0
+    private Rect side = Rect(0.0, 0.0, 0.0, 0.0)
+
+    private function Rect sideRow() {
+        Rect r = Rect(side.x, sideY, side.width - 10.0, 22.0)
+        sideY += 22.0
+        return r
+    }
+
+    private function void heading(String title) {
+        Rect r = this.sideRow()
+        ui.fill(Rect(r.x, r.y, side.width, r.height), Theme.RAISED)
+        ui.smallLabel(Rect(r.x + 10.0, r.y, r.width - 20.0, r.height), title, Theme.DIM)
+    }
+
+    private function void drawSide(Rect area) {
+        ui.fill(area, Theme.PANEL)
+        side = area
+        Debugger d = debugger
+        Float32 top = ui.scroll("debug", area, sideHeight)
+        ui.clip(area)
+        sideY = area.y - top
+        this.heading(d.phase == Phase.STOPPED ? (d.reason.isEmpty() ? "변수" : "변수 - " + d.reason) : (d.phase == Phase.STARTING ? "시작하는 중..." : "실행 중..."))
+        for (v in d.locals) { this.drawVariable(v, 0, -1) }
+        if (d.locals.isEmpty()) { ui.smallLabel(this.indented(this.sideRow(), 14.0), "없음", Theme.BORDER) }
+        if (not d.statics.isEmpty()) {
+            this.heading("정적 필드")
+            for (v in d.statics) { this.drawVariable(v, 0, -1) }
+        }
+        this.heading("조사식")
+        for (i, w in d.watches.kv()) {
+            Int64 before = d.watched.length()
+            this.drawVariable(w, 0, i)
+            if (d.watched.length() != before) { break }
+        }
+        Rect field = this.sideRow()
+        sideY += 6.0
+        expression = ui.search("watch", Rect(field.x + 8.0, field.y + 2.0, field.width - 12.0, 23.0), expression, "식 추가 (Enter)")
+        if (ui.focus == "watch" and ui.input.isTyped(Key.ENTER) and not expression.isEmpty()) {
+            d.addWatch(expression)
+            expression = ""
+            ui.edit.set("")
+        }
+        this.heading("호출 스택")
+        for (i, f in d.frames.kv()) {
+            Rect row = this.sideRow()
+            if (row.y + 22.0 < area.y or row.y > area.y + area.height) { continue }
+            if (i == d.frame) { ui.fill(row, Theme.SELECTED) } else if (ui.hovers(row)) { ui.fill(row, Theme.HOVER) }
+            String place = f"{Path.fileName(f.path)}:{f.line + 1}"
+            Float32 w = ui.small.measure(place)
+            ui.smallLabel(Rect(row.x + 14.0, row.y, row.width - w - 34.0, row.height), f.name, f.library ? Theme.BORDER : Theme.TEXT)
+            ui.smallText(place, row.x + row.width - w - 8.0, row.y + 3.0, Theme.DIM)
+            if (ui.hovers(row) and ui.pressed and d.phase == Phase.STOPPED) {
+                ui.pressed = false
+                d.select(i)
+                this.showFrame(i)
+                break
+            }
+        }
+        this.heading("멈추기")
+        Rect box = this.indented(this.sideRow(), 12.0)
+        Boolean all = ui.checkbox(box, d.allExceptions)
+        ui.smallLabel(Rect(box.x + 24.0, box.y, box.width - 24.0, box.height), "잡힌 예외에서도 멈추기", Theme.TEXT)
+        if (all != d.allExceptions) {
+            d.allExceptions = all
+            d.sendExceptions()
+        }
+        sideHeight = sideY + top - area.y + 20.0
+        ui.unclip()
+    }
+
+    private Float32 sideHeight = 0.0
+
+    private function Rect indented(Rect r, Float32 by) {
+        return Rect(r.x + by, r.y, r.width - by, r.height)
+    }
+
+    // a variable with its folded out parts; `watch` = its index among the watched expressions
+    private function void drawVariable(Variable v, Int64 depth, Int64 watch) {
+        Rect row = this.sideRow()
+        Boolean unfolded = debugger.opened.containsKey(v.path) and v.parts != 0
+        if (row.y + 22.0 >= side.y and row.y <= side.y + side.height) {
+            Boolean over = ui.hovers(row)
+            if (over) { ui.fill(row, Theme.HOVER) }
+            Float32 x = row.x + 8.0 + depth.castTo(Float32) * 14.0
+            if (v.parts != 0) { ui.arrow(x, row.y + 7.0, unfolded, Theme.DIM) }
+            Float32 nameWidth = ui.small.measure(v.name).clamp(0.0, row.width * 0.45)
+            ui.smallLabel(Rect(x + 14.0, row.y, nameWidth + 2.0, row.height), v.name, Theme.ACCENT)
+            Float32 from = x + 24.0 + nameWidth
+            Rect cross = Rect(row.x + row.width - 20.0, row.y + 2.0, 18.0, 18.0)
+            Float32 room = row.x + row.width - from - (watch >= 0 ? 24.0 : 6.0)
+            ui.smallLabel(Rect(from, row.y, room, row.height), v.value, v.fresh ? Theme.WARN : Theme.TEXT)
+            ui.tooltip(row, v.kind.isEmpty() ? v.name : v.kind + " " + v.name + " = " + (v.value.length() > 120 ? v.value.substring(0, 120) + "…" : v.value))
+            if (watch >= 0 and ui.cross(cross)) {
+                ui.pressed = false
+                debugger.removeWatch(watch)
+                return
+            }
+            if (over and ui.pressed and v.parts != 0) {
+                ui.pressed = false
+                debugger.fold(v)
+            }
+        }
+        if (unfolded) {
+            for (x in v.items) { this.drawVariable(x, depth + 1, -1) }
+        }
+    }
+
+    // ------------------------------------------------------------------ Ctrl+P
+    private function void openFinder() {
+        finding = true
+        wanted = ""
+        pick = 0
+        everything = []
+        this.collect(root, 0)
+        found = everything.slice(0, everything.length().clamp(0, 12))
+        ui.focus = "finder"
+        ui.edit.set("")
+    }
+
+    private function void collect(String folder, Int64 depth) {
+        if (depth > 8 or everything.length() > 4000) { return }
+        for (n in Directory.list(folder)) {
+            if (n.startsWith(".") or n == "target" or n == "node_modules") { continue }
+            String p = Path.join(folder, n)
+            if (Path.isDirectory(p)) { this.collect(p, depth + 1) } else if (Studio.isText(p)) { everything.add(p) }
+        }
+    }
+
+    private function void drawFinder() {
+        Float32 w = (ui.width - 40.0).clamp(200.0, 560.0)
+        Rect box = Rect((ui.width - w) / 2.0, 60.0, w, 40.0 + found.length().castTo(Float32) * 24.0)
+        ui.fill(Rect(box.x + 4.0, box.y + 4.0, box.width, box.height), Theme.SHADE)
+        ui.fill(box, Theme.RAISED)
+        ui.frame(box, Theme.ACCENT)
+        ui.overlay = box
+        String before = wanted
+        wanted = ui.search("finder", Rect(box.x + 6.0, box.y + 6.0, w - 12.0, 26.0), wanted, "파일 이름")
+        if (wanted != before) {
+            String key = wanted.toLowerCase()
+            // names that begin with it, then names and then paths that contain it
+            String[] all = everything.filter((p) -> (Path.fileName(p) ?? "").toLowerCase().startsWith(key))
+            all.addAll(everything.filter((p) -> (Path.fileName(p) ?? "").toLowerCase().contains(key) and not all.contains(p)))
+            all.addAll(everything.filter((p) -> p.substring(root.length(), p.length()).toLowerCase().contains(key) and not all.contains(p)))
+            found = all.slice(0, all.length().clamp(0, 12))
+            pick = 0
+        }
+        Input i = ui.input
+        if (not found.isEmpty()) {
+            if (i.isTyped(Key.DOWN)) { pick = (pick + 1) % found.length() }
+            if (i.isTyped(Key.UP)) { pick = (pick + found.length() - 1) % found.length() }
+        }
+        String chosen = ""
+        Vec2 m = i.mousePosition()
+        for (n, p in found.kv()) {
+            Rect row = Rect(box.x + 1.0, box.y + 38.0 + n.castTo(Float32) * 24.0, w - 2.0, 24.0)
+            if (n == pick) { ui.fill(row, Theme.SELECTED) } else if (row.contains(m)) { ui.fill(row, Theme.HOVER) }
+            String name = Path.fileName(p) ?? ""
+            ui.text(name, row.x + 10.0, row.y + 2.0, Theme.TEXT)
+            Float32 at = ui.font.measure(name) + 24.0
+            ui.smallLabel(Rect(row.x + at, row.y, row.width - at - 10.0, 24.0), (Path.parent(p) ?? "").replace(root, "").replace("\\", "/"), Theme.DIM)
+            if (row.contains(m) and i.isMousePressed(MouseButton.LEFT)) { chosen = p.clone() }
+        }
+        if (i.isPressed(Key.ENTER) and pick < found.length()) { chosen = found[pick] }
+        Boolean away = i.isMousePressed(MouseButton.LEFT) and not box.contains(m)
+        if (not chosen.isEmpty() or i.isPressed(Key.ESCAPE) or away) {
+            finding = false
+            ui.focus = open.isEmpty() ? "" : open[current].id()
+            if (not chosen.isEmpty()) { this.show(chosen, -1, 0) }
+        }
+    }
+}

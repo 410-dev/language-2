@@ -429,6 +429,9 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------------ expressions
     pub fn expr(&mut self, e: &'a ast::Expr, expected: Option<&Type>) -> HExpr {
         let span = e.span;
+        if self.ide.is_some() {
+            self.ide_expect_type(e, expected);
+        }
         match &e.kind {
             A::Int(v) => self.int_literal(*v as i128, false, expected, span),
             A::Float(v) => {
@@ -1051,6 +1054,7 @@ impl<'a> Checker<'a> {
                         return self.operator_binary(op, OArg::Ast(a), OArg::Done(y), span);
                     }
                     let yt = y.ty.clone();
+                    self.ide_expect_operand(a, op, &yt);
                     let x = self.expr(a, Some(&yt));
                     (x, y)
                 } else if !is_literalish(a) {
@@ -1059,6 +1063,7 @@ impl<'a> Checker<'a> {
                         return self.operator_binary(op, OArg::Done(x), OArg::Ast(b), span);
                     }
                     let xt = x.ty.clone();
+                    self.ide_expect_operand(b, op, &xt);
                     let y = if matches!(op, BinOp::Shl | BinOp::Shr) { self.expr(b, None) } else { self.expr(b, Some(&xt)) };
                     if overloadable && self.is_object(&y.ty) {
                         return self.operator_binary(op, OArg::Done(x), OArg::Done(y), span);
@@ -1068,6 +1073,7 @@ impl<'a> Checker<'a> {
                     let exp = expected.filter(|t| t.is_numeric());
                     let x = self.expr(a, exp);
                     let xt = x.ty.clone();
+                    self.ide_expect_operand(b, op, &xt);
                     let y = self.expr(b, Some(&xt));
                     (x, y)
                 };
@@ -1531,6 +1537,10 @@ impl<'a> Checker<'a> {
     // ------------------------------------------------------------------ calls
     /// Checks call arguments against a list of candidate signatures and picks the most specific.
     pub fn select_overload(&mut self, cands: &[Cand], args: &'a [ast::Arg], span: Span, what: &str) -> Option<(usize, Vec<HExpr>)> {
+        if self.ide_completing() {
+            let sigs: Vec<(Vec<Type>, Vec<String>)> = cands.iter().map(|c| (c.params.clone(), c.names.clone())).collect();
+            self.ide_expect_args(&sigs, args);
+        }
         let named = args.iter().filter(|a| a.name.is_some()).count();
         if named > 0 && named != args.len() {
             self.err(span, "named and positional arguments cannot be mixed in one call");
@@ -1553,6 +1563,7 @@ impl<'a> Checker<'a> {
                     return None;
                 }
             }
+            self.ide_visit_args(args);
             let arities: Vec<String> = cands.iter().map(|c| c.params.len().to_string()).collect();
             self.err(span, format!("{} takes {} argument(s) but {} were given", what, arities.join(" or "), args.len()));
             return None;
@@ -1780,6 +1791,8 @@ impl<'a> Checker<'a> {
             Type::Func(ps, r) => {
                 if args.len() != ps.len() {
                     self.err(span, format!("function value takes {} argument(s) but {} were given", ps.len(), args.len()));
+                    self.ide_expect_args(&[(ps.clone(), Vec::new())], args);
+                    self.ide_visit_args(args);
                     return HExpr::new(H::Lit(Lit::Null), Type::Error, span);
                 }
                 if args.iter().any(|a| a.name.is_some()) {
@@ -1904,6 +1917,7 @@ impl<'a> Checker<'a> {
         let decl_params = wildcard_to_params(&fr.decl.params);
         if decl_params.len() != args.len() {
             self.err(span, format!("'{}' takes {} argument(s) but {} were given", name, decl_params.len(), args.len()));
+            self.ide_visit_args(args);
             return HExpr::new(H::Lit(Lit::Null), Type::Error, span);
         }
         let mut bind = Subst::new();
@@ -2200,6 +2214,7 @@ impl<'a> Checker<'a> {
         let decl_params = wildcard_to_params(&d.params);
         if decl_params.len() != args.len() {
             self.err(span, format!("method '{}' takes {} argument(s) but {} were given", d.name, decl_params.len(), args.len()));
+            self.ide_visit_args(args);
             return HExpr::new(H::Lit(Lit::Null), Type::Error, span);
         }
         let mut bind = Subst::new();
@@ -2430,6 +2445,8 @@ impl<'a> Checker<'a> {
                 let (ps, r) = (ps.clone(), (**r).clone());
                 if args.len() != ps.len() {
                     self.err(span, format!("function value takes {} argument(s) but {} were given", ps.len(), args.len()));
+                    self.ide_expect_args(&[(ps.clone(), Vec::new())], args);
+                    self.ide_visit_args(args);
                     return HExpr::new(H::Lit(Lit::Null), r, span);
                 }
                 let out = self.check_args_against(&ps, args);

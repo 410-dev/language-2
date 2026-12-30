@@ -6,6 +6,7 @@
 
 pub mod ast;
 pub mod check;
+pub mod debug;
 pub mod diag;
 pub mod driver;
 pub mod flow;

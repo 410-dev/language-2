@@ -300,6 +300,8 @@ pub struct IdeInput<'a> {
     pub stdlib: bool,
     /// The file is the prelude (it replaces the built-in one).
     pub prelude: bool,
+    /// The program uses `MemoryManagement=manual` (said in its entry file).
+    pub manual: bool,
     /// Unsaved editor contents, used instead of the files on disk.
     pub overlays: &'a std::collections::HashMap<PathBuf, String>,
 }
@@ -413,7 +415,7 @@ pub fn analyze_for_ide(input: &IdeInput, rec: impl FnOnce(u32) -> crate::check::
             }
         }
     }
-    let out = crate::check::check_program_ide(&files, &names, 1, &stdlib, &input.package, rec(file));
+    let out = crate::check::check_program_ide(&files, &names, 1, &stdlib, &input.package, input.manual, rec(file));
     diags.extend(out.errors);
     diags.extend(out.warnings);
     let ast = files.swap_remove(file as usize);

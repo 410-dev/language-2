@@ -12,6 +12,8 @@ public class Token {
     public Color color = Theme.TEXT
     // whether every character is one cell wide
     public Boolean narrow = true
+    // a name, which the language server may know more about
+    public Boolean name = false
     public Token(Int64 at, String text, Color color) {
         this.at = at
         this.text = text
@@ -33,8 +35,12 @@ public class Syntax {
         "return", "if", "else", "for", "in", "switch", "case", "default", "fallthrough", "break", "continue", "try", "catch", "finally", "throw", "throws", "new", "this", "super", "origin",
         "using", "as", "and", "or", "not", "true", "false", "null", "void", "move", "getter", "setter", "json", "encode", "decode", "extern", "operator"]
 
+    private static Immutable Color PARAMETER = Color(240, 170, 130, 255)
+    private static Immutable Color FIELD = Color(150, 196, 236, 255)
+    private static Immutable Color MODULE = Color(176, 184, 206, 255)
+
     // \x22 is a quotation mark
-    private Regex pattern = new Regex(r"//.*|/\*|[fr]?\x22(?:\\.|[^\x22\\])*\x22?|@\w+|\d[\w.]*|\w+|[^\w\s\x22]+|\s+")
+    private Regex pattern = new Regex(r"//.*|/\*|[fr]?\x22|r#+\x22|@\w+|\d[\w.]*|\w+|[^\w\s\x22]+|\s+")
     private Dictionary[String, Token[]] cache = {}
     private Dictionary[String, Boolean] words = {}
     // whether to color at all
@@ -78,14 +84,107 @@ public class Syntax {
                 at += c.length()
                 continue
             }
+            if (t.endsWith("\"")) {
+                for (x in this.textAt(line, at, t)) { out.add(x) }
+                at = ended
+                continue
+            }
             if (not t.trim().isEmpty()) {
                 Int64 after = at + t.length()
                 Boolean call = after < line.length() and line.substring(after, after + 1) == "("
-                out.add(new Token(at, t, this.colorOf(t, call)))
+                Token n = new Token(at, t, this.colorOf(t, call))
+                n.name = t.matches("[A-Za-z_]\\w*") and not words.containsKey(t)
+                out.add(n)
             }
             at += t.length()
         }
         return out
+    }
+
+    // where the text that textAt() split ends
+    private Int64 ended = 0
+
+    // The pieces of the text literal that `opening` begins (`"`, `f"`, `r"`, `r#"`): in an f-string
+    // the fields are code.
+    private function Token[] textAt(String line, Int64 at, String opening) {
+        Token[] out = []
+        String[] cs = line.characters()
+        Boolean raw = opening.startsWith("r")
+        Boolean formatted = opening.startsWith("f")
+        String close = "\"" + opening.replace("r", "").replace("\"", "")
+        Int64 from = at
+        Int64 i = at + opening.length()
+        for (; i < cs.length();) {
+            if (cs[i] == "\\" and not raw) {
+                i += 2
+            } else if (cs[i] == "\"" and (close.length() == 1 or line.substring(i, line.length()).startsWith(close))) {
+                i += close.length()
+                break
+            } else if (formatted and cs[i] == "{" and i + 1 < cs.length() and cs[i + 1] == "{") {
+                i += 2
+            } else if (formatted and cs[i] == "{") {
+                Int64 end = Syntax.fieldEnd(cs, i + 1)
+                out.add(new Token(from, line.substring(from, i), TEXT))
+                out.add(new Token(i, "{", MARK))
+                for (t in this.tokens(line.substring(i + 1, end), false)) {
+                    t.at += i + 1
+                    out.add(t)
+                }
+                from = end
+                i = end
+                if (end < cs.length()) {
+                    out.add(new Token(end, "}", MARK))
+                    from = end + 1
+                    i = end + 1
+                }
+            } else {
+                i += 1
+            }
+        }
+        i = i.clamp(0, cs.length())
+        if (from < i) { out.add(new Token(from, line.substring(from, i), TEXT)) }
+        ended = i
+        return out
+    }
+
+    // the `}` that ends a field beginning at `at`, passing over braces and texts in it
+    private static function Int64 fieldEnd(String[] cs, Int64 at) {
+        Int64 depth = 0
+        Boolean text = false
+        for (Int64 i = at; i < cs.length(); i += 1) {
+            String c = cs[i]
+            if (c == "\"") {
+                text = not text
+            } else if (text) {
+                if (c == "\\") { i += 1 }
+            } else if (c == "{") {
+                depth += 1
+            } else if (c == "}") {
+                if (depth == 0) { return i }
+                depth -= 1
+            }
+        }
+        return cs.length()
+    }
+
+    // the color of a name that the language server knows, by its kind (see Language.colors)
+    public static function Color? colorOfKind(String kind) {
+        switch (kind) {
+            case kind == "p":
+                return PARAMETER
+            case kind == "f":
+                return FIELD
+            case kind == "m":
+                return CALL
+            case kind == "c" or kind == "t":
+                return TYPE
+            case kind == "n":
+                return MODULE
+            case kind == "e":
+                return NUMBER
+            default:
+                return null
+        }
     }
 
     private function Color colorOf(String t, Boolean call) {

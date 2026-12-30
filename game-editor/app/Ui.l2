@@ -297,6 +297,19 @@ public class Ui {
         return over and pressed
     }
 
+    // a small button with a cross, for closing and removing
+    public function Boolean cross(Rect area) {
+        Boolean over = this.hovers(area) and active.isEmpty()
+        if (over) { this.fill(area, Theme.HOVER) }
+        Vec2 m = Vec2(area.x + area.width / 2.0, area.y + area.height / 2.0)
+        for (d in [0.0, 1.0]) {
+            Float32 k = d.castTo(Float32)
+            win.drawLine(Vec2(m.x - 4.0 + k, m.y - 4.0), Vec2(m.x + 3.0 + k, m.y + 3.0), over ? Theme.TEXT : Theme.DIM)
+            win.drawLine(Vec2(m.x + 3.0 + k, m.y - 4.0), Vec2(m.x - 4.0 + k, m.y + 3.0), over ? Theme.TEXT : Theme.DIM)
+        }
+        return over and pressed
+    }
+
     // a button that opens a menu
     public function Boolean dropdown(Rect area, String label) {
         Boolean over = this.hovers(area) and active.isEmpty()
