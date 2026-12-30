@@ -1,5 +1,6 @@
 //! Bytecode compiler: lowers HIR functions to a compact stack-machine instruction set.
 
+use crate::diag::Span;
 use crate::hir::*;
 use crate::types::*;
 use l2_runtime::ops::{ArithOp, CmpOp};
@@ -87,6 +88,8 @@ pub struct Handler {
 
 #[derive(Clone, Debug, Default)]
 pub struct Chunk {
+    /// Index of the chunk (and of its function).
+    pub id: u32,
     pub name: String,
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
@@ -98,6 +101,25 @@ pub struct Chunk {
     pub cells: Vec<bool>,
     pub captures: Vec<(LocalId, bool)>,
     pub wrap: bool,
+    // ---- for the debugger
+    /// The source position of every instruction.
+    pub spans: Vec<Span>,
+    /// Instructions at which a statement begins.
+    pub stops: Vec<Begin>,
+    /// Where locals can be seen: (local, first instruction, end).
+    pub scopes: Vec<(LocalId, u32, u32)>,
+    /// Code inside `try` and the classes its `catch` clauses take.
+    pub catches: Vec<(Vec<(u32, u32)>, Vec<ClassId>)>,
+}
+
+/// Whether a statement begins at an instruction, for the debugger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Begin {
+    #[default]
+    No,
+    Statement,
+    /// The condition of a loop that comes around: part of the step before it in the same line.
+    Condition,
 }
 
 pub struct Module {
@@ -133,18 +155,23 @@ struct FnCompiler<'h> {
     regions: Vec<Region>,
     breakables: Vec<Breakable>,
     ownership: bool,
+    /// The statement being compiled.
+    span: Span,
+    /// The next instruction begins a statement.
+    begins: Begin,
 }
 
 pub fn compile(p: &Program) -> Module {
-    let chunks = p.funcs.iter().map(|f| compile_func(p, f)).collect();
+    let chunks = p.funcs.iter().enumerate().map(|(i, f)| compile_func(p, f, i as u32)).collect();
     Module { chunks }
 }
 
-fn compile_func(p: &Program, f: &Func) -> Chunk {
+fn compile_func(p: &Program, f: &Func, id: u32) -> Chunk {
     let mut fc = FnCompiler {
         p,
         f,
         c: Chunk {
+            id,
             name: f.name.clone(),
             nlocals: f.locals.len() as u32,
             params: f.params.clone(),
@@ -157,10 +184,14 @@ fn compile_func(p: &Program, f: &Func) -> Chunk {
         regions: Vec::new(),
         breakables: Vec::new(),
         ownership: p.config.memory == MemoryMode::Ownership,
+        span: f.span,
+        begins: Begin::No,
     };
     fc.stmts(&f.body);
     fc.emit(Op::ReturnVoid);
     let mut c = fc.c;
+    let end = c.code.len() as u32;
+    c.scopes.extend(f.params.iter().copied().chain(f.captures.iter().map(|c| c.inner)).map(|l| (l, 0, end)));
     compute_depths(&mut c);
     c
 }
@@ -233,6 +264,8 @@ fn compute_depths(c: &mut Chunk) {
 impl<'h> FnCompiler<'h> {
     fn emit(&mut self, op: Op) -> usize {
         self.c.code.push(op);
+        self.c.spans.push(self.span);
+        self.c.stops.push(std::mem::take(&mut self.begins));
         self.c.code.len() - 1
     }
     fn here(&self) -> u32 {
@@ -324,12 +357,31 @@ impl<'h> FnCompiler<'h> {
 
     // ------------------------------------------------------------------ statements
     fn stmts(&mut self, ss: &'h [Stmt]) {
+        let mut seen: Vec<(LocalId, u32)> = Vec::new();
         for s in ss {
             self.stmt(s);
+            if let StmtKind::Let(id, _) = &s.kind {
+                seen.push((*id, self.here()));
+            }
         }
+        let end = self.here();
+        self.c.scopes.extend(seen.into_iter().map(|(l, from)| (l, from, end)));
     }
 
     fn stmt(&mut self, s: &'h Stmt) {
+        let outer = self.span;
+        if s.span.line > 0 {
+            self.span = s.span;
+        }
+        if !matches!(s.kind, StmtKind::Block { .. }) {
+            self.begins = Begin::Statement;
+        }
+        self.stmt_code(s);
+        self.begins = Begin::No;
+        self.span = outer;
+    }
+
+    fn stmt_code(&mut self, s: &'h Stmt) {
         match &s.kind {
             StmtKind::Let(id, init) => {
                 match init {
@@ -398,6 +450,7 @@ impl<'h> FnCompiler<'h> {
             }
             StmtKind::Loop { cond, body, step } => {
                 let top = self.here();
+                self.begins = if step.is_empty() { Begin::Statement } else { Begin::Condition };
                 let mut exit_jump = None;
                 if let Some(c) = cond {
                     self.expr(c);
@@ -531,6 +584,7 @@ impl<'h> FnCompiler<'h> {
         // catch dispatch
         if !catches.is_empty() {
             let target = self.here();
+            self.c.catches.push((body_ranges.clone(), catches.iter().flat_map(|c| c.classes.iter().copied()).collect()));
             self.add_handler(body_ranges, target);
             for c in catches {
                 self.c.lists.push(c.classes.clone());
@@ -538,7 +592,10 @@ impl<'h> FnCompiler<'h> {
                 self.emit(Op::CatchMatch(li));
                 let next = self.emit(Op::JumpIfFalse(0));
                 self.emit(Op::StoreLocal(c.local, false));
+                let from = self.here();
                 self.stmts(&c.body);
+                let end = self.here();
+                self.c.scopes.push((c.local, from, end));
                 if finally.is_some() {
                     let depth = self.cleanups.len() - 1;
                     self.emit_cleanups(depth);
@@ -823,19 +880,36 @@ impl<'h> FnCompiler<'h> {
     }
 }
 
+/// What an instruction refers to: names of functions, locals and fields, and constants.
+pub fn describe(p: &Program, c: &Chunk, op: &Op) -> String {
+    let local = |id: &u32| p.funcs.get(c.id as usize).and_then(|f| f.locals.get(*id as usize)).map(|l| l.name.clone()).unwrap_or_default();
+    let ty = |t: &u32| format!("{:?}", c.types[*t as usize]);
+    match op {
+        Op::Const(k) => format!("{:?}", c.consts[*k as usize]),
+        Op::LoadLocal(id) | Op::LoadLocalRaw(id) | Op::StoreLocal(id, _) | Op::InitLocal(id) | Op::MoveLocal(id) | Op::LocalRef(id) | Op::StoreDeref(id, _) | Op::DropLocal(id) | Op::BuiltinMutLocal(_, id, _) => local(id),
+        Op::LoadGlobal(g) | Op::StoreGlobal(g, _) | Op::GlobalRef(g) => p.globals[*g as usize].name.clone(),
+        Op::Call(f, _) | Op::FuncRef(f) | Op::MakeClosure(f, _) => p.funcs[*f as usize].name.clone(),
+        Op::CallVirtual(sel, _) => p.selectors[*sel as usize].name.clone(),
+        Op::New(cl, _, _) => p.classes[*cl as usize].name.clone(),
+        Op::Convert(t) | Op::Cast(t, _) | Op::IsType(t) => ty(t),
+        Op::CatchMatch(l) => c.lists[*l as usize].iter().map(|k| p.classes[*k as usize].name.clone()).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
 /// Human-readable listing of a compiled module.
 pub fn disassemble(p: &Program, m: &Module) -> String {
     let mut s = String::new();
     for (i, c) in m.chunks.iter().enumerate() {
         let _ = writeln!(s, "fn #{} {} (locals={}, params={:?})", i, c.name, c.nlocals, c.params);
+        let mut line = 0;
         for (pc, op) in c.code.iter().enumerate() {
-            let extra = match op {
-                Op::Const(k) => format!("    ; {:?}", c.consts[*k as usize]),
-                Op::Call(f, _) => format!("    ; {}", p.funcs[*f as usize].name),
-                Op::CallVirtual(sel, _) => format!("    ; {}", p.selectors[*sel as usize].name),
-                Op::New(cl, _, _) => format!("    ; {}", p.classes[*cl as usize].name),
-                _ => String::new(),
-            };
+            let what = describe(p, c, op);
+            let extra = if what.is_empty() { String::new() } else { format!("    ; {}", what) };
+            if c.spans[pc].line != line {
+                line = c.spans[pc].line;
+                let _ = writeln!(s, "  line {}", line);
+            }
             let _ = writeln!(s, "  {:4}  {:?}{}", pc, op, extra);
         }
         for h in &c.handlers {

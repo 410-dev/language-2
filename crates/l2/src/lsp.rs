@@ -6,7 +6,7 @@
 //! editor has been quiet for a moment, so typing is not slowed down by re-analysis.
 
 use crate::check::ide::Want;
-use crate::ide::{self, text, Analysis, CompItem, SymKind, Workspace};
+use crate::ide::{self, text, Analysis, CompItem, Fit, SymKind, Workspace};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -177,15 +177,24 @@ fn symbol_kind_outline(k: SymKind) -> u32 {
     }
 }
 
-fn sort_group(k: SymKind) -> u32 {
-    match k {
-        SymKind::Variable | SymKind::Parameter => 0,
-        SymKind::Field | SymKind::Method | SymKind::BuiltinMethod | SymKind::Constant => 1,
-        SymKind::Function | SymKind::Constructor => 2,
-        SymKind::Module => 3,
-        SymKind::Class | SymKind::Interface | SymKind::TypeParam | SymKind::BuiltinType => 4,
-        SymKind::Keyword => 5,
-    }
+/// Kinds of names for coloring (`textDocument/semanticTokens`).
+const TOKEN_TYPES: &[&str] = &["variable", "parameter", "property", "method", "function", "class", "interface", "typeParameter", "namespace", "enumMember"];
+
+fn token_type(k: SymKind) -> Option<usize> {
+    let name = match k {
+        SymKind::Variable => "variable",
+        SymKind::Parameter => "parameter",
+        SymKind::Field => "property",
+        SymKind::Method | SymKind::BuiltinMethod => "method",
+        SymKind::Function => "function",
+        SymKind::Class | SymKind::Constructor | SymKind::BuiltinType => "class",
+        SymKind::Interface => "interface",
+        SymKind::TypeParam => "typeParameter",
+        SymKind::Module => "namespace",
+        SymKind::Constant => "enumMember",
+        SymKind::Keyword => return None,
+    };
+    TOKEN_TYPES.iter().position(|t| *t == name)
 }
 
 // ---------------------------------------------------------------------- requests
@@ -229,11 +238,65 @@ impl Server {
                 "message": d.msg,
             }));
         }
+        for l in &a.lints {
+            let mut v = json!({
+                "range": range(text, l.line, l.col, l.len),
+                "severity": 2,
+                "source": "lint",
+                "code": l.rule,
+                "message": l.msg,
+            });
+            if l.unnecessary {
+                v["tags"] = json!([1]); // shown faded
+            }
+            out.push(v);
+        }
         let version = self.docs[uri].version;
         self.notify("textDocument/publishDiagnostics", json!({"uri": uri, "version": version, "diagnostics": out}));
         if let Some(d) = self.docs.get_mut(uri) {
             d.dirty = false;
         }
+    }
+
+    /// Kinds of the names of a document, for the editor of this language: a text with one line
+    /// `line column,kind;column,kind` for every line that has some.
+    fn colors(&mut self, params: &Value) -> Value {
+        let Some((uri, _)) = self.doc(params) else { return Value::Null };
+        let Some(a) = self.analysis(&uri) else { return Value::Null };
+        let mut at: Vec<(u32, u32, char)> = a
+            .refs
+            .iter()
+            .filter_map(|r| {
+                let kind = match r.kind {
+                    SymKind::Parameter => 'p',
+                    SymKind::Field => 'f',
+                    SymKind::Method | SymKind::BuiltinMethod | SymKind::Function => 'm',
+                    SymKind::Class | SymKind::Constructor | SymKind::BuiltinType | SymKind::Interface => 'c',
+                    SymKind::TypeParam => 't',
+                    SymKind::Module => 'n',
+                    SymKind::Constant => 'e',
+                    SymKind::Variable => 'v',
+                    SymKind::Keyword => return None,
+                };
+                Some((r.line - 1, r.col - 1, kind))
+            })
+            .collect();
+        at.sort();
+        let mut out = String::new();
+        let mut line = None;
+        for (l, c, k) in at {
+            if line == Some(l) {
+                out.push(';');
+            } else {
+                if line.is_some() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{} ", l));
+                line = Some(l);
+            }
+            out.push_str(&format!("{},{}", c, k));
+        }
+        json!({"lines": out})
     }
 
     fn hover(&mut self, params: &Value) -> Value {
@@ -265,7 +328,35 @@ impl Server {
         let call_follows = cur.get(c.end as usize - 1) == Some(&'(');
         let edit_range = json!({"start": to_lsp(&text, line, c.start), "end": to_lsp(&text, line, col)});
         let items: Vec<Value> = c.items.iter().enumerate().map(|(i, it)| completion_item(it, i, &edit_range, call_follows)).collect();
-        json!({"isIncomplete": false, "items": items})
+        let mut out = json!({"isIncomplete": false, "items": items});
+        if let Some(n) = &c.needs {
+            out["needs"] = json!(n); // the needed type, for the editor of this language
+        }
+        out
+    }
+
+    fn semantic_tokens(&mut self, params: &Value) -> Value {
+        let Some((uri, d)) = self.doc(params) else { return Value::Null };
+        let text = d.text.clone();
+        let Some(a) = self.analysis(&uri) else { return Value::Null };
+        let mut at: Vec<(u32, u32, u32, usize)> = Vec::new();
+        for r in &a.refs {
+            let Some(t) = token_type(r.kind) else { continue };
+            let l = text::line_of(&text, r.line as usize - 1);
+            let (s, e) = (text::utf16_of(l, r.col as usize - 1), text::utf16_of(l, (r.col + r.len) as usize - 1));
+            if e > s {
+                at.push((r.line - 1, s, e - s, t));
+            }
+        }
+        at.sort();
+        at.dedup_by_key(|x| (x.0, x.1));
+        let mut data: Vec<u32> = Vec::with_capacity(at.len() * 5);
+        let (mut pl, mut pc) = (0, 0);
+        for (l, c, n, t) in at {
+            data.extend([l - pl, if l == pl { c - pc } else { c }, n, t as u32, 0]);
+            (pl, pc) = (l, c);
+        }
+        json!({"data": data})
     }
 
     fn signature_help(&mut self, params: &Value) -> Value {
@@ -369,7 +460,7 @@ fn completion_item(it: &CompItem, i: usize, edit_range: &Value, call_follows: bo
     let mut v = json!({
         "label": it.label,
         "kind": symbol_kind_completion(it.kind),
-        "sortText": format!("{}{:05}", sort_group(it.kind), i),
+        "sortText": format!("{:05}", i), // they come in the order of how well they fit
         "filterText": it.label,
     });
     if !it.detail.is_empty() {
@@ -388,7 +479,20 @@ fn completion_item(it: &CompItem, i: usize, edit_range: &Value, call_follows: bo
         }
         _ => (it.label.clone(), false),
     };
-    v["textEdit"] = json!({"range": edit_range, "newText": new_text});
+    v["textEdit"] = json!({"range": edit_range, "newText": format!("{}{}", it.prefix, new_text)});
+    if !it.value.is_empty() {
+        v["labelDetails"] = json!({"description": it.value});
+    }
+    let fit = match it.fit {
+        Fit::Exact => "exact",
+        Fit::Converts => "converts",
+        Fit::Mismatch => "mismatch",
+        Fit::Unknown => "",
+    };
+    v["data"] = json!({"value": it.value, "fit": fit});
+    if i == 0 && it.fit == Fit::Exact {
+        v["preselect"] = json!(true);
+    }
     if snippet {
         v["insertTextFormat"] = json!(2);
         v["command"] = json!({"title": "signature help", "command": "editor.action.triggerParameterHints"});
@@ -458,6 +562,7 @@ impl Server {
                         "renameProvider": {"prepareProvider": true},
                         "documentSymbolProvider": true,
                         "completionProvider": {"triggerCharacters": ["."], "resolveProvider": false},
+                        "semanticTokensProvider": {"legend": {"tokenTypes": TOKEN_TYPES, "tokenModifiers": []}, "full": true},
                         "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [","]},
                     },
                     "serverInfo": {"name": crate::LANG_NAME, "version": env!("CARGO_PKG_VERSION")},
@@ -502,6 +607,8 @@ impl Server {
                     "textDocument/definition" => self.definition(&params),
                     "textDocument/completion" => self.completion(&params),
                     "textDocument/signatureHelp" => self.signature_help(&params),
+                    "l2/colors" => self.colors(&params),
+                    "textDocument/semanticTokens/full" => self.semantic_tokens(&params),
                     "textDocument/documentSymbol" => self.document_symbols(&params),
                     "textDocument/references" => self.references(&params),
                     "textDocument/documentHighlight" => self.highlights(&params),
@@ -549,7 +656,19 @@ pub fn serve() -> i32 {
     let mut s = Server { docs: HashMap::new(), ws: Workspace::default(), out: std::io::stdout(), shutdown: false };
     loop {
         match rx.recv_timeout(QUIET) {
-            Ok(m) => s.handle(m),
+            Ok(m) => {
+                // everything that has arrived; of several requests of one kind only the last counts
+                let all: Vec<Value> = std::iter::once(m).chain(rx.try_iter()).collect();
+                for (i, m) in all.iter().enumerate() {
+                    let typing = matches!(m["method"].as_str(), Some("textDocument/completion" | "textDocument/signatureHelp" | "textDocument/hover"));
+                    if typing && all[i + 1..].iter().any(|n| n["method"] == m["method"]) {
+                        // ContentModified: the editor has gone on
+                        s.reply_error(m["id"].clone(), -32801, "superseded");
+                    } else {
+                        s.handle(m.clone());
+                    }
+                }
+            }
             Err(RecvTimeoutError::Timeout) => s.publish_dirty(),
             Err(RecvTimeoutError::Disconnected) => return if s.shutdown { 0 } else { 1 },
         }

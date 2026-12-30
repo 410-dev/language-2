@@ -1,0 +1,12 @@
+@using sdk 1
+
+using game.*
+using game.world.*
+
+public class Water extends BlockScript {
+    // 플레이어가 앞에서 E를 눌렀다. 처리했으면 true를 돌려준다.
+    @Override
+    public function Boolean interact(*World world, Int64 x, Int64 y, *Entity by) {
+        return false
+    }
+}

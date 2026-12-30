@@ -1,0 +1,74 @@
+@using sdk 1
+
+// app.Console: lines of output. A line that names a place in a file leads there.
+
+using game.Color
+using text.Regex
+using app.Theme
+
+public class ConsoleLine {
+    public String text = ""
+    public Color color = Theme.TEXT
+    // the place it names; "" = none
+    public String path = ""
+    public Int64 line = 0
+    public Int64 column = 0
+    public ConsoleLine() {}
+}
+
+public class Console {
+    public ConsoleLine[] lines = []
+    // counts the changes, for a view that follows the end
+    public Int64 version = 0
+    // the last line has no line break yet
+    private Boolean open = false
+    private Regex place = new Regex(r"^\s*(?:--> )?([^\s:][^:]*\.l2):(\d+):(\d+)")
+
+    public Console() {}
+
+    public function void clear() {
+        lines = []
+        open = false
+        version += 1
+    }
+
+    // text as it arrives: a part of a line, or several
+    public function void add(String text, Color color) {
+        if (text.isEmpty()) { return }
+        version += 1
+        String[] parts = text.replace("\r\n", "\n").split("\n")
+        for (i, p in parts.kv()) {
+            Boolean last = i == parts.length() - 1
+            if (last and p.isEmpty()) {
+                open = false
+                break
+            }
+            if (i == 0 and open and lines[lines.length() - 1].color == color) {
+                lines[lines.length() - 1].text += p
+            } else {
+                ConsoleLine l = new ConsoleLine()
+                l.text = p.clone()
+                l.color = color
+                lines.add(l)
+            }
+            this.link(lines[lines.length() - 1])
+            open = last
+        }
+        if (lines.length() > 6000) { lines = lines.slice(lines.length() - 5000) }
+    }
+
+    // a whole line about the run itself
+    public function void note(String text, Color color) {
+        open = false
+        this.add(text + "\n", color)
+    }
+
+    private function void link(ConsoleLine l) {
+        Match? m = place.find(l.text)
+        if (m != null) {
+            l.path = m!.group(1) ?? ""
+            l.line = (m!.group(2) ?? "1").parse(Int64) - 1
+            l.column = (m!.group(3) ?? "1").parse(Int64) - 1
+        }
+    }
+}

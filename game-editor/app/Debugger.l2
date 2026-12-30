@@ -1,0 +1,473 @@
+@using sdk 1
+
+// app.Debugger: runs a program in the bytecode debugger (`language-2 dap`, the Debug Adapter
+// Protocol) and keeps what is known about it: where it stands, its frames, variables, watched
+// expressions and bytecode. Nothing here waits: requests are sent, and poll() takes in answers.
+
+using io.*
+using app.*
+
+// a breakpoint
+public class Mark {
+    public Int64 line = 0
+    // stop only when this expression is true; "" = always
+    public String condition = ""
+    // print this instead of stopping; "" = stop
+    public String log = ""
+    // false: the program has no code there
+    public Boolean verified = true
+    public Mark(Int64 line) {
+        this.line = line
+    }
+}
+
+// a variable, or a part of one
+public class Variable {
+    public String name = ""
+    public String value = ""
+    public String kind = ""
+    // where its parts are asked for; 0 = it has none
+    public Int64 parts = 0
+    // its names from the outermost variable on, the same in the next stop
+    public String path = ""
+    public Variable[] items = []
+    public Boolean asked = false
+    // the value is another than at the last stop
+    public Boolean fresh = false
+    public Variable() {}
+}
+
+public class CallFrame {
+    public Int64 id = 0
+    public String name = ""
+    public String path = ""
+    public Int64 line = 0
+    // a function of the standard library
+    public Boolean library = false
+    public CallFrame() {}
+}
+
+public class Instruction {
+    public Int64 pc = 0
+    public String op = ""
+    public String note = ""
+    public Int64 line = 0
+    public Instruction() {}
+}
+
+public enum Phase { OFF, STARTING, RUNNING, STOPPED }
+
+public class Debugger {
+    public Phase phase = Phase.OFF
+    // by file
+    public Dictionary[String, Mark[]] marks = {}
+    public Boolean allExceptions = false
+    public Console console
+    // the stopped thread
+    public Int64 thread = 1
+    public String reason = ""
+    public CallFrame[] frames = []
+    // the frame whose variables are shown
+    public Int64 frame = 0
+    public Variable[] locals = []
+    public Variable[] statics = []
+    public String[] watched = []
+    public Variable[] watches = []
+    // the names (Variable.path) of what is folded out
+    public Dictionary[String, Boolean] opened = {}
+    // the function of the frame
+    public String code = ""
+    public Int64 chunk = 0
+    public Int64 pc = 0
+    public Instruction[] instructions = []
+    public Variable[] stack = []
+    // instructions with a breakpoint, as "chunk:pc"
+    public Dictionary[String, Boolean] instructionMarks = {}
+    // counts the stops whose frames are known, for views that follow them
+    public Int64 stops = 0
+    // the answer to askValue()
+    public String? value
+    // set once when the program is over
+    public Int64? exitCode
+
+    private Pipe? pipe
+    private String program = ""
+    private String[] arguments = []
+    private String directory = ""
+    private Int64 next = 1
+    // what the answers to requests are for
+    private Dictionary[Int64, String] waiting = {}
+    private Dictionary[Int64, Variable] parents = {}
+    private Dictionary[String, String] before = {}
+
+    public Debugger(Console console) {
+        this.console = console
+    }
+
+    // ------------------------------------------------------------------ breakpoints
+    public function Mark[] marksOf(String path) {
+        return marks.containsKey(path) ? marks[path] : []
+    }
+
+    public function Mark? markAt(String path, Int64 line) {
+        for (m in this.marksOf(path)) {
+            if (m.line == line) { return m }
+        }
+        return null
+    }
+
+    public function void toggle(String path, Int64 line) {
+        Mark[] all = this.marksOf(path)
+        Int64 at = all.findIndex((m) -> m.line == line)
+        if (at >= 0) { all.remove(at) } else { all.add(new Mark(line)) }
+        marks[path] = all
+        this.sendMarks(path)
+    }
+
+    // lines were added (or taken away: `by` < 0) at `from`
+    public function void shift(String path, Int64 from, Int64 by) {
+        if (not marks.containsKey(path)) { return }
+        Mark[] kept = []
+        for (m in marks[path]) {
+            if (m.line >= from) { m.line = (m.line + by).clamp(from, 100000000) }
+            if (not kept.any((k) -> k.line == m.line)) { kept.add(m) }
+        }
+        marks[path] = kept
+    }
+
+    public function void clearMarks() {
+        String[] files = marks.keys()
+        marks = {}
+        for (f in files) { this.sendMarks(f) }
+    }
+
+    public function void sendMarks(String path) {
+        if (phase == Phase.OFF or phase == Phase.STARTING) { return }
+        String[] all = []
+        for (m in this.marksOf(path)) {
+            String s = "{\"line\":" + f"{m.line + 1}"
+            if (not m.condition.isEmpty()) { s += ",\"condition\":" + m.condition.toJson() }
+            if (not m.log.isEmpty()) { s += ",\"logMessage\":" + m.log.toJson() }
+            all.add(s + "}")
+        }
+        this.request("setBreakpoints", "marks " + path, "{\"source\":{\"path\":" + path.toJson() + "},\"breakpoints\":[" + all.join(",") + "]}")
+    }
+
+    public function void toggleInstruction(Int64 at) {
+        String key = f"{chunk}:{at}"
+        if (instructionMarks.containsKey(key)) { instructionMarks.remove(key) } else { instructionMarks[key] = true }
+        this.sendInstructionMarks()
+    }
+
+    private function void sendInstructionMarks() {
+        String[] all = []
+        for (k in instructionMarks.keys()) {
+            String[] p = k.split(":")
+            all.add("{\"chunk\":" + p[0] + ",\"pc\":" + p[1] + "}")
+        }
+        this.request("l2/setInstructionBreakpoints", "", "{\"breakpoints\":[" + all.join(",") + "]}")
+    }
+
+    public function void sendExceptions() {
+        if (phase == Phase.OFF or phase == Phase.STARTING) { return }
+        this.request("setExceptionBreakpoints", "", "{\"filters\":[" + (allExceptions ? "\"all\"," : "") + "\"uncaught\"]}")
+    }
+
+    // ------------------------------------------------------------------ the program
+    public function Boolean isOn() {
+        return phase != Phase.OFF
+    }
+
+    public function void start(String program, String[] arguments, String directory) {
+        this.stop()
+        this.program = program
+        this.arguments = arguments
+        this.directory = directory
+        exitCode = null
+        next = 1
+        waiting = {}
+        parents = {}
+        before = {}
+        instructionMarks = {}
+        this.forget()
+        try {
+            pipe = new Pipe(Project.command(["dap"]), directory)
+        } catch (IOException e) {
+            console.note("디버거를 실행할 수 없습니다: " + e.getMessage(), Theme.BAD)
+            return
+        }
+        phase = Phase.STARTING
+        this.request("initialize", "", "{\"adapterID\":\"language-2\"}")
+        String[] args = arguments.map((a) -> a.toJson())
+        this.request("launch", "launch", "{\"program\":" + program.toJson() + ",\"cwd\":" + directory.toJson() + ",\"args\":[" + args.join(",") + "]}")
+    }
+
+    public function void stop() {
+        if (pipe != null) {
+            this.request("disconnect", "", "{}")
+            pipe!.close()
+            pipe = null
+        }
+        phase = Phase.OFF
+        this.forget()
+    }
+
+    // forgets what was known about the stopped program
+    private function void forget() {
+        frames = []
+        frame = 0
+        locals = []
+        statics = []
+        watches = []
+        instructions = []
+        stack = []
+        code = ""
+        value = null
+    }
+
+    private function void request(String command, String purpose, String arguments) {
+        if (pipe == null) { return }
+        pipe!.send("{\"seq\":" + f"{next}" + ",\"type\":\"request\",\"command\":" + command.toJson() + ",\"arguments\":" + arguments + "}")
+        if (not purpose.isEmpty()) { waiting[next] = purpose }
+        next += 1
+    }
+
+    // "continue", "next" (over calls), "stepIn", "stepOut"
+    public function void go(String command) {
+        if (phase == Phase.STOPPED) { this.resume(command, "") }
+    }
+
+    // to the next instruction of the bytecode
+    public function void goInstruction() {
+        if (phase == Phase.STOPPED) { this.resume("next", ",\"granularity\":\"instruction\"") }
+    }
+
+    private function void resume(String command, String more) {
+        before = {}
+        for (v in locals) { this.remember(v) }
+        for (v in statics) { this.remember(v) }
+        for (v in watches) { this.remember(v) }
+        // the old values stay on the screen until the next stop: most steps are short
+        phase = Phase.RUNNING
+        this.request(command, "", "{\"threadId\":" + f"{thread}" + more + "}")
+    }
+
+    private function void remember(Variable v) {
+        before[v.path] = v.value
+        for (x in v.items) { this.remember(x) }
+    }
+
+    public function void pause() {
+        if (phase == Phase.RUNNING) { this.request("pause", "", "{\"threadId\":0}") }
+    }
+
+    // to the standard input of the program
+    public function void write(String text) {
+        this.request("l2/input", "", "{\"text\":" + text.toJson() + "}")
+    }
+
+    // ------------------------------------------------------------------ looking at it
+    public function void select(Int64 index) {
+        frame = index
+        locals = []
+        statics = []
+        if (index < frames.length()) {
+            String id = "{\"frameId\":" + f"{frames[index].id}" + "}"
+            this.request("scopes", "scopes", id)
+            this.request("l2/bytecode", "bytecode", id)
+            this.watch()
+        }
+    }
+
+    public function void addWatch(String expression) {
+        if (not expression.trim().isEmpty() and not watched.contains(expression.trim())) { watched.add(expression.trim()) }
+        this.watch()
+    }
+
+    public function void removeWatch(Int64 i) {
+        watched.remove(i)
+        this.watch()
+    }
+
+    private function void watch() {
+        watches = []
+        for (i, w in watched.kv()) {
+            Variable v = new Variable()
+            v.name = w.clone()
+            v.path = "watch " + w
+            watches.add(v)
+            if (phase == Phase.STOPPED and frame < frames.length()) {
+                parents[next] = v
+                this.request("evaluate", "watch", "{\"frameId\":" + f"{frames[frame].id}" + ",\"expression\":" + w.toJson() + "}")
+            }
+        }
+    }
+
+    // the value of an expression, for a text at the mouse; see `value`
+    public function void askValue(String expression) {
+        value = null
+        if (phase == Phase.STOPPED and frame < frames.length()) {
+            this.request("evaluate", "value", "{\"frameId\":" + f"{frames[frame].id}" + ",\"expression\":" + expression.toJson() + "}")
+        }
+    }
+
+    public function void fold(Variable v) {
+        if (opened.containsKey(v.path)) {
+            opened.remove(v.path)
+        } else {
+            opened[v.path] = true
+            this.askParts(v)
+        }
+    }
+
+    private function void askParts(Variable v) {
+        if (v.parts != 0 and not v.asked and phase == Phase.STOPPED) {
+            v.asked = true
+            parents[next] = v
+            this.request("variables", "parts", "{\"variablesReference\":" + f"{v.parts}" + "}")
+        }
+    }
+
+    // ------------------------------------------------------------------ answers
+    public function Boolean poll() {
+        if (pipe == null) { return false }
+        Boolean any = false
+        for (Node? m = pipe!.next(); m != null and pipe != null; m = pipe == null ? null : pipe!.next()) {
+            any = true
+            if (m!.get("type").text == "event") {
+                this.event(m!.get("event").text, m!.get("body"))
+            } else {
+                this.answer(m!)
+            }
+        }
+        if (pipe != null and not pipe!.isAlive()) {
+            pipe = null
+            phase = Phase.OFF
+            this.forget()
+        }
+        return any
+    }
+
+    private function void event(String name, Node body) {
+        switch (name) {
+            case name == "initialized":
+                phase = Phase.RUNNING
+                for (f in marks.keys()) { this.sendMarks(f) }
+                this.sendExceptions()
+                this.request("configurationDone", "", "{}")
+            case name == "stopped":
+                phase = Phase.STOPPED
+                thread = body.get("threadId").integer
+                String r = body.get("reason").text
+                reason = r == "exception" ? body.get("text").text : ""
+                if (r == "exception") { console.note("예외에서 멈췄습니다: " + reason, Theme.BAD) }
+                parents = {}
+                this.request("stackTrace", "frames", "{\"threadId\":" + f"{thread}" + "}")
+            case name == "output":
+                String c = body.get("category").text
+                console.add(body.get("output").text, c == "stderr" ? Theme.BAD : (c == "console" ? Theme.ACCENT : Theme.TEXT))
+            case name == "exited":
+                exitCode = body.get("exitCode").integer
+            case name == "terminated":
+                if (exitCode != null) { console.note(f"프로그램이 끝났습니다 (종료 코드 {exitCode!})", exitCode! == 0 ? Theme.GOOD : Theme.WARN) }
+                this.stop()
+            default:
+                break
+        }
+    }
+
+    private function void answer(Node m) {
+        Int64 to = m.get("request_seq").integer
+        if (not waiting.containsKey(to)) { return }
+        String what = waiting.remove(to)
+        Node body = m.get("body")
+        Boolean good = m.get("success").on
+        if (what.startsWith("marks ")) {
+            String path = what.substring(6, what.length())
+            Mark[] all = this.marksOf(path)
+            for (i, b in body.get("breakpoints").items.kv()) {
+                if (i < all.length()) {
+                    all[i].verified = b.get("verified").on
+                    if (all[i].verified) { all[i].line = b.get("line").integer - 1 }
+                }
+            }
+            return
+        }
+        switch (what) {
+            case what == "launch":
+                if (not good) { console.note(m.get("message").text, Theme.BAD) }
+            case what == "frames":
+                frames = []
+                for (f in body.get("stackFrames").items) {
+                    CallFrame c = new CallFrame()
+                    c.id = f.get("id").integer
+                    c.name = f.get("name").text
+                    c.path = f.get("source").get("path").text
+                    c.line = f.get("line").integer - 1
+                    c.library = f.has("presentationHint")
+                    frames.add(c)
+                }
+                stops += 1
+                // an exception of the library belongs to the line that called it
+                Int64 own = frames.findIndex((c) -> not c.library)
+                this.select(reason.isEmpty() or own < 0 ? 0 : own)
+            case what == "scopes":
+                for (s in body.get("scopes").items) {
+                    this.request("variables", s.has("presentationHint") ? "locals" : "statics", "{\"variablesReference\":" + f"{s.get("variablesReference").integer}" + "}")
+                }
+            case what == "locals":
+                locals = this.variables(body, "")
+            case what == "statics":
+                statics = this.variables(body, "static ")
+            case what == "parts":
+                if (parents.containsKey(to)) {
+                    Variable v = parents.remove(to)
+                    v.items = this.variables(body, v.path + ".")
+                }
+            case what == "watch":
+                if (parents.containsKey(to)) {
+                    Variable v = parents.remove(to)
+                    v.value = good ? body.get("result").text : m.get("message").text
+                    v.kind = good ? body.get("type").text : ""
+                    v.parts = body.get("variablesReference").integer
+                    v.fresh = before.containsKey(v.path) and before[v.path] != v.value
+                    if (opened.containsKey(v.path)) { this.askParts(v) }
+                }
+            case what == "value":
+                value = good ? body.get("type").text + "\n" + body.get("result").text : null
+            case what == "bytecode":
+                code = body.get("name").text
+                chunk = body.get("chunk").integer
+                pc = body.get("pc").integer
+                instructions = []
+                for (i in body.get("instructions").items) {
+                    Instruction x = new Instruction()
+                    x.pc = i.get("pc").integer
+                    x.op = i.get("op").text
+                    x.note = i.get("note").text
+                    x.line = i.get("line").integer
+                    instructions.add(x)
+                }
+                stack = this.variables(body.get("stack"), "stack ")
+            default:
+                break
+        }
+    }
+
+    private function Variable[] variables(Node body, String above) {
+        Variable[] out = []
+        Node list = body.kind == NodeKind.LIST ? body : body.get("variables")
+        for (i in list.items) {
+            Variable v = new Variable()
+            v.name = i.get("name").text
+            v.value = i.get("value").text
+            v.kind = i.get("type").text
+            v.parts = i.get("variablesReference").integer
+            v.path = above + v.name
+            v.fresh = before.containsKey(v.path) and before[v.path] != v.value
+            out.add(v)
+            if (opened.containsKey(v.path)) { this.askParts(v) }
+        }
+        return out
+    }
+}

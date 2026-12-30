@@ -13,14 +13,18 @@ USAGE:
     {name} run [--backend interpreter|bytecode|compiler] <file> [args...]
     {name} build <file> [-o <output>] [--target i386|amd64|arm64]... [-O0|-O1|-O2]
     {name} check <file>
+    {name} lint <file or directory>... | --rules
     {name} emit-llvm <file> [--target amd64] [-o <file.ll>]
     {name} disasm <file>
     {name} doctor
     {name} sdk install | list | path
     {name} lsp
+    {name} dap
 
 Backends: 'interpreter' (tree-walking, default), 'bytecode' (bytecode VM), 'compiler' (LLVM native).
 'lsp' runs the language server (Language Server Protocol over stdin/stdout) for editors.
+'dap' runs the debugger (Debug Adapter Protocol over stdin/stdout): breakpoints, steps by line or
+bytecode instruction, variables, the operand stack.
 The program's '@runtime' directive lists which backends it supports.
 This toolchain is SDK {sdk}; programs that use another '@using sdk N' run with the installed
 SDK N (see '{name} sdk list').",
@@ -121,7 +125,7 @@ fn main() -> ExitCode {
     let Some(cmd) = args.first().cloned() else {
         return usage();
     };
-    let o = match parse_opts(&args[1..], cmd == "run") {
+    let o = match parse_opts(&args[1..], cmd == "run" || cmd == "debuggee") {
         Ok(o) => o,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -131,7 +135,9 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "doctor" => return doctor(o.quiet),
         "sdk" => return sdk_command(o.positional.first().map(|s| s.as_str())),
+        "lint" => return lint(&args[1..]),
         "lsp" => return exit(with_big_stack(l2::lsp::serve)),
+        "dap" => return ExitCode::from(l2::debug::adapter::serve() as u8),
         "help" | "--help" | "-h" => {
             usage();
             return ExitCode::SUCCESS;
@@ -157,6 +163,20 @@ fn main() -> ExitCode {
     };
     let p = comp.program;
     match cmd.as_str() {
+        // a program under the debugger, started by 'dap'
+        "debuggee" => {
+            let Some(link) = l2::debug::take_link() else {
+                eprintln!("error: 'debuggee' is started by '{} dap'", l2::LANG_NAME);
+                return ExitCode::from(2);
+            };
+            if !backend_allowed(&p, Backend::Bytecode) {
+                eprintln!("error: the debugger needs the 'bytecode' runtime, which this program does not list in its @runtime directive");
+                return ExitCode::from(1);
+            }
+            std::env::set_var("L2_PROGRAM", std::path::absolute(file).unwrap_or_else(|_| path.clone()));
+            let sources = comp.sources;
+            exit(on_main_with_big_stack(move || l2::debug::run(&p, &sources, prog_args, link)))
+        }
         "check" => ExitCode::SUCCESS,
         "disasm" => {
             let m = l2::bytecode::compile(&p);
@@ -187,6 +207,7 @@ fn main() -> ExitCode {
             let suffix = targets.len() > 1;
             match l2::native::build(&p, &targets, &stem, o.opt_level, suffix) {
                 Ok(results) => {
+                    let failed = results.iter().any(|r| r.failed);
                     for r in results {
                         match &r.executable {
                             Some(e) => println!("[{}] {}", r.target.name(), e.display()),
@@ -204,7 +225,7 @@ fn main() -> ExitCode {
                             );
                         }
                     }
-                    ExitCode::SUCCESS
+                    ExitCode::from(failed as u8)
                 }
                 Err(e) => {
                     eprintln!("error: {}", e);
@@ -273,6 +294,49 @@ fn run_native(p: &Program, path: &Path, args: Vec<String>, opt: u8, target: Opti
             ExitCode::from(1)
         }
     }
+}
+
+/// `lint <file or directory>...`: errors, warnings and lint findings of every source file.
+/// Exit code 1 when there are any.
+fn lint(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        return usage();
+    }
+    if args[0] == "--rules" {
+        for (rule, what) in l2::ide::lint::RULES {
+            println!("{:<26}{}", rule, what);
+        }
+        return ExitCode::SUCCESS;
+    }
+    let args = args.to_vec();
+    exit(with_big_stack(move || {
+        let mut found = 0;
+        for a in &args {
+            let path = std::path::absolute(a).unwrap_or_else(|_| PathBuf::from(a));
+            if !path.exists() {
+                eprintln!("error: cannot read {}", a);
+                return 2;
+            }
+            let ws = l2::ide::Workspace { roots: vec![if path.is_dir() { path.clone() } else { path.parent().map(|p| p.to_path_buf()).unwrap_or_default() }], ..Default::default() };
+            let files = if path.is_dir() { l2::ide::workspace_files(&path, &ws) } else { vec![path] };
+            for f in files {
+                let Ok(text) = std::fs::read_to_string(&f) else {
+                    eprintln!("error: cannot read {}", f.display());
+                    return 2;
+                };
+                let r = l2::ide::analyze(&f, &text, &ws, l2::check::ide::Want::Refs, None);
+                for d in &r.diags {
+                    let kind = if d.severity == l2::diag::Severity::Error { "error" } else { "warning" };
+                    println!("{}:{}:{}: {}: {}", f.display(), d.span.line, d.span.col, kind, d.msg);
+                }
+                for l in &r.lints {
+                    println!("{}:{}:{}: warning: {} [{}]", f.display(), l.line, l.col, l.msg, l.rule);
+                }
+                found += r.diags.len() + r.lints.len();
+            }
+        }
+        (found > 0) as i32
+    }))
 }
 
 fn doctor(quiet: bool) -> ExitCode {

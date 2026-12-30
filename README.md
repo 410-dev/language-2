@@ -51,7 +51,23 @@ language-2 emit-llvm <file> [--target amd64] [-o out.ll]
 language-2 disasm <file>                # 바이트코드 덤프
 language-2 doctor                       # 네이티브 툴체인/런타임 점검
 language-2 sdk install | list | path    # SDK 설치 (여러 버전을 나란히, 사양 14.13)
+language-2 lint <file or folder>...     # 오류, 경고, 린트 (--rules: 규칙 목록, 사양 15.4)
 language-2 lsp                          # 언어 서버 (에디터용, 사양 15.4)
+language-2 dap                          # 바이트코드 디버거 (에디터용, 사양 15.5)
+```
+
+### 코드 에디터
+
+이 언어로 만든 이 언어 전용 에디터다. 타입을 비교하는 자동완성, 문법 강조, 린트, 실행과 빌드, 바이트코드 디버거가 들어 있다. 사용법은 [`game-editor/README.md`](game-editor/README.md#코드-편집기-codeeditorl2)에 있다. SDL 3.4 이상이 필요하다.
+
+```bash
+./target/release/language-2 run --backend bytecode game-editor/CodeEditor.l2 examples
+```
+
+리눅스에서는 아이콘이 있는 앱 "L2 Studio"로 설치할 수 있다 (`deb`를 주면 `.deb` 패키지를 만든다).
+
+```bash
+tools/package_studio.sh install
 ```
 
 ### 게임 에디터
@@ -196,7 +212,9 @@ crates/
     bytecode.rs  바이트코드 컴파일러,  vm.rs  가상 머신
     llvm.rs      LLVM IR 생성,  native.rs  opt/llc/링커 구동,  sdk.rs  SDK 설치·버전 선택
     ide/         에디터 도구: 분석(진단·호버·정의·완성·시그니처·기호), 내장 멤버 표
+                 lint.rs: 린트 규칙
     lsp.rs       언어 서버 (Language Server Protocol, 표준 입출력)
+    debug/       바이트코드 디버거 (Debug Adapter Protocol): 중단점, 단계 실행, 값 보기, 식 계산
     check/arrays.rs  배열 메서드(map/filter/reduce/...)를 루프로 낮춤
     prelude.l2   예외 계층·Droppable·Comparable·Numeric·Bytes (언어 자체로 작성)
   l2/stdlib/     표준 라이브러리 (언어 자체로 작성, 컴파일러에 내장):
@@ -242,6 +260,8 @@ cargo test
 - `game_library`: `tests/game`의 장면을 화면 없이(SDL dummy 드라이버) 그려 세 백엔드의 출력과 그림을 비교 (SDL 3.4가 없으면 건너뜀)
 - `game_world`, `game_combat`: `game.world` 엔진으로 정해진 입력의 게임을 창 없이 실행해 세 백엔드의 출력을 비교
 - `game_editor`, `game_animation_editor`, `game_frame_editor`: 녹화한 입력(`tests/game/*.replay`)으로 에디터의 각 창을 조작하고 저장된 파일을 확인. `game_editor_files`: 두 창이 같은 정의를 고칠 때의 병합
+- `code_editor`: 녹화한 입력으로 코드 에디터에서 자동완성, 저장, 조건부 중단점, 단계 실행을 확인
+- `tests/debug.rs`: DAP 메시지로 디버거를 조작. `tests/ide.rs`: 자동완성의 타입 비교, 린트 등 에디터 도구
 - `compile_errors`: `tests/errors`의 각 파일이 기대한 메시지로 컴파일에 실패하는지 확인
 - manual 모드의 해제 후 접근은 네이티브에서 정의되지 않은 동작이므로 차분 테스트에서 제외합니다 (사양 15.3).
 - `tools/fuzz_mutate.py <seed> <count> [native]`: 테스트 프로그램을 무작위로 변형해 컴파일러 패닉과 백엔드 간 출력 차이를 찾는 퍼저

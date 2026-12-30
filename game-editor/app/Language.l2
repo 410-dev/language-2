@@ -1,10 +1,9 @@
 @using sdk 1
 
 // app.Language: talks to the language server (`language-2 lsp`) about the open scripts: errors,
-// completion with types, hover texts, parameters and definitions. Nothing here waits: requests
+// completion with types, colors, hover texts, parameters and definitions. Nothing here waits: requests
 // are sent, and poll() takes in what was answered.
 
-using data.Json as Json
 using io.*
 using system.*
 using app.*
@@ -14,7 +13,11 @@ public class Diagnostic {
     public Int64 from = 0
     public Int64 to = 0
     public Boolean error = true
+    // code without an effect, shown faded
+    public Boolean unnecessary = false
     public String text = ""
+    // the lint rule; "" = the compiler itself
+    public String rule = ""
     public Diagnostic() {}
 }
 
@@ -27,6 +30,9 @@ public class Suggestion {
     // what is inserted; "$0" = where the cursor goes
     public String insert = ""
     public String doc = ""
+    // the type of its value, and how that fits the place: "exact", "converts", "mismatch" or ""
+    public String value = ""
+    public String fit = ""
     public Suggestion() {}
     public Suggestion(String label, String detail, String sort, String insert) {
         this.label = label
@@ -45,14 +51,21 @@ public class Place {
 
 public class Language {
     private String root
-    private Process? server
-    private Bytes rest = new Bytes()
+    private Pipe? server
     private Int64 next = 1
     // the newest request of each kind; answers to older ones are dropped
     private Dictionary[String, Int64] newest = {}
     private Dictionary[String, Int64] versions = {}
     public Dictionary[String, Diagnostic[]] problems = {}
+    // how often the server has checked a file
+    public Dictionary[String, Int64] checks = {}
     public Suggestion[]? suggestions
+    // the type that is needed at the place of the suggestions; "" = any
+    public String needs = ""
+    // for every file, by the text of a line: what its names are, as "column,kind;column,kind"
+    public Dictionary[String, Dictionary[String, String]] colors = {}
+    private String colorsOf = ""
+    private String[] colorsFor = []
     public String? hover
     public String? signature
     public Int64 signatureFrom = 0
@@ -64,8 +77,7 @@ public class Language {
     public Language(String root) {
         this.root = root
         try {
-            Process p = Process.start(Project.command(["lsp"]), root)
-            server = p
+            server = new Pipe(Project.command(["lsp"]), root)
             this.request("initialize", "init", f"\{\"processId\":null,\"rootUri\":{Language.uri(root).toJson()},\"capabilities\":" + "\{}" + "}")
             this.notify("initialized", "{}")
         } catch (IOException e) {
@@ -141,11 +153,16 @@ public class Language {
         names["textures"] = images
     }
 
+    public function void stop() {
+        if (server != null) {
+            server!.close()
+            server = null
+        }
+    }
+
     private function void send(String body) {
         if (server != null) {
-            Bytes b = body.encode()
-            server!.write(f"Content-Length: {b.length()}\r\n\r\n")
-            server!.write(b)
+            server!.send(body)
         }
     }
 
@@ -188,6 +205,13 @@ public class Language {
         this.request("textDocument/hover", "hover", this.at(path, line, column))
     }
 
+    // what the names in the file are; `lines` = its text as last sent
+    public function void askColors(String path, String[] lines) {
+        colorsOf = path
+        colorsFor = lines
+        this.request("l2/colors", "colors", this.at(path, 0, 0))
+    }
+
     public function void askSignature(String path, Int64 line, Int64 column) {
         this.request("textDocument/signatureHelp", "signature", this.at(path, line, column))
     }
@@ -203,25 +227,12 @@ public class Language {
         if (server == null) {
             return false
         }
-        server!.readError()
-        Bytes more = server!.read()
-        if (more.isEmpty()) {
-            return false
+        Boolean any = false
+        for (Node? m = server!.next(); m != null; m = server!.next()) {
+            any = true
+            this.take(m!)
         }
-        rest.append(more)
-        Bytes gap = "\r\n\r\n".encode()
-        for (;;) {
-            Int64 end = rest.indexOf(gap)
-            if (end < 0) { break }
-            Int64 size = 0
-            for (line in rest.slice(0, end).decode().split("\r\n")) {
-                if (line.startsWith("Content-Length:")) { size = line.substring(15, line.length()).trim().parse(Int64) }
-            }
-            if (rest.length() < end + 4 + size) { break }
-            this.take(Node.parse(rest.slice(end + 4, end + 4 + size).decode()))
-            rest = rest.slice(end + 4 + size, rest.length())
-        }
-        return true
+        return any
     }
 
     private function void take(Node m) {
@@ -235,9 +246,13 @@ public class Language {
                 x.to = r.get("end").get("character").integer
                 x.error = d.get("severity").integer == 1
                 x.text = d.get("message").text
+                x.rule = d.get("code").text
+                x.unnecessary = d.has("tags")
                 all.add(x)
             }
-            problems[Language.pathOf(m.get("params").get("uri").text)] = all
+            String file = Language.pathOf(m.get("params").get("uri").text)
+            problems[file] = all
+            checks[file] = (checks.containsKey(file) ? checks[file] : 0) + 1
             return
         }
         String[] id = m.get("id").text.split(" ")
@@ -251,9 +266,22 @@ public class Language {
                 for (i in r.get("items").items) {
                     Suggestion s = new Suggestion(i.get("label").text, i.get("detail").text, Language.sortOf(i.get("kind").integer), i.get("textEdit").get("newText").text)
                     s.doc = i.get("documentation").get("value").text
+                    s.value = i.get("data").get("value").text
+                    s.fit = i.get("data").get("fit").text
                     all.add(s)
                 }
                 suggestions = all
+                needs = r.get("needs").text
+            case id[0] == "colors":
+                Dictionary[String, String] known = {}
+                for (l in r.get("lines").text.split("\n")) {
+                    Int64 gap = l.indexOf(" ")
+                    if (gap > 0) {
+                        Int64 n = l.substring(0, gap).parse(Int64)
+                        if (n < colorsFor.length()) { known[colorsFor[n]] = l.substring(gap + 1, l.length()) }
+                    }
+                }
+                colors[colorsOf] = known
             case id[0] == "hover":
                 String text = r.get("contents").get("value").text
                 hover = text.isEmpty() ? null : text

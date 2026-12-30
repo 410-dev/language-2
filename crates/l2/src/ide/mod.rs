@@ -7,13 +7,28 @@
 
 pub mod analysis;
 pub mod builtins;
+pub mod lint;
 pub mod text;
 
 pub use analysis::*;
 
 use crate::diag::Span;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the type of a completion candidate compares with the type its place needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// The very type that is needed.
+    Exact,
+    /// It converts implicitly (a wider number, a subclass, a nullable).
+    Converts,
+    /// The place takes anything, or the candidate has no value of its own (a type, a module).
+    #[default]
+    Unknown,
+    /// Writing it here alone is a type error; a member of it may still fit.
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SymKind {
     Variable,
     Parameter,
@@ -25,6 +40,7 @@ pub enum SymKind {
     Interface,
     TypeParam,
     Module,
+    #[default]
     Keyword,
     Constant,
     BuiltinType,
@@ -48,10 +64,13 @@ pub struct IdeRef {
     pub doc: Option<String>,
     /// Where the symbol is declared: the declaration's span and the declared name.
     pub def: Option<(Span, String)>,
+    /// A variable whose value does something when it is released (`drop()`): it is of use even
+    /// when it is never read.
+    pub releases: bool,
 }
 
 /// A completion candidate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CompItem {
     pub label: String,
     pub kind: SymKind,
@@ -61,6 +80,13 @@ pub struct CompItem {
     pub def: Option<(Span, String)>,
     /// For callables: whether the (first) overload takes parameters.
     pub takes_args: Option<bool>,
+    /// The type of its value: a variable's type, a method's result.
+    pub ty: Option<crate::types::Type>,
+    /// `ty` as shown to the user; empty when it has none.
+    pub value: String,
+    pub fit: Fit,
+    /// What to write in front of it: `*` where a mutable reference is needed.
+    pub prefix: &'static str,
 }
 
 /// One signature of a callable, for signature help.

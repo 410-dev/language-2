@@ -55,6 +55,20 @@ public class CodeView {
     private String needle = ""
     // where F12 leads; the owner opens it
     public Place? jump
+    // of the window that can run the program: breakpoints, and the line it stands at
+    public Debugger? debugger
+    // the text whose line numbers the breakpoints have
+    private String[] numbered = []
+    // the line of the menu over the line numbers
+    private Int64 menuLine = 0
+    // The list opened by itself before a word was begun: Enter is a line break until one of its
+    // entries is chosen with the arrows.
+    private Boolean eager = false
+    private Boolean askedEagerly = false
+    // the check of the server (Language.checks) before the last change: after the next one the
+    // colors of names are asked for
+    private Int64 colored = 0
+    private Boolean colorsAsked = false
 
     public CodeView(String path, Language language, String id) {
         this.path = Path.absolute(path)
@@ -76,6 +90,7 @@ public class CodeView {
     private function void read() {
         String t = File.readText(path).replace("\r\n", "\n").replace("\t", "    ")
         lines = t.split("\n")
+        numbered = lines
         saved = t
         dirty = false
         changed = true
@@ -515,14 +530,20 @@ public class CodeView {
     }
 
     private function void askList() {
+        this.askList(false)
+    }
+
+    private function void askList(Boolean byItself) {
         if (not code) {
             return
         }
+        askedEagerly = byItself
         this.send()
         choice = 0
         String[]? ids = this.namesHere()
         local = ids != null
         if (ids != null) {
+            eager = false
             offered = ids!.map((n) -> new Suggestion(n.clone(), "프로젝트의 이름", "이름", n.clone()))
             this.filterList()
             return
@@ -530,6 +551,7 @@ public class CodeView {
         Suggestion[] methods = this.overrides()
         if (not methods.isEmpty()) {
             local = true
+            eager = false
             offered = methods
             this.filterList()
             return
@@ -556,6 +578,10 @@ public class CodeView {
             if (s.isEmpty() and w.isEmpty() and not inText) { listOpen = false } else { this.filterList() }
         }
         if (not s.isEmpty() and not s.matches("[\\w/]") and s != "." and s != "\"") { listOpen = false }
+        // where a value has to follow: the ones of the right type
+        if (not inText and not this.inComment() and (s == "(" or s == " ") and lines[cy].substring(0, cx).containsMatch("(\\w\\(|[\\w\\])] ?[-+*/%=!<>]?= |[<>] |, |\\breturn |\\bcase |\\bnew |\\bin )$")) {
+            this.askList(true)
+        }
         if (s == "(" or s == "," or language.signature != null) {
             this.send()
             language.askSignature(path, cy, cx)
@@ -638,12 +664,15 @@ public class CodeView {
         "WorldScript|phaseChanged|void phaseChanged(*World world, &String phase)", "WorldScript|action|void action(*World world, &String name)"
     ]
 
-    // the offered things that fit what was typed: beginning with it first, then containing it
+    // The offered things that fit what was typed: beginning with it first, then containing it.
+    // The server has put the ones of the needed type first.
     private function void filterList() {
         String w = (local and this.inText() ? this.textHere() : this.word()).toLowerCase()
         Suggestion[] begin = []
         Suggestion[] other = []
         for (s in offered) {
+            // nothing was typed yet: only what certainly fits
+            if (eager and w.isEmpty() and s.fit != "exact" and s.fit != "converts") { continue }
             String l = s.label.toLowerCase()
             if (l.startsWith(w)) { begin.add(s) } else if (l.contains(w) and w.length() > 1) { other.add(s) }
         }
@@ -657,12 +686,18 @@ public class CodeView {
     private function Boolean listKeys(Ui ui) {
         Input i = ui.input
         if (i.isTyped(Key.DOWN)) {
-            choice = (choice + 1) % choices.length()
+            choice = eager ? 0 : (choice + 1) % choices.length()
+            eager = false
             return true
         }
         if (i.isTyped(Key.UP)) {
             choice = (choice + choices.length() - 1) % choices.length()
+            eager = false
             return true
+        }
+        if (eager and i.isPressed(Key.ENTER) and this.word().isEmpty()) {
+            listOpen = false
+            return false
         }
         if (i.isPressed(Key.ENTER) or i.isPressed(Key.TAB)) {
             this.accept(choices[choice])
@@ -677,12 +712,10 @@ public class CodeView {
 
     private function void accept(Suggestion s) {
         this.before("")
-        cx = cx
         ay = cy
         ax = cx - (local and this.inText() ? this.textHere().length() : this.word().length())
         String t = s.insert
         Int64 at = t.indexOf("$0")
-        Int64 y = cy
         if (at < 0) {
             this.put(t)
         } else {
@@ -732,6 +765,7 @@ public class CodeView {
         if (language.suggestions != null and on) {
             offered = language.suggestions!
             language.suggestions = null
+            eager = askedEagerly
             this.filterList()
         }
         if (language.found != null) {
@@ -742,15 +776,44 @@ public class CodeView {
         if (changed) {
             changed = false
             comments = Syntax.insideComments(lines)
+            this.moveMarks()
+            colorsAsked = false
+            colored = language.checks.containsKey(path) ? language.checks[path] : 0
         }
+        this.askColors()
+        this.markMenu(ui)
         this.draw(ui, body, on)
         this.footer(ui, foot)
         if (on) {
             Rect at = this.cursorArea(body, ui)
             ui.useText(at)
-            this.popups(ui, body, at)
+            this.popups(ui, at)
         }
         this.hovering(ui, body)
+    }
+
+    // breakpoints stay with their lines while text is changed
+    private function void moveMarks() {
+        Int64 by = lines.length() - numbered.length()
+        if (by != 0 and debugger != null and debugger!.marks.containsKey(path)) {
+            Int64 n = 0
+            for (; n < lines.length() and n < numbered.length() and lines[n] == numbered[n];) { n += 1 }
+            // a line broken in the middle keeps its first part
+            if (by > 0 and n < lines.length() and n < numbered.length() and not lines[n].trim().isEmpty() and numbered[n].startsWith(lines[n])) { n += 1 }
+            debugger!.shift(path, n, by)
+        }
+        numbered = lines
+    }
+
+    // asks for the colors of names when the server has caught up with the text
+    private function void askColors() {
+        if (not code or colorsAsked or not sent) {
+            return
+        }
+        if (language.checks.containsKey(path) and language.checks[path] > colored) {
+            colorsAsked = true
+            language.askColors(path, lines)
+        }
     }
 
     private function Float32 scrollY(Ui ui) {
@@ -759,8 +822,21 @@ public class CodeView {
 
     private function void mouse(Ui ui, Rect body) {
         Float32 top = ui.scroll(name, body, lines.length().castTo(Float32) * lineHeight + body.height * 0.4)
+        Boolean onNumbers = debugger != null and code and ui.hovers(Rect(body.x, body.y, left - 8.0, body.height))
         if (ui.hovers(body) and ui.active.isEmpty()) {
-            ui.setCursor(Cursor.TEXT)
+            ui.setCursor(onNumbers ? Cursor.HAND : Cursor.TEXT)
+        }
+        if (onNumbers and (ui.pressed or ui.rightPressed)) {
+            Int64 y = ((ui.mouse.y - body.y + top) / lineHeight).floor().castTo(Int64)
+            if (y < lines.length() and ui.pressed) {
+                debugger!.toggle(path, y)
+            } else if (y < lines.length()) {
+                menuLine = y
+                ui.openMenu(name + " mark", ui.mouse, [debugger!.markAt(path, y) == null ? "중단점 추가" : "중단점 제거", "조건...", "멈추지 않고 출력...", "-", "모든 중단점 제거"])
+            }
+            ui.focus = name
+            ui.pressed = false
+            return
         }
         if (ui.hovers(body) and ui.pressed) {
             ui.focus = name
@@ -788,6 +864,30 @@ public class CodeView {
             cy = y
             cx = this.columnAt(lines[y], (ui.mouse.x - body.x - left + shiftX) / cell)
             follow = true
+        }
+    }
+
+    private function void markMenu(Ui ui) {
+        if (debugger == null) {
+            return
+        }
+        Debugger d = debugger!
+        Int64 chosen = ui.chosen(name + " mark")
+        if (chosen == 0) { d.toggle(path, menuLine) }
+        if (chosen == 1 or chosen == 2) {
+            Mark? m = d.markAt(path, menuLine)
+            String now = m == null ? "" : (chosen == 1 ? m!.condition : m!.log)
+            ui.ask(name + (chosen == 1 ? " condition" : " log"), chosen == 1 ? "이 식이 참일 때만 멈춥니다 (예: i == 10)" : "멈추지 않고 출력할 글 (예: i = {i})", now)
+        }
+        if (chosen == 4) { d.clearMarks() }
+        for (what in ["condition", "log"]) {
+            String? text = ui.answer(name + " " + what)
+            if (text != null) {
+                if (d.markAt(path, menuLine) == null) { d.toggle(path, menuLine) }
+                Mark m = d.markAt(path, menuLine)!
+                if (what == "log") { m.log = text!.trim() } else { m.condition = text!.trim() }
+                d.sendMarks(path)
+            }
         }
     }
 
@@ -821,7 +921,9 @@ public class CodeView {
         if (on and not selecting) {
             ui.fill(Rect(body.x + left - 6.0, body.y + cy.castTo(Float32) * lineHeight - top, body.width, lineHeight), Color(255, 255, 255, 9))
         }
+        this.drawMarks(ui, body, first, last, top)
         ui.clip(Rect(body.x + left - 4.0, body.y, body.width - left + 4.0, body.height))
+        Dictionary[String, String] known = language.colors.containsKey(path) ? language.colors[path] : {}
         for (Int64 n = first; n <= last and n < lines.length(); n += 1) {
             Float32 y = body.y + n.castTo(Float32) * lineHeight - top
             Float32 x = body.x + left - shiftX
@@ -836,18 +938,30 @@ public class CodeView {
                 ui.frame(Rect(x + this.cellsTo(l, at).castTo(Float32) * cell, y + 1.0, this.cellsTo(needle, needle.length()).castTo(Float32) * cell, lineHeight - 2.0), Theme.WARN)
             }
             Boolean plain = l.encode().length() == l.length()
+            Dictionary[Int64, String] kinds = this.kindsOf(l, known)
+            Int64 fadedFrom = -1
+            Int64 fadedTo = -1
+            for (d in all) {
+                if (d.line == n and d.unnecessary) {
+                    fadedFrom = d.from
+                    fadedTo = d.to
+                }
+            }
             for (t in syntax.split(l, comments.length() > n and comments[n])) {
                 Float32 tx = x + (plain ? t.at : this.cellsTo(l, t.at)).castTo(Float32) * cell
                 if (tx > body.x + body.width) { break }
+                Color color = t.color
+                if (t.name and kinds.containsKey(t.at)) { color = Syntax.colorOfKind(kinds[t.at]) ?? color }
+                if (t.at >= fadedFrom and t.at < fadedTo) { color = color.withAlpha(110) }
                 if (t.narrow) {
-                    ui.win.drawText(ui.mono, t.text, Vec2(tx, y + 1.0), t.color)
+                    ui.win.drawText(ui.mono, t.text, Vec2(tx, y + 1.0), color)
                 } else {
                     this.drawWide(ui, t, tx, y)
                 }
             }
         }
         for (d in all) {
-            if (d.line >= first and d.line <= last and d.line < lines.length()) {
+            if (not d.unnecessary and d.line >= first and d.line <= last and d.line < lines.length()) {
                 String l = lines[d.line]
                 Float32 a = this.cellsTo(l, d.from).castTo(Float32) * cell
                 Float32 b = this.cellsTo(l, d.to).castTo(Float32) * cell
@@ -879,10 +993,53 @@ public class CodeView {
             String s = f"{n + 1}"
             Float32 y = body.y + n.castTo(Float32) * lineHeight - top
             Boolean bad = all.any((d) -> d.line == n and d.error)
-            if (bad) { ui.fill(Rect(body.x + 2.0, y + 6.0, 7.0, 7.0), Theme.BAD) }
+            if (bad) { ui.fill(Rect(body.x + left - 9.0, y + 2.0, 3.0, lineHeight - 4.0), Theme.BAD) }
             ui.smallText(s, body.x + left - 12.0 - ui.small.measure(s), y + 1.0, n == cy ? Theme.TEXT : Theme.BORDER)
         }
         ui.unclip()
+    }
+
+    // the kinds of the names in a line by column, as the language server saw them
+    private function Dictionary[Int64, String] kindsOf(String line, Dictionary[String, String] known) {
+        if (not known.containsKey(line)) { return {} }
+        String key = line + "\n" + known[line]
+        if (not kindCache.containsKey(key)) {
+            if (kindCache.length() > 6000) { kindCache = {} }
+            Dictionary[Int64, String] out = {}
+            for (p in known[line].split(";")) {
+                String[] x = p.split(",")
+                out[x[0].parse(Int64)] = x[1].clone()
+            }
+            kindCache[key] = out
+        }
+        return kindCache[key]
+    }
+
+    private Dictionary[String, Dictionary[Int64, String]] kindCache = {}
+
+    // breakpoints, and the line where the program stands
+    private function void drawMarks(Ui ui, Rect body, Int64 first, Int64 last, Float32 top) {
+        if (debugger == null) {
+            return
+        }
+        Debugger d = debugger!
+        for (m in d.marksOf(path)) {
+            if (m.line >= first and m.line <= last) {
+                Vec2 at = Vec2(body.x + 9.0, body.y + (m.line.castTo(Float32) + 0.5) * lineHeight - top)
+                ui.win.fillCircle(at, 5.5, m.verified ? (m.log.isEmpty() ? Theme.BAD : Theme.ACCENT) : Theme.BORDER)
+                if (not m.condition.isEmpty()) { ui.fill(Rect(at.x - 2.5, at.y - 1.0, 5.0, 2.0), Color.WHITE) }
+            }
+        }
+        if (d.phase == Phase.STOPPED) {
+            for (i, f in d.frames.kv()) {
+                if (f.path == path and (i == 0 or i == d.frame) and f.line >= first and f.line <= last) {
+                    Float32 y = body.y + f.line.castTo(Float32) * lineHeight - top
+                    Color c = i == 0 ? Theme.WARN : Theme.GOOD
+                    ui.fill(Rect(body.x + left - 6.0, y, body.width, lineHeight), c.withAlpha(44))
+                    ui.arrow(body.x + 13.0, y + 6.0, false, c)
+                }
+            }
+        }
     }
 
     // Korean and other wide characters take two cells each
@@ -911,7 +1068,7 @@ public class CodeView {
         Int64 errors = all.count((d) -> d.error)
         String here = ""
         for (d in all) {
-            if (d.line == cy) { here = d.text }
+            if (d.line == cy) { here = d.text + (d.rule.isEmpty() ? "" : f"  [{d.rule}]") }
         }
         String left = not code ? "" : (all.isEmpty() ? "문제 없음" : f"오류 {errors}, 경고 {all.length() - errors}")
         ui.smallText(left, foot.x + 10.0, foot.y + 2.0, errors > 0 ? Theme.BAD : (all.isEmpty() ? Theme.GOOD : Theme.WARN))
@@ -940,7 +1097,7 @@ public class CodeView {
         needle = ui.search(name + " find", Rect(bar.x + 8.0, bar.y + 3.0, (bar.width - 130.0).clamp(60.0, 260.0), 24.0), needle, "찾기")
         Boolean next = ui.button(Rect(bar.x + (bar.width - 130.0).clamp(60.0, 260.0) + 14.0, bar.y + 3.0, 50.0, 24.0), "다음", false)
         if (ui.focus == name + " find" and ui.input.isTyped(Key.ENTER)) { next = true }
-        if (ui.button(Rect(bar.x + bar.width - 30.0, bar.y + 3.0, 24.0, 24.0), "×", false)) {
+        if (ui.cross(Rect(bar.x + bar.width - 30.0, bar.y + 3.0, 24.0, 24.0))) {
             finding = false
             return
         }
@@ -962,12 +1119,9 @@ public class CodeView {
     }
 
     // ------------------------------------------------------------------ popups
-    private function void popups(Ui ui, Rect body, Rect at) {
-        if (listOpen) {
-            this.drawList(ui, at)
-            return
-        }
-        if (language.signature != null) {
+    private function void popups(Ui ui, Rect at) {
+        if (listOpen) { this.drawList(ui, at) }
+        if (language.signature != null and not (listOpen and ui.overlay.y < at.y)) {
             String s = language.signature!
             Float32 w = ui.mono.measure(s) + 16.0
             Rect r = Rect((at.x - 20.0).clamp(4.0, (ui.width - w - 4.0).clamp(4.0, 100000.0)), at.y - 28.0 < 0.0 ? at.y + 24.0 : at.y - 28.0, w, 24.0)
@@ -984,48 +1138,77 @@ public class CodeView {
         }
     }
 
+    // The suggestions: sort, name and the type of the value. What has the needed type comes first
+    // with a green mark, what converts to it has a yellow one, and what does not fit is faded.
     private function void drawList(Ui ui, Rect at) {
         Float32 h = 22.0
         Int64 visible = choices.length().clamp(1, 10)
+        Boolean typed = not local and not language.needs.isEmpty()
+        String head = "필요한 타입: " + language.needs
         Float32 labels = 60.0
         Float32 details = 60.0
         for (Int64 i = 0; i < choices.length() and i < 60; i += 1) {
             Float32 a = ui.mono.measure(choices[i].label)
-            Float32 b = ui.small.measure(choices[i].detail)
+            Float32 b = ui.small.measure(CodeView.typeOf(choices[i]))
             labels = a > labels ? a : labels
             details = b > details ? b : details
         }
-        details = details.clamp(60.0, 380.0)
-        Float32 w = 74.0 + labels + details
-        Float32 full = visible.castTo(Float32) * h + 4.0
-        Boolean above = at.y + 24.0 + full > ui.height
-        Rect r = Rect((at.x - 60.0).clamp(2.0, (ui.width - w - 2.0).clamp(2.0, 100000.0)), above ? at.y - full - 4.0 : at.y + 22.0, w, full)
+        details = details.clamp(60.0, 340.0)
+        labels = labels.clamp(60.0, 360.0)
+        Float32 w = 92.0 + labels + details
+        Float32 above = typed ? ui.small.measure(head) + 20.0 : 0.0
+        w = above > w ? above : w
+        Float32 top = typed ? 21.0 : 0.0
+        Float32 full = visible.castTo(Float32) * h + 4.0 + top
+        Boolean over = at.y + 24.0 + full > ui.height
+        Rect r = Rect((at.x - 72.0).clamp(2.0, (ui.width - w - 2.0).clamp(2.0, 100000.0)), over ? at.y - full - 4.0 : at.y + 22.0, w, full)
         ui.overlay = r
         ui.fill(Rect(r.x + 3.0, r.y + 3.0, r.width, r.height), Theme.SHADE)
         ui.fill(r, Theme.RAISED)
+        if (typed) {
+            ui.fill(Rect(r.x, r.y, w, top), Theme.PANEL)
+            ui.smallText(ui.fit(ui.small, head, w - 16.0), r.x + 8.0, r.y + 2.0, Theme.ACCENT)
+        }
         ui.frame(r, Theme.BORDER)
         Vec2 m = ui.input.mousePosition()
         if (r.contains(m) and ui.input.wheel() != 0.0) {
             choice = (choice - ui.input.wheel().castTo(Int64) * 3).clamp(0, choices.length() - 1)
+            eager = false
         }
         Int64 first = (choice - visible / 2).clamp(0, choices.length() - visible)
         ui.win.setClip(r)
         for (Int64 i = 0; i < visible; i += 1) {
             Suggestion s = choices[first + i]
-            Rect row = Rect(r.x + 1.0, r.y + 2.0 + i.castTo(Float32) * h, w - 2.0, h)
-            if (first + i == choice) { ui.fill(row, Theme.SELECTED) } else if (row.contains(m)) { ui.fill(row, Theme.HOVER) }
-            ui.smallText(ui.fit(ui.small, s.sort, 50.0), row.x + 6.0, row.y + 2.0, Theme.WARN)
-            ui.win.drawText(ui.mono, s.label, Vec2(row.x + 60.0, row.y + 2.0), Theme.TEXT)
-            ui.smallText(ui.fit(ui.small, s.detail, details), row.x + 68.0 + labels, row.y + 2.0, Theme.DIM)
+            Rect row = Rect(r.x + 1.0, r.y + top + 2.0 + i.castTo(Float32) * h, w - 2.0, h)
+            if (first + i == choice and not eager) { ui.fill(row, Theme.SELECTED) } else if (first + i == choice or row.contains(m)) { ui.fill(row, Theme.HOVER) }
+            if (s.fit == "exact" or s.fit == "converts") { ui.fill(Rect(row.x, row.y + 3.0, 3.0, h - 6.0), s.fit == "exact" ? Theme.GOOD : Theme.WARN) }
+            Boolean poor = s.fit == "mismatch"
+            ui.smallText(ui.fit(ui.small, s.sort, 50.0), row.x + 10.0, row.y + 2.0, poor ? POOR : Theme.WARN)
+            ui.win.drawText(ui.mono, ui.fit(ui.mono, s.label, labels), Vec2(row.x + 66.0, row.y + 2.0), poor ? Theme.DIM : Theme.TEXT)
+            String t = ui.fit(ui.small, CodeView.typeOf(s), details)
+            ui.smallText(t, row.x + w - 12.0 - ui.small.measure(t), row.y + 2.0, s.fit == "exact" ? Theme.GOOD : (s.fit == "converts" ? Theme.WARN : (poor ? POOR : Theme.DIM)))
             if (row.contains(m) and ui.input.isMousePressed(MouseButton.LEFT)) {
                 this.accept(s)
                 break
             }
         }
         ui.win.clearClip()
-        if (listOpen and choice < choices.length() and not choices[choice].doc.isEmpty()) {
-            this.textBox(ui, choices[choice].doc, Vec2(r.x, above ? r.y - 6.0 : r.y + r.height + 4.0), above)
+        if (listOpen and choice < choices.length()) {
+            Suggestion s = choices[choice]
+            String text = (s.value.isEmpty() or s.detail == s.value + " " + s.label ? "" : s.detail + "\n") + s.doc
+            if (not text.trim().isEmpty()) {
+                // under the list, or beside it when there is no room
+                Boolean room = over ? r.y > 110.0 : r.y + r.height + 110.0 < ui.height
+                this.textBox(ui, text, room ? Vec2(r.x, over ? r.y - 6.0 : r.y + r.height + 4.0) : Vec2(r.x + r.width + 4.0, r.y), room and over)
+            }
         }
+    }
+
+    private static Immutable Color POOR = Color(116, 122, 138, 255)
+
+    // what the list shows on the right: the type of the value, or what it is
+    private static function String typeOf(Suggestion s) {
+        return s.value.isEmpty() ? s.detail : s.value
     }
 
     // a box with a few lines of documentation
@@ -1090,9 +1273,24 @@ public class CodeView {
         if (not code) {
             return
         }
+        Boolean stopped = debugger != null and debugger!.phase == Phase.STOPPED
         if (not hoverAsked) {
             hoverAsked = true
             language.askHover(path, y, x)
+            // in a stopped program the value: of `a.b` when the mouse is on b
+            if (stopped) {
+                Int64 a = x
+                Int64 b = x
+                for (; a > 0 and lines[y].substring(a - 1, a).matches("[\\w.]");) { a -= 1 }
+                for (; b < lines[y].length() and lines[y].substring(b, b + 1).matches("\\w");) { b += 1 }
+                String e = lines[y].substring(a, b)
+                debugger!.value = null
+                if (e.matches("[A-Za-z_][\\w.]*")) { debugger!.askValue(e) }
+            }
+        }
+        if (stopped and debugger!.value != null) {
+            this.textBox(ui, debugger!.value!, ui.mouse + Vec2(8.0, 18.0), false)
+            return
         }
         if (language.hover != null) {
             this.textBox(ui, language.hover!, ui.mouse + Vec2(8.0, 18.0), false)

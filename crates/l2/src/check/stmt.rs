@@ -335,6 +335,9 @@ impl<'a> Checker<'a> {
                 for c in cases {
                     let cond = match &c.cond {
                         Some(e) => {
+                            if self.ide_completing() && variants.is_some() {
+                                self.ide_expect(e, ide::Slot::OneOf(vec![vty.deref().clone(), Type::Bool]), true);
+                            }
                             let x = self.expr(e, Some(&Type::Bool));
                             if variants.is_some() && x.ty == *vty.deref() {
                                 if let H::Global(g) = &x.kind {
@@ -401,6 +404,11 @@ impl<'a> Checker<'a> {
             }
             S::Return(e) => self.ret(e.as_ref(), span),
             S::Throw(e) => {
+                if self.ide_completing() {
+                    if let Some(t) = self.class_by_name("Throwable") {
+                        self.ide_expect(e, ide::Slot::OneOf(vec![Type::Class(t)]), true);
+                    }
+                }
                 let x = self.expr(e, None);
                 match x.ty.deref().clone() {
                     Type::Class(c) if self.classes[c as usize].is_throwable => {
@@ -421,12 +429,20 @@ impl<'a> Checker<'a> {
                 let module = self.cur_ref().module;
                 for c in catches {
                     let mut cls = Vec::new();
+                    if let (true, Some(t)) = (self.ide_completing(), self.class_by_name("Throwable")) {
+                        self.ide.as_mut().unwrap().slot = ide::Slot::OneOf(vec![Type::Class(t)]);
+                    }
                     for t in &c.types {
-                        match self.resolve_type(&TypeExpr::named(t, c.span), module, &Subst::new()) {
+                        // errors stand at `catch`; the editor wants the name itself
+                        let at = self.ide_name_pos(c.span, t).unwrap_or(c.span);
+                        match self.resolve_type(&TypeExpr::named(t, at), module, &Subst::new()) {
                             Type::Class(k) if self.classes[k as usize].is_throwable => cls.push(k),
                             Type::Error => {}
                             _ => self.err(c.span, format!("'{}' is not an exception class", t)),
                         }
+                    }
+                    if self.ide_completing() {
+                        self.ide.as_mut().unwrap().slot = ide::Slot::Any;
                     }
                     all.extend(cls.iter().copied());
                     groups.push(cls);
@@ -662,6 +678,7 @@ impl<'a> Checker<'a> {
             }
             Some(op) => {
                 let cur = self.place_read(&place, &ty, span);
+                self.ide_expect_operand(value, op, &ty);
                 let rhs = if expr::is_literalish(value) { self.expr(value, Some(&ty)) } else { self.expr(value, None) };
                 let combined = self.binary_typed(op, cur, rhs, span);
                 if combined.ty != ty && combined.ty.is_numeric() && ty.is_numeric() && !self.assignable(&combined.ty, &ty) {
@@ -987,6 +1004,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        self.ide_expect(iter, ide::Slot::Iterable, true);
         let it = self.expr(src, None);
         let ity = it.ty.deref().clone();
         let owned_temp = super::arrays::is_temporary(&it);

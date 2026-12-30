@@ -1,6 +1,7 @@
 //! Bytecode virtual machine.
 
 use crate::bytecode::{Chunk, Module, Op};
+use crate::debug;
 use crate::hir::*;
 use crate::interp::{default_object_string, export_statics, foreign_static, make_exception, Exc, MAX_DEPTH};
 use l2_runtime::builtins;
@@ -11,12 +12,14 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub struct Vm<'p> {
-    p: &'p Program,
-    m: &'p Module,
-    globals: Vec<Rc<RefCell<Value>>>,
+    pub(crate) p: &'p Program,
+    pub(crate) m: &'p Module,
+    pub(crate) globals: Vec<Rc<RefCell<Value>>>,
     /// Started by `Thread.start`: only `Immutable` statics are available (spec 9.9).
     child: bool,
     depth: usize,
+    /// Set while the program runs in the debugger.
+    pub(crate) dbg: Option<Box<debug::ThreadDebug>>,
 }
 
 impl<'p> Host for Vm<'p> {
@@ -98,6 +101,7 @@ impl<'p> Host for Vm<'p> {
         let globals = self.globals.clone();
         let p = self.p;
         let statics = export_statics(p, &globals, self)?;
+        let debug = self.dbg.as_ref().map(|d| d.shared.clone());
         // SAFETY: `run_module` joins every thread before it returns, so the program outlives them.
         let p: &'static Program = unsafe { &*(self.p as *const Program) };
         let st = thread::spawn(
@@ -106,7 +110,8 @@ impl<'p> Host for Vm<'p> {
                 // constants hold reference-counted values, so each thread compiles its own module
                 let m = crate::bytecode::compile(p);
                 let globals = statics.into_iter().map(|v| Rc::new(RefCell::new(v.map(thread::Sendable::into_value).unwrap_or(Value::Void)))).collect();
-                let mut vm = Vm { p, m: &m, globals, child: true, depth: 0 };
+                let dbg = debug.map(|s| debug::ThreadDebug::new(s, &thread::current().name));
+                let mut vm = Vm { p, m: &m, globals, child: true, depth: 0, dbg };
                 let body = body.into_value();
                 let r = match &body {
                     Value::Closure(cl) => vm.call(cl.func as u32, vec![], Some(&cl.captures)),
@@ -130,7 +135,12 @@ pub fn run(p: &Program, args: Vec<String>) -> i32 {
 }
 
 pub fn run_module(p: &Program, m: &Module, args: Vec<String>) -> i32 {
-    let mut vm = Vm { p, m, globals: p.globals.iter().map(|_| Rc::new(RefCell::new(Value::Void))).collect(), child: false, depth: 0 };
+    run_with(p, m, args, None)
+}
+
+/// Runs a module, under the control of the debugger when `dbg` is given.
+pub(crate) fn run_with(p: &Program, m: &Module, args: Vec<String>, dbg: Option<Box<debug::ThreadDebug>>) -> i32 {
+    let mut vm = Vm { p, m, globals: p.globals.iter().map(|_| Rc::new(RefCell::new(Value::Void))).collect(), child: false, depth: 0, dbg };
     let code = match vm.call(p.init, vec![], None) {
         Err(e) => vm.uncaught(e),
         Ok(_) => {
@@ -300,7 +310,14 @@ impl<'p> Vm<'p> {
             }
         }
         self.depth += 1;
-        let r = self.run(c, &mut locals);
+        let r = if self.dbg.is_none() {
+            self.run::<false>(c, &mut locals)
+        } else {
+            self.debug_enter(c);
+            let r = self.run::<true>(c, &mut locals);
+            self.debug_leave();
+            r
+        };
         self.depth -= 1;
         r
     }
@@ -310,7 +327,9 @@ impl<'p> Vm<'p> {
         c.handlers.iter().find(|h| pc >= h.start && pc < h.end).map(|h| (h.target, h.base))
     }
 
-    fn run(&mut self, c: &'p Chunk, locals: &mut [Value]) -> Result<Value, Exc> {
+    /// `DEBUG`: the debugger looks at every instruction and exception (a separate copy of the
+    /// loop, so that ordinary runs do not pay for it).
+    fn run<const DEBUG: bool>(&mut self, c: &'p Chunk, locals: &mut [Value]) -> Result<Value, Exc> {
         let mut stack: Vec<Value> = Vec::with_capacity(16);
         let mut pc = 0usize;
         macro_rules! tri {
@@ -318,6 +337,9 @@ impl<'p> Vm<'p> {
                 match $e {
                     Ok(v) => v,
                     Err(exc) => {
+                        if DEBUG {
+                            self.debug_exception(&exc, locals, &stack);
+                        }
                         match Self::handler_for(c, pc - 1) {
                             Some((target, base)) => {
                                 stack.truncate(base as usize);
@@ -337,6 +359,9 @@ impl<'p> Vm<'p> {
             };
         }
         loop {
+            if DEBUG {
+                self.debug_op(c, pc, locals, &stack);
+            }
             let op = c.code[pc];
             pc += 1;
             match op {

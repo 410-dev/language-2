@@ -1,108 +1,108 @@
 @using sdk 1
-@compiler(MemoryManagement=manual)
+@compiler(MemoryManagement=manual, IncludeDependencies=true)
 @runtime bytecode interpreter compiler
 
-// The code editor in its own window. Run:
-//     language-2 run --backend bytecode game-editor/CodeEditor.l2 <file> [line] [project directory]
+// The code editor for this language, in its own window. Run:
+//     language-2 run --backend bytecode game-editor/CodeEditor.l2 [file or folder] [line] [project folder]
+// Without a file it begins with the last projects. tools/package_studio.sh makes it an installed
+// application, "L2 Studio".
 
 using stdio as stdio
 using game.*
+using game.sdl.Sdl as sdl
 using io.*
 using app.*
 
+// opens a file or folder in a new workspace
+function Studio workspace(Ui ui, String path, String line, String project) {
+    Boolean folder = Path.isDirectory(path)
+    String root = folder ? path : (Path.isDirectory(project) ? project : (Path.parent(path) ?? "."))
+    Studio s = new Studio(ui, root)
+    if (not folder) {
+        s.show(path, line.matches("\\d+") ? line.parse(Int64) - 1 : 0, 0)
+    } else if (File.exists(Path.join(path, "main.l2"))) {
+        s.show(Path.join(path, "main.l2"), 0, 0)
+    }
+    return s
+}
+
 function void main(String[] args) {
-    if (args.isEmpty() or not Path.isFile(args[0])) {
-        stdio.println("usage: CodeEditor.l2 <file> [line] [project directory]")
+    Replay? replay = null
+    String[] given = []
+    for (Int64 i = 0; i < args.length(); i += 1) {
+        if (args[i] == "--replay" and i + 1 < args.length()) {
+            replay = new Replay(args[i + 1])
+            i += 1
+        } else {
+            given.add(args[i])
+        }
+    }
+    if (not given.isEmpty() and not Path.exists(given[0])) {
+        stdio.println("usage: CodeEditor.l2 [file or folder] [line] [project folder]")
         return
     }
-    Replay? replay = null
-    for (Int64 i = 0; i + 1 < args.length(); i += 1) {
-        if (args[i] == "--replay") { replay = new Replay(args[i + 1]) }
-    }
-    String path = Path.absolute(args[0])
-    String root = args.length() > 2 and Path.isDirectory(args[2]) ? args[2] : (Path.parent(path) ?? ".")
-    Window win = new Window(Path.fileName(path) ?? "", 980, 760, true)
-    win.setMinimumSize(480, 320)
+    // the desktop finds the icon of the window by this name (l2-studio.desktop)
+    sdl.SDL_SetHintWithPriority("SDL_APP_ID", "l2-studio", 2)
+    Window win = new Window("L2 Studio", 1280, 800, true)
+    win.setMinimumSize(640, 420)
     Ui ui = new Ui(win)
-    Language language = new Language(root)
-    language.loadNames()
-    CodeView[] open = [new CodeView(path, language, "0 code")]
-    Int64 current = 0
-    if (args.length() > 1 and args[1].matches("\\d+")) { open[0].goTo(args[1].parse(Int64) - 1, 0) }
-    ui.focus = "0 code"
-    Int64 made = 1
+    Start start = new Start(ui)
+    Studio? studio = null
+    if (not given.isEmpty()) {
+        String path = Path.absolute(given[0])
+        studio = workspace(ui, path, given.length() > 1 ? given[1] : "", given.length() > 2 ? given[2] : "")
+        start.remember(path)
+    }
+    // the first screen is shown
+    Boolean choosing = studio == null
     Boolean closing = false
     for (;;) {
-        if (not ui.busy and replay == null) { win.waitForInput(50) }
+        // with a program running, look more often: its output and stops come at any time
+        Boolean waiting = start.isBusy() or (studio != null and studio!.isBusy())
+        if (not ui.busy and replay == null) { win.waitForInput(waiting ? 15 : 50) }
         Float32 dt = win.beginFrame()
         if (not win.isOpen()) {
-            if (closing or not open.any((v) -> v.isDirty())) { break }
+            if (closing or studio == null or not studio!.isDirty()) { break }
             win.keepOpen()
             ui.openDialog("close", "저장하지 않은 파일이 있습니다.", "저장하고 닫을까요?", ["저장하고 닫기", "저장하지 않고 닫기", "취소"])
         }
         if (replay != null and not replay!.feed(win.input())) { break }
         ui.begin(dt)
-        language.poll()
-        Rect bar = Rect(0.0, 0.0, ui.width, 30.0)
-        ui.fill(bar, Theme.LINE)
-        // one tab for every open file
-        Float32 x = 0.0
-        Int64 close = -1
-        for (i, v in open.kv()) {
-            String name = (v.isDirty() ? "● " : "") + (Path.fileName(v.path) ?? "")
-            Float32 w = ui.font.measure(name) + 48.0
-            Rect tab = Rect(x, 0.0, w, 30.0)
-            ui.fill(tab, i == current ? Theme.PANEL : Theme.BACK)
-            if (i == current) { ui.fill(Rect(x, 0.0, w, 2.0), Theme.ACCENT) }
-            ui.label(Rect(x + 12.0, 0.0, w - 40.0, 30.0), name, i == current ? Theme.TEXT : Theme.DIM)
-            Rect cross = Rect(x + w - 24.0, 6.0, 18.0, 18.0)
-            if (open.length() > 1 and ui.button(cross, "×", false)) {
-                close = i
-            } else if (ui.hovers(tab) and ui.pressed) {
-                current = i
-                ui.focus = v.id()
-                ui.pressed = false
+        if (studio != null) { studio!.poll() }
+        if (choosing) {
+            if (start.update(studio != null)) { choosing = false }
+            if (start.chosen != null) {
+                String path = start.chosen!
+                start.chosen = null
+                if (studio != null) { studio!.close() }
+                studio = workspace(ui, path, "", "")
+                start.remember(path)
+                choosing = false
             }
-            ui.tooltip(tab, v.path)
-            x += w + 1.0
-        }
-        if (ui.button(Rect(ui.width - 64.0, 3.0, 58.0, 24.0), "저장", false, open[current].isDirty())) { open[current].save() }
-        CodeView view = open[current]
-        view.update(ui, Rect(0.0, 30.0, ui.width, ui.height - 30.0))
-        // F12 or Ctrl+click led to another file
-        if (view.jump != null) {
-            Place p = view.jump!
-            view.jump = null
-            Int64 at = open.findIndex((v) -> v.path == Path.absolute(p.path))
-            if (at < 0 and File.exists(p.path)) {
-                open.add(new CodeView(p.path, language, f"{made} code"))
-                made += 1
-                at = open.length() - 1
-            }
-            if (at >= 0) {
-                current = at
-                open[at].goTo(p.line, p.column)
-                ui.focus = open[at].id()
-            }
-        }
-        if (close >= 0) {
-            if (open[close].isDirty()) {
-                ui.say("먼저 저장하세요 (Ctrl+S).", Theme.WARN)
-            } else {
-                open.remove(close).close()
-                current = (current > close ? current - 1 : current).clamp(0, open.length() - 1)
-                ui.focus = open[current].id()
+        } else {
+            studio!.update()
+            if (studio!.leaving) {
+                studio!.leaving = false
+                // nothing is lost by opening another project
+                studio!.saveAll()
+                ui.focus = ""
+                choosing = true
             }
         }
         Int64 answer = ui.decided("close")
-        if (answer == 0) {
-            for (v in open) { v.save() }
-        }
+        if (answer == 0) { studio!.saveAll() }
         if (answer == 0 or answer == 1) { closing = true }
         ui.end()
-        win.setTitle((open[current].isDirty() ? "● " : "") + (Path.fileName(open[current].path) ?? "") + " - 코드 편집기")
+        String title = "L2 Studio"
+        if (studio != null and not choosing) {
+            Studio s = studio!
+            String name = s.open.isEmpty() ? (Path.fileName(s.root) ?? "") : (Path.fileName(s.open[s.current].path) ?? "")
+            title = (s.isDirty() ? "● " : "") + name + " - L2 Studio"
+        }
+        win.setTitle(title)
         if (replay != null) { replay!.picture(win) }
         win.endFrame()
         if (closing) { break }
     }
+    if (studio != null) { studio!.close() }
 }

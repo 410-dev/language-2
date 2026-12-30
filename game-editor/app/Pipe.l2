@@ -1,0 +1,50 @@
+@using sdk 1
+
+// app.Pipe: a program that is talked to with JSON messages, each after a "Content-Length" header:
+// the language server and the debugger. Nothing here waits.
+
+using io.*
+using system.*
+using app.Node as Node
+
+public class Pipe {
+    private Process process
+    private Bytes rest = new Bytes()
+
+    // throws an IOException when the program cannot be started
+    public Pipe(String[] command, String directory) {
+        this.process = Process.start(command, directory)
+    }
+
+    public function void send(String body) {
+        Bytes b = body.encode()
+        process.write(f"Content-Length: {b.length()}\r\n\r\n")
+        process.write(b)
+    }
+
+    // the next message that has arrived completely; null = none yet
+    public function Node? next() {
+        process.readError()
+        Bytes more = process.read()
+        if (not more.isEmpty()) { rest.append(more) }
+        if (rest.isEmpty()) { return null }
+        Int64 end = rest.indexOf("\r\n\r\n".encode())
+        if (end < 0) { return null }
+        Int64 size = 0
+        for (l in rest.slice(0, end).decode().split("\r\n")) {
+            if (l.startsWith("Content-Length:")) { size = l.substring(15, l.length()).trim().parse(Int64) }
+        }
+        if (rest.length() < end + 4 + size) { return null }
+        String body = rest.slice(end + 4, end + 4 + size).decode()
+        rest = rest.slice(end + 4 + size, rest.length())
+        return Node.parse(body)
+    }
+
+    public function Boolean isAlive() {
+        return process.isAlive()
+    }
+
+    public function void close() {
+        process.kill()
+    }
+}

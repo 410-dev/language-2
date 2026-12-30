@@ -31,8 +31,13 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 fn rustc_info() -> Option<(PathBuf, String)> {
-    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
-    let vv = Command::new("rustc").arg("-vV").output().ok()?;
+    // programs started from the desktop often do not have rustup's directory in their PATH
+    let rustc = which("rustc").or_else(|| {
+        let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".cargo")))?;
+        Some(home.join("bin").join(exe("rustc")))
+    })?;
+    let sysroot = Command::new(&rustc).args(["--print", "sysroot"]).output().ok()?;
+    let vv = Command::new(&rustc).arg("-vV").output().ok()?;
     let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
     let host = String::from_utf8_lossy(&vv.stdout).lines().find_map(|l| l.strip_prefix("host: ").map(|s| s.trim().to_string()))?;
     Some((sysroot, host))
@@ -142,10 +147,13 @@ pub fn compile_ir(tc: &Toolchain, ir: &str, target: Target, out_obj: &Path, opt_
         run(Command::new(opt).arg(format!("-O{}", opt_level)).arg(&ll).arg("-o").arg(&bc), "opt")?;
         input = bc;
     }
-    run(
-        Command::new(&tc.llc).arg(format!("-O{}", opt_level)).arg("-filetype=obj").arg(format!("-mtriple={}", triple)).arg(&input).arg("-o").arg(out_obj),
-        "llc",
-    )
+    let mut llc = Command::new(&tc.llc);
+    llc.arg(format!("-O{}", opt_level)).arg("-filetype=obj").arg(format!("-mtriple={}", triple));
+    if !cfg!(windows) {
+        // C compilers link position-independent executables by default
+        llc.arg("-relocation-model=pic");
+    }
+    run(llc.arg(&input).arg("-o").arg(out_obj), "llc")
 }
 
 /// Links an object file with the runtime into an executable. With the shared runtime the
@@ -212,6 +220,8 @@ pub struct BuildResult {
     /// `None` when no runtime library / linker is available for this target.
     pub executable: Option<PathBuf>,
     pub note: Option<String>,
+    /// The linker reported an error (`note` has it).
+    pub failed: bool,
     /// The shared runtime the executable loads (`IncludeDependencies=false`).
     pub shared_runtime: Option<PathBuf>,
 }
@@ -232,10 +242,14 @@ pub fn build(p: &Program, targets: &[Target], stem: &Path, opt_level: u8, suffix
         compile_ir(&tc, &ir, t, &obj, opt_level)?;
         let exe_path = if cfg!(windows) { base.with_extension("exe") } else { base.clone() };
         let shared = !p.config.include_dependencies;
+        let mut failed = false;
         let (executable, note) = match find_runtime(t, shared) {
             Some(rt) => match link(&obj, &rt, t, &exe_path, shared, p.config.sdk) {
                 Ok(()) => (Some(exe_path), None),
-                Err(e) => (None, Some(format!("linking for {} failed: {}", t.name(), e))),
+                Err(e) => {
+                    failed = true;
+                    (None, Some(format!("linking for {} failed: {}", t.name(), e)))
+                }
             },
             None => (
                 None,
@@ -248,7 +262,7 @@ pub fn build(p: &Program, targets: &[Target], stem: &Path, opt_level: u8, suffix
             ),
         };
         let shared_runtime = if shared && executable.is_some() { find_runtime(t, true).and_then(|l| shared_runtime_file(&l)) } else { None };
-        results.push(BuildResult { target: t, ir: obj.with_extension("ll"), object: obj, executable, note, shared_runtime });
+        results.push(BuildResult { target: t, ir: obj.with_extension("ll"), object: obj, executable, note, failed, shared_runtime });
     }
     Ok(results)
 }

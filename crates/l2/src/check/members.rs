@@ -26,7 +26,18 @@ impl<'a> Checker<'a> {
             self.err(a.value.span, format!("{} does not take named arguments", what));
             return None;
         }
+        if self.ide_completing() {
+            let ts: Vec<Type> = params
+                .iter()
+                .map(|p| match p {
+                    P::Idx => Type::int64(),
+                    P::Val(t) | P::Borrow(t) => t.clone(),
+                })
+                .collect();
+            self.ide_expect_args(&[(ts, Vec::new())], args);
+        }
         if args.len() < min || args.len() > params.len() {
+            self.ide_visit_args(args);
             let n = if min == params.len() { format!("{}", min) } else { format!("{} to {}", min, params.len()) };
             self.err(span, format!("{} takes {} argument(s) but {} were given", what, n, args.len()));
             return None;
