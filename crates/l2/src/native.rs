@@ -142,10 +142,13 @@ pub fn compile_ir(tc: &Toolchain, ir: &str, target: Target, out_obj: &Path, opt_
         run(Command::new(opt).arg(format!("-O{}", opt_level)).arg(&ll).arg("-o").arg(&bc), "opt")?;
         input = bc;
     }
-    run(
-        Command::new(&tc.llc).arg(format!("-O{}", opt_level)).arg("-filetype=obj").arg(format!("-mtriple={}", triple)).arg(&input).arg("-o").arg(out_obj),
-        "llc",
-    )
+    let mut llc = Command::new(&tc.llc);
+    llc.arg(format!("-O{}", opt_level)).arg("-filetype=obj").arg(format!("-mtriple={}", triple));
+    if !cfg!(windows) {
+        // C compilers link position-independent executables by default
+        llc.arg("-relocation-model=pic");
+    }
+    run(llc.arg(&input).arg("-o").arg(out_obj), "llc")
 }
 
 /// Links an object file with the runtime into an executable. With the shared runtime the
