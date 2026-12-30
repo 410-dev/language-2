@@ -1,0 +1,15 @@
+@using sdk 1
+
+// A module with several types, imported one by one (`using lib.fruits.Box`).
+public class Box[T] {
+    public T value
+    public Box(T value) { this.value = value }
+}
+
+public interface Named {
+    function String name()
+}
+
+public class Tally {
+    public static Int64 count = 40
+}

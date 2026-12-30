@@ -670,6 +670,14 @@ impl<'a> Checker<'a> {
         self.class_decls.contains_key(fqn) || self.iface_decls.contains_key(fqn)
     }
 
+    /// The type a path through its module names: `a.b.Type` for a type declared in the file
+    /// `a/b.l2`, whose fully qualified name is `a.Type` (spec 14.1).
+    pub fn module_type(&self, path: &str) -> Option<String> {
+        let (module, name) = path.rsplit_once('.')?;
+        let m = &self.modules[self.module_named(module)?];
+        m.declared.contains(name).then(|| qualify(&m.package, name))
+    }
+
     fn add_type_alias(&mut self, mi: usize, alias: &str, fqn: String, span: Span) {
         if self.modules[mi].declared.contains(alias) && qualify(&self.modules[mi].package, alias) != fqn {
             self.err(span, format!("import '{}' conflicts with a type declared in this file; use 'as' to rename it", alias));
@@ -739,6 +747,18 @@ impl<'a> Checker<'a> {
             let alias = u.alias.clone().unwrap_or(last);
             self.add_type_alias(mi, &alias, path.to_string(), u.span);
             return;
+        }
+        if let Some((module, name)) = path.rsplit_once('.') {
+            if let Some(m) = self.module_named(module) {
+                match self.module_type(path) {
+                    Some(fqn) => self.add_type_alias(mi, u.alias.as_deref().unwrap_or(name), fqn, u.span),
+                    None if self.files[m].items.iter().any(|it| matches!(it, Item::Function(f) if f.name == name)) => {
+                        self.err(u.span, format!("'{}' is a function of module '{}'; import the module and call it as '{}.{}'", name, module, module.rsplit('.').next().unwrap_or(module), name))
+                    }
+                    None => self.err(u.span, format!("module '{}' has no type '{}'", module, name)),
+                }
+                return;
+            }
         }
         self.err(u.span, format!("unknown module, package or type '{}'", path));
     }

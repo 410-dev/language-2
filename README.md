@@ -295,7 +295,7 @@ cargo test
 - **`Comparable`**: 표식 인터페이스이며 구현 클래스는 `Int32 compareTo(other)`를 정의해야 합니다. 숫자·String은 기본적으로 Comparable입니다.
 - **추가 예외 클래스**: `UnsupportedOperationException`(길이 고정 배열의 insert/remove), `UseAfterFreeError`(manual 모드 해제 후 접근, 인터프리터/VM에서 감지).
 - **`main`**: `function void main(String[] args)`, `function void main()`, 또는 `Int32`를 반환하면 종료 코드로 사용합니다.
-- **모듈**: 파일이 곧 모듈이며 `using a.b as x`는 엔트리 파일 기준 `a/b.l2`를 읽습니다. 함수는 모듈 별칭으로 접근하고, 클래스·인터페이스 이름은 프로젝트 전역입니다. `protected`는 Java의 패키지처럼 같은 모듈 안에서도 접근할 수 있습니다.
+- **모듈**: 파일이 곧 모듈이며 `using a.b as x`는 엔트리 파일 기준 `a/b.l2`를 읽습니다. `using a.b.C`는 그 파일 안의 클래스 `C`만 가져옵니다. 함수는 모듈 별칭으로 접근하고, 클래스·인터페이스 이름은 프로젝트 전역입니다. `protected`는 Java의 패키지처럼 같은 모듈 안에서도 접근할 수 있습니다.
 - **람다**: 지역 변수를 빌려 캡처한 람다는 반환하거나 필드에 저장할 수 없습니다(`move` 필요).
 
 ## 현재 제한 사항

@@ -253,7 +253,7 @@ fn single_module(base: Option<&Path>, module: &str) -> Option<Source> {
 }
 
 /// The modules to load for `using path`: the module itself (`a.b.C` -> `a/b/C.l2`), a whole
-/// package (`a.b` / `a.b.*`), or the module / package declaring a type (`a.b.Type`). Modules
+/// package (`a.b` / `a.b.*`), or the module / package declaring a type (`a.b.Type`, where `a.b` is a file or a directory). Modules
 /// of a named package bring their whole package along, so that types of the same package can
 /// refer to each other.
 fn modules_for(path: &str, base: Option<&Path>) -> Vec<(String, Source)> {

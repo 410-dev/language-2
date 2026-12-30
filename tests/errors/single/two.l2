@@ -1,0 +1,11 @@
+@using sdk 1
+
+public class One {
+    public One() {}
+}
+
+public class Two {
+    public Two() {}
+}
+
+public function Int64 three() { return 3 }

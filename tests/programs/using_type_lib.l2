@@ -1,0 +1,11 @@
+@using sdk 1
+
+public class Apple {
+    public Apple() {}
+    public function String name() { return "apple" }
+}
+
+public class Pear {
+    public Pear() {}
+    public function String name() { return "pear" }
+}

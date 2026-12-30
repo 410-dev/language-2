@@ -1178,14 +1178,17 @@ items.map((it) -> it.name.clone())         // 객체 원소는 빌려서 전달
 using stdio as stdio
 using lib.ping as p                 // 모듈: p.ping(...), 모듈의 클래스
 using math.linear.Matrix as Matrix  // 모듈 math/linear/Matrix.l2 — 별칭은 그 클래스도 가리킨다
+using lib.ping.Shared               // 모듈 lib/ping.l2 안의 클래스 Shared만: Shared
+using lib.ping.Shared as S          // 위와 같고 이름은 S
 using math.linear.* as linear       // 패키지 별칭: linear.Matrix
 using math.linear as linear         // 위와 같음
 using math.linear.*                 // 패키지의 타입을 단순 이름으로: Matrix, Vector
 using math.linear                   // 위와 같음 (별칭 없는 패키지)
 ```
 - 파일 최상단과 함수 스코프 모두 허용한다. 파일 최상단을 권장한다.
-- 경로 해석 순서: 모듈 파일(`a/b/C.l2`) → 패키지 디렉터리(`a/b/`) → 패키지 안의 타입(`using a.b.Type`). 프로젝트 파일이 표준 라이브러리보다 우선한다.
+- 경로 해석 순서: 모듈 파일(`a/b/C.l2`) → 패키지 디렉터리(`a/b/`) → 패키지 안의 타입(`using a.b.Type`) → 모듈 파일 안의 타입(`a/b.l2`의 `Type`). 프로젝트 파일이 표준 라이브러리보다 우선한다.
 - 모듈을 가져오면 그 모듈의 함수(`별칭.f()`)와 그 모듈 패키지의 타입을 쓸 수 있다. 모듈이 자기 이름과 같은 타입을 선언하면 별칭은 그 타입의 이름이기도 하다.
+- 모듈 파일 안의 타입을 가져오면(`using a.b.Type`) 그 타입의 이름(또는 별칭)만 생긴다. 모듈의 함수와 다른 타입은 가져오지 않는다. 정규 이름은 그대로 `패키지.Type`이다 (14.3). 기본 패키지의 타입은 import와 관계없이 단순 이름으로 보인다. 함수는 이렇게 가져올 수 없다 (컴파일 에러).
 - `as`가 없는 모듈 import의 별칭은 경로의 마지막 부분이다. `as`가 없는 패키지 import는 패키지의 모든 타입을 단순 이름으로 가져온다.
 - 순환 import는 허용한다. 컴파일러는 모든 모듈의 선언을 먼저 수집한 뒤 본문을 분석한다.
 - 정적 변수 초기화가 순환 참조하는 경우만 컴파일 에러.

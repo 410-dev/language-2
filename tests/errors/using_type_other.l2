@@ -1,0 +1,6 @@
+// error: unknown type 'Two'
+using single.two.One
+function void main() {
+    One a = One()
+    Two b = Two()
+}

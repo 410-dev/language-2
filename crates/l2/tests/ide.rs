@@ -256,6 +256,29 @@ fn document_symbols() {
     assert_eq!(point.end.0, pos(SRC, "\n}\n\n// doubles", 0, 0).0);
 }
 
+/// `using a.B` where `a` is a file that declares `B` (spec 14.1).
+#[test]
+fn type_of_a_module() {
+    let root = dir().join("moduletype");
+    std::fs::create_dir_all(root.join("geo")).unwrap();
+    let lib = "@using sdk 1\npublic class Circle {\n    public Circle() {}\n}\npublic interface Sized {\n}\npublic function Int64 area() { return 3 }\n";
+    std::fs::write(root.join("geo/round.l2"), lib).unwrap();
+    let app = root.join("app.l2");
+    let src = "@using sdk 1\nusing geo.round.Circle as C\nfunction void main() {\n    C c = new C()\n}\n";
+    std::fs::write(&app, src).unwrap();
+    let ws = Workspace { roots: vec![root.clone()], ..Default::default() };
+    let a = ide::analyze(&app, src, &ws, Want::Refs, None);
+    assert!(a.diags.iter().all(|d| d.severity != l2::diag::Severity::Error), "{:?}", a.diags);
+    let (l, c) = pos(src, "Circle", 0, 1);
+    let h = ide::hover(&a, l, c).expect("hover of the imported type");
+    assert!(h.markdown.contains("class Circle"), "{}", h.markdown);
+    // the types of the file are completed, its functions are not
+    let src = "@using sdk 1\nusing geo.round.\nfunction void main() {\n}\n";
+    let items = ide::complete(&app, src, &ws, 2, 17).unwrap().items;
+    let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(names, ["Circle", "Sized"]);
+}
+
 #[test]
 fn modules_of_a_package() {
     let root = dir().join("pkgtest");
