@@ -142,12 +142,12 @@ public class App {
         Rect rest = Rect(area.x, area.y + 32.0, area.width, area.height - 32.0)
         if (play.running) {
             play.update(ui, rest)
-            if (play.failed) {
-                play.failed = false
-                browser.tab = 3
-            }
         } else {
             this.editPanel(rest)
+        }
+        if (play.failed) {
+            play.failed = false
+            browser.tab = 3
         }
         Float32 sw = ui.small.measure(status)
         if (area.width - sw - 12.0 > x + 60.0) {

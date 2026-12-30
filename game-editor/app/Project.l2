@@ -251,8 +251,21 @@ public class Project {
     }
 
     // ------------------------------------------------------------------ the game's own definitions
+    // `language-2` itself: L2_TOOL, or the program that runs this source file, or for a compiled
+    // editor the one next to it, in ../target/release, or on the PATH
     public static function String[] command(String[] args) {
-        String tool = System.program() == null ? (System.env("L2_TOOL") ?? "language-2") : System.executable()
+        String tool = System.env("L2_TOOL") ?? ""
+        if (tool.isEmpty() and System.program() != null) {
+            tool = System.executable()
+        }
+        if (tool.isEmpty()) {
+            String name = System.os() == "windows" ? "language-2.exe" : "language-2"
+            String here = Path.parent(System.executable()) ?? "."
+            tool = name
+            for (p in [Path.join(here, name), Path.join(here, "../target/release", name)]) {
+                if (tool == name and Path.isFile(p)) { tool = Path.normalize(p) }
+            }
+        }
         String[] all = [tool]
         for (a in args) { all.add(a) }
         return all
@@ -261,11 +274,25 @@ public class Project {
     // starts another window of the editor; it goes on when this one is closed. Returns what
     // went wrong, if anything.
     public static function String? openWindow(String program, String[] args, String directory) {
-        String here = Path.parent(System.program() ?? "game-editor/Editor.l2") ?? "."
-        String[] all = ["run", "--backend", "bytecode", Path.join(here, program)]
+        String[] all = []
+        if (System.program() != null) {
+            all = Project.command(["run", "--backend", "bytecode", Path.join(Path.parent(System.program()!) ?? ".", program)])
+        } else {
+            // the compiled editors lie next to each other: Editor-amd64 and CodeEditor-amd64
+            String here = Path.parent(System.executable()) ?? "."
+            String own = Path.fileName(System.executable()) ?? ""
+            String wanted = program.replace(".l2", "")
+            String file = own.contains("Editor") ? wanted + own.substring(own.indexOf("Editor") + 6, own.length()) : wanted
+            String source = Path.normalize(Path.join(here, "../game-editor", program))
+            if (Path.isFile(Path.join(here, file))) {
+                all = [Path.join(here, file)]
+            } else {
+                all = Project.command(["run", "--backend", "bytecode", source])
+            }
+        }
         all.addAll(args)
         try {
-            Process p = Process.start(Project.command(all), directory)
+            Process p = Process.start(all, directory)
             p.detach()
             return null
         } catch (IOException e) {

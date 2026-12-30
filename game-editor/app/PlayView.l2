@@ -58,7 +58,13 @@ public class PlayView {
         }
         project.log = []
         project.note(f"\"{world}\" 플레이 시작", 1)
-        process = Process.start(Project.command(args), project.root)
+        try {
+            process = Process.start(Project.command(args), project.root)
+        } catch (IOException e) {
+            project.note(f"language-2를 실행할 수 없습니다. 환경 변수 L2_TOOL에 경로를 넣으세요. ({e.getMessage()})", 2)
+            failed = true
+            return
+        }
         packets = new Packets()
         running = true
         paused = false
