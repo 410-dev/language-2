@@ -530,6 +530,11 @@ fn module_items(prefix: &str, base: Option<&Path>) -> Vec<CompItem> {
         add("stdio");
     }
     names.sort();
+    // `using a.b.` where `a.b` is a module: the types declared in its file
+    let file = base.filter(|_| !pkg.is_empty()).map(|b| pkg.split('.').fold(b.to_path_buf(), |d, p| d.join(p)).with_extension(SOURCE_EXT));
+    let text = file.and_then(|f| std::fs::read_to_string(f).ok()).or_else(|| STDLIB.iter().find(|(n, _)| *n == pkg).map(|(_, s)| s.to_string()));
+    let types = document_symbols(text.as_deref().unwrap_or("")).into_iter().filter(|s| s.kind != SymKind::Function && !names.iter().any(|(n, _)| *n == s.name));
+    let types: Vec<CompItem> = types.map(|s| CompItem { detail: format!("{} of module {}", s.name, pkg), label: s.name, kind: s.kind, doc: None, def: None, takes_args: None }).collect();
     names
         .into_iter()
         .map(|(n, module)| CompItem {
@@ -540,6 +545,7 @@ fn module_items(prefix: &str, base: Option<&Path>) -> Vec<CompItem> {
             def: None,
             takes_args: None,
         })
+        .chain(types)
         .collect()
 }
 

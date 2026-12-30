@@ -1,0 +1,4 @@
+// error: module 'single.two' has no type 'Four'
+using single.two.Four
+function void main() {
+}

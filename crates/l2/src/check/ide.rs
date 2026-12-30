@@ -662,6 +662,11 @@ impl<'a> Checker<'a> {
                 for (p, len) in spots {
                     self.ide_add(p, len, SymKind::Module, format!("module {}", u.path), String::new(), None, def.clone());
                 }
+            } else if let Some(fqn) = self.module_type(&u.path) {
+                let (code, kind, def) = self.class_code(&fqn);
+                for (p, len) in spots {
+                    self.ide_add(p, len, kind, code.clone(), Self::package_about(&fqn), None, def.clone());
+                }
             }
         }
         // functions

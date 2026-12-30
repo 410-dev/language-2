@@ -1,0 +1,30 @@
+@using sdk 1
+using stdio as stdio
+using using_type_lib.Apple
+using using_type_lib.Pear as P
+using lib.fruits.Box
+using lib.fruits.Named as HasName
+using io.File.File as F
+
+class Tag implements HasName {
+    public Tag() {}
+    @Override
+    public function String name() { return "tag" }
+}
+
+function void main() {
+    stdio.println(Apple().name())
+    P p = new P()
+    stdio.println(p.name())
+    Box[Int64] b = Box[Int64](5)
+    stdio.println(b.value)
+    lib.Box[String] s = Box[String]("five")
+    stdio.println(s.value)
+    HasName n = Tag()
+    stdio.println(n.name())
+    stdio.println(F.exists("/no/such/file"))
+    // in a function, and a static member
+    using lib.fruits.Tally as C
+    C.count += 2
+    stdio.println(C.count)
+}

@@ -1,0 +1,4 @@
+// error: 'three' is a function of module 'single.two'
+using single.two.three as three
+function void main() {
+}
